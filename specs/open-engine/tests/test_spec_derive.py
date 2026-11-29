@@ -98,6 +98,24 @@ def test_json_round_trip_and_hash():
         ModelSpec.from_dict(dict(s.to_dict(), bogus=1))
 
 
+def test_engine_family_alias_shares_the_kernel_hash():
+    """Phi-4-mini: config says `phi4`, kernels were built under `phi3`.
+
+    Family names the engine/adapter; the recipe decides the kernels. When the
+    two names share a recipe they MUST share a kernel hash or `oflm add` refuses
+    a set whose geometry exactly fits -- a circular build/refuse loop.
+    """
+    base = ModelSpec.from_hf_config(dict(HF_QWEN36))
+    a = ModelSpec.from_dict(dict(base.to_dict(), family="phi3"))
+    b = ModelSpec.from_dict(dict(base.to_dict(), family="phi4"))
+    assert a.kernel_hash() == b.kernel_hash()
+    # The full spec hash still differs: it names the engine identity.
+    assert a.spec_hash() != b.spec_hash()
+    # A genuinely different recipe must still have a different kernel hash.
+    c = ModelSpec.from_dict(dict(base.to_dict(), family="gemma3"))
+    assert c.kernel_hash() != a.kernel_hash()
+
+
 def test_repo_gguf_url_finds_a_split_quant_subdirectory(monkeypatch):
     """Unsloth's UD quants live in subdirectories; a root-only scan misses them."""
     import importlib.util

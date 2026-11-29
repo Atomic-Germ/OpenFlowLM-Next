@@ -51,7 +51,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -337,11 +337,104 @@ def candidate_spec(facts: GGUFFacts, family: str = "") -> dict[str, Any]:
     """
     ModelSpec, _SpecError = load_model_spec()
     try:
-        return ModelSpec.from_gguf_candidate(facts.kv, family or facts.family,
-                                             facts.tensors).to_dict()
+        out = ModelSpec.from_gguf_candidate(facts.kv, family or facts.family,
+                                            facts.tensors).to_dict()
+        _promote_new_gguf_fields(out, facts)
+        return out
     except Exception as exc:  # noqa: BLE001 - the research brief still has the facts
         print(f"warn: could not build a candidate spec: {exc}", file=sys.stderr)
         return {}
+
+
+# GGUF key suffixes whose values a ModelSpec field can carry. This is a GENERAL
+# reader: it is not a family and knows no family names. When a model ships a key
+# we have not seen before, adding its suffix here makes every future model of
+# that shape derive correctly -- the same way `shared_expert_intermediate` and
+# `dense_lead` were added when those headers first showed up.
+_GGUF_FIELD_MAP = {
+    "expert_shared_feed_forward_length": "shared_expert_intermediate",
+    "shared_expert_feed_forward_length": "shared_expert_intermediate",
+    "leading_dense_block_count": "dense_lead",
+    "embedding_length_per_layer_input": "ple_dim",
+    "hidden_size_per_layer_input": "ple_dim",
+    "expert_shared_count": "shared_expert_count",
+    "attention.shared_kv_layers": "kv_shared_layers",
+    "num_kv_shared_layers": "kv_shared_layers",
+    "feed_forward_length_shared": "intermediate_shared",
+    "expert_feed_forward_length_shared": "intermediate_shared",
+}
+
+
+def _promote_new_gguf_fields(out: dict[str, Any], facts: GGUFFacts) -> None:
+    """Copy newly-recognized GGUF keys into the candidate spec's readable fields.
+
+    Values land in the spec top level when ModelSpec has the field; otherwise
+    they stay under extra['derived_gguf'] so the recipe generator can use them
+    without a hand-written per-family builder.
+    """
+    extra = out.setdefault("extra", {})
+    derived = extra.setdefault("derived_gguf", {})
+    arch = str(facts.kv.get("general.architecture") or "")
+    ModelSpec, _ = load_model_spec()
+    known_fields = {f.name for f in fields(ModelSpec)}
+    for suffix, field_name in _GGUF_FIELD_MAP.items():
+        for key in (f"{arch}.{suffix}", suffix):
+            value = facts.kv.get(key)
+            if value is None:
+                continue
+            if isinstance(value, list):
+                # Per-layer arrays carry one value per group; record both the
+                # distinct values and the count so a recipe can derive sub-specs.
+                derived[field_name] = sorted({int(x) for x in value if isinstance(x, int)})
+                continue
+            if field_name in known_fields and out.get(field_name, 0) == 0:
+                out[field_name] = int(value)
+            derived[field_name] = int(value)
+            break
+
+    # General attention-derivation from GGUF header patterns (any arch):
+    # a `value_length` equal to `key_length` means V has its own projection
+    # (attn_k_eq_v False); distinct SWA/global rope bases and head dims mean
+    # per-kind geometry. These are the same facts the HF builders derive.
+    if not out.get("attn_k_eq_v") and facts.kv.get(f"{arch}.attention.value_length"):
+        kl = facts.kv.get(f"{arch}.attention.key_length")
+        out["attn_k_eq_v"] = bool(kl != facts.kv.get(f"{arch}.attention.value_length"))
+    gd = facts.kv.get(f"{arch}.attention.key_length")
+    hd = out.get("head_dim") or 0
+    if gd and gd != hd:
+        out["global_head_dim"] = int(gd)
+        out["global_rotary_dim"] = 2 * int(0.25 * int(gd) // 2)
+        kvs = facts.kv.get(f"{arch}.attention.head_count_kv")
+        out["global_kv_heads"] = int(kvs[-1] if isinstance(kvs, list) else kvs) if kvs else out.get("num_kv_heads", 0)
+    # Gemma-style attention (V norm + unit score scale) is named by the v_norm
+    # payload; a header with `value_length` and an RMSNorm on V carries it.
+    if out.get("attn_k_eq_v") is False and facts.kv.get(f"{arch}.attention.value_length"):
+        out["v_norm"] = True
+        out["attn_scale"] = 1.0
+
+    # General layer-shape derivation from the promoted facts. Any architecture
+    # that names shared KV layers gets shared layer kinds and a shared FFN
+    # width derived from its per-layer feed_forward_length array -- no
+    # family-specific builder needed.
+    shared = derived.get("kv_shared_layers") or 0
+    ffs = facts.kv.get(f"{arch}.feed_forward_length")
+    types = list(out.get("layer_types") or [])
+    if shared and types and 0 < shared < len(types):
+        from recipes.spec import DENSE, DENSE_LOCAL, DENSE_SHARED, DENSE_LOCAL_SHARED
+        first = len(types) - shared
+        out["layer_types"] = [
+            {DENSE: DENSE_SHARED, DENSE_LOCAL: DENSE_LOCAL_SHARED}.get(t, t)
+            if i >= first else t
+            for i, t in enumerate(types)]
+        if isinstance(ffs, (list, tuple)) and len(ffs) == len(types):
+            own = {int(x) for x in ffs[:first]}
+            sh = {int(x) for x in ffs[first:]}
+            if len(own) == 1:
+                out["intermediate"] = own.pop()
+                if len(sh) == 1:
+                    iv = sh.pop()
+                    if iv != out["intermediate"]:
+                        out["intermediate_shared"] = iv
 
 
 # Geometry fields a recipe must match for a candidate to be an easy extension.
@@ -1133,6 +1226,148 @@ def validate(args: argparse.Namespace, env: dict[str, str], derived: Derived,
               "layer/decode gates here; the commands above are the required evidence.")
 
 
+def contribution_from_ref(ref: str, family: str, work: Path) -> Path:
+    """Extract a contribution from a git ref (commit/branch) into a work dir.
+
+    A dev can point at a real PR branch without copying files by hand:
+      --design-ref FETCH_HEAD --family gemma4e
+    Only the family's recipe and the design files it references are extracted.
+    """
+    out = work / "contribution"
+    out.mkdir(parents=True, exist_ok=True)
+    wanted = [f"open_kernels/recipes/{family}.py"]
+    # Discover design files by name from the recipe's own KERNEL_SOURCES / DESIGN.
+    proc = subprocess.run(
+        ["git", "show", f"{ref}:open_kernels/recipes/{family}.py"],
+        cwd=str(ROOT), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        raise StageError(f"--design-ref {ref} has no open_kernels/recipes/{family}.py: "
+                         f"{proc.stderr.strip()}")
+    (out / f"{family}.py").write_text(proc.stdout, encoding="utf-8")
+    # Bring the design dirs the recipe names plus the family's known design tree.
+    ls = subprocess.run(["git", "ls-tree", "-r", "--name-only", ref],
+                        cwd=str(ROOT), text=True, stdout=subprocess.PIPE).stdout.splitlines()
+    for path in ls:
+        if not path.startswith("open_kernels/designs/"):
+            continue
+        rel = path[len("open_kernels/designs/"):]
+        dest_local = ROOT / "open_kernels" / "designs" / rel
+        # Extract any design file the contribution needs that this tree lacks:
+        # new layer kinds (gx.py / dxkit.py), new attention kernels (fa_wide),
+        # new fixtures (ple_ln.cc), etc. Existing files are left to this tree.
+        if dest_local.exists():
+            continue
+        dest = out / "designs" / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        blob = subprocess.run(["git", "show", f"{ref}:{path}"], cwd=str(ROOT),
+                              stdout=subprocess.PIPE).stdout
+        dest.write_bytes(blob)
+    return out
+
+
+def install_design_contribution(contrib: Path, family: str, dry: bool, force: bool) -> dict[str, Any]:
+    """Install a dev-supplied design contribution for a NEW family.
+
+    A contribution dir may carry:
+      recipe.py            -> open_kernels/recipes/<family>.py
+      designs/...          -> open_kernels/designs/...  (new layer-kind kernels)
+      spec.py / oflm_add.py -> optional overlays for builders / install maps
+    Everything else the port needs (spec derivation, family registration,
+    catalogue, build, gates) is done by THIS tool, not by the contribution.
+
+    Returns what it installed. Idempotent; refuses to overwrite an existing
+    recipe unless --force, so an implemented family is never replaced by a stub.
+    """
+    if not contrib.is_dir():
+        raise StageError(f"--design-contrib {contrib} is not a directory")
+    result = {"family": family, "recipe": "", "designs": [], "overlays": []}
+    # Accept the REAL layout of a contribution: a directory holding files named
+    # after the family (gemma4e.py) plus design files (gx.py, dxkit.py, ...),
+    # not a contrived recipe.py + designs/ tree. Look in priority order:
+    recipe_src = None
+    for cand in (contrib / f"{family}.py", contrib / "recipe.py",
+                 contrib / "open_kernels" / "recipes" / f"{family}.py"):
+        if cand.is_file():
+            recipe_src = cand
+            break
+    if recipe_src is None:
+        raise StageError(
+            f"{contrib} has no recipe for family {family!r}. Pass a directory "
+            f"containing {family}.py (e.g. a checkout's open_kernels/recipes/), "
+            "or a git ref via --design-ref.")
+    recipe_dst = ROOT / "open_kernels" / "recipes" / f"{family}.py"
+    if recipe_dst.is_file() and not force:
+        raise StageError(f"{display(recipe_dst)} already exists; pass --force to replace it")
+    if not dry:
+        recipe_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(recipe_src, recipe_dst)
+    result["recipe"] = str(recipe_dst)
+    # Register the family in families.py so build-new-spec can find the recipe.
+    # Pure mechanical registration: the contribution supplies the arithmetic,
+    # never the registry edits.
+    fam_py = ROOT / "open_kernels" / "recipes" / "families.py"
+    wired = False
+    if fam_py.is_file() and f'name == "{family}"' not in fam_py.read_text(encoding="utf-8"):
+        ftxt = fam_py.read_text(encoding="utf-8")
+        marker = '    if name == "qwen36moe":\n'
+        if marker not in ftxt:
+            raise StageError("unexpected families.py dispatch shape")
+        block = (f'    if name == "{family}":\n'
+                 f'        from . import {family}\n'
+                 f'        return {family}\n')
+        ftxt = ftxt.replace(marker, block + marker, 1)
+        m = re.search(r"^FAMILIES = \(([^)]*)\)$", ftxt, re.M)
+        if m and f'"{family}"' not in m.group(1):
+            ftxt = (ftxt[:m.start()] + "FAMILIES = (" + m.group(1).rstrip() +
+                    f', "{family}")' + ftxt[m.end():])
+        wired = True
+        if not dry:
+            fam_py.write_text(ftxt, encoding="utf-8")
+    result["families_py"] = "registered" if wired else "already registered"
+
+    # Any family whose recipe delegates to dense.py must be in DENSE_FAMILIES,
+    # or dense._check() refuses it. Register mechanically from the recipe's
+    # import: `from . import dense as D` / `from . import dense`.
+    try:
+        dtext = recipe_src.read_text(encoding="utf-8")
+        if re.search(r"from \. import dense", dtext):
+            dense_py = ROOT / "open_kernels" / "recipes" / "dense.py"
+            dtxt = dense_py.read_text(encoding="utf-8")
+            m = re.search(r"^DENSE_FAMILIES = \(([^)]*)\)$", dtxt, re.M)
+            if m and f'"{family}"' not in m.group(1):
+                dtxt = (dtxt[:m.start()] + "DENSE_FAMILIES = (" +
+                        m.group(1).rstrip() + f', "{family}")' + dtxt[m.end():])
+                if not dry:
+                    dense_py.write_text(dtxt, encoding="utf-8")
+                result["dense_family"] = "registered"
+    except Exception:
+        pass
+
+    dsrc = contrib / "designs"
+    if dsrc.is_dir():
+        for p in sorted(dsrc.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(dsrc)
+            dst = ROOT / "open_kernels" / "designs" / rel
+            if not dry:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(p, dst)
+            result["designs"].append(str(dst))
+    for name, dst_rel in (("spec.py", "open_kernels/recipes/spec.py"),
+                          ("oflm_add.py", "utilities/oflm-add/oflm_add/__init__.py")):
+        src = contrib / name
+        if src.is_file():
+            dst = ROOT / dst_rel
+            # An overlay is a whole-file replacement: only with --force.
+            if not force:
+                raise StageError(f"{contrib / name} replaces {dst_rel}; pass --force")
+            if not dry:
+                shutil.copyfile(src, dst)
+            result["overlays"].append(dst_rel)
+    return result
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1140,6 +1375,12 @@ def main() -> int:
                     "optionally user/repo:QUANT; a URL or local dir is accepted too")
     ap.add_argument("--repo", dest="repo_opt", default="", help="same as the positional repo")
     ap.add_argument("--gguf", default="", help="derive from a local GGUF (gated/private repos)")
+    ap.add_argument("--design-contrib", default="",
+                    help="a local dir with a dev-supplied new-family design contribution "
+                         "(<family>.py, designs/...). This tool does all other port steps")
+    ap.add_argument("--design-ref", default="",
+                    help="a git ref (commit/branch) holding the contribution, e.g. "
+                         "FETCH_HEAD from the PR fork; extracted into the work dir")
     ap.add_argument("--family", default="", help="the recipe to build against. For an unknown "
                     "architecture this overrides the nearest recipe chosen by geometry; also "
                     "the conservative oflm add hint")
@@ -1162,6 +1403,27 @@ def main() -> int:
     ap.add_argument("--ids", default="1,2,3", help="token ids for numeric validation")
     ap.add_argument("--base-set", default="", help="baseline kernel set for decode-gates")
     args = ap.parse_args()
+
+    # A design contribution is installed FIRST: derivation and the nearest-recipe
+    # check need the new family's recipe to exist. The contribution supplies only
+    # kernel arithmetic; registration, spec placement and gates stay in this tool.
+    if args.design_ref:
+        if not args.family:
+            ap.error("--design-ref requires --family <name>")
+        work_root = Path(args.work) if args.work else ROOT / "build" / "new-family" / "contrib"
+        contrib_path = contribution_from_ref(args.design_ref, args.family, work_root)
+        print(f"-- design contribution: extracted from {args.design_ref} into {contrib_path}")
+        args.design_contrib = str(contrib_path)
+    if args.design_contrib:
+        contrib_family = args.family or Path(args.design_contrib).name
+        installed = install_design_contribution(
+            Path(args.design_contrib), contrib_family, args.dry_run, args.force)
+        verb = "would install" if args.dry_run else "installed"
+        print(f"-- design contribution: {verb} for family {contrib_family!r} "
+              f"from {args.design_contrib}")
+        print(f"   recipe: {installed['recipe']} ({len(installed['designs'])} design files)")
+        if not args.family:
+            args.family = contrib_family
 
     repo = args.repo_opt or args.repo
     if not repo and not args.gguf:

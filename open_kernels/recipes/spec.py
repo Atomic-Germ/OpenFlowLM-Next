@@ -18,7 +18,11 @@ from typing import Any, Mapping
 
 LINEAR, FULL, DENSE, DENSE_LOCAL = "linear_attention", "full_attention", "dense", "dense_local"
 SHORT_CONV = "short_conv"                             # LFM2: a short depthwise causal conv INSTEAD of attention
-LAYER_TYPES = (LINEAR, FULL, DENSE, DENSE_LOCAL, SHORT_CONV)   # dense_local: a dense layer with sliding-window attention
+# KV-shared layer kinds: a layer with no K/V projection of its own reads the
+# cache of an earlier layer of the same attention kind (Gemma 4 E2B/E4B).
+DENSE_SHARED, DENSE_LOCAL_SHARED = "dense_shared", "dense_local_shared"
+LAYER_TYPES = (LINEAR, FULL, DENSE, DENSE_LOCAL, SHORT_CONV,
+               DENSE_SHARED, DENSE_LOCAL_SHARED)   # dense_local: a dense layer with sliding-window attention
 # Adding a member here is free: `layer_types` is one field and no shipped spec uses the new
 # value, so no hash moves. Adding a dataclass FIELD is not - spec_hash() covers every field.
 
@@ -121,6 +125,10 @@ class ModelSpec:
     # instead of the routed experts. 0 on every other family and elided from
     # to_dict() when zero, so no existing spec_hash moves.
     dense_lead: int = 0
+    # General model properties from GGUF/HF headers, not family-specific. 0 = absent;
+    # elided from to_dict() at the default so no shipped spec's hash moves.
+    ple_dim: int = 0                  # per-layer input embedding width (hidden_size_per_layer_input)
+    intermediate_shared: int = 0      # FFN width of KV-shared layers (0 = intermediate)
     extra: dict = field(default_factory=dict)   # informational (model name, source)
 
     # ---- derived
@@ -291,6 +299,10 @@ class ModelSpec:
             del d["norm_groups"]   # what every shipped spec serialised before the field existed
         if d["dense_lead"] == 0:
             del d["dense_lead"]    # LFM2.5's, likewise: absent on every other family
+        if d["ple_dim"] == 0:
+            del d["ple_dim"]
+        if d["intermediate_shared"] == 0:
+            del d["intermediate_shared"]
         for k in GEMMA4_FIELDS:
             if d[k] == _DEFAULTS[k]:
                 del d[k]           # the Gemma 4 fields, likewise: absent on every other family
@@ -353,6 +365,13 @@ class ModelSpec:
     # `serves()`.
     _KERNEL_INDEPENDENT = ("num_layers", "real_vocab", "extra", "layer_types", "vocab")
 
+    # Engine/adapter families that run on another family's RECIPE. `family`
+    # names the engine (details.family in the registry), but the kernels are
+    # built by the recipe; when two engine names share one recipe they must
+    # share a kernel hash or the installer refuses a set that perfectly fits
+    # (Phi-4-mini: config says `phi4`, the kernels were built as `phi3`).
+    _KERNEL_FAMILY_ALIAS = {"phi4": "phi3"}
+
     def kernel_hash(self, ignore: tuple[str, ...] = ()) -> str:
         """The hash of the geometry the KERNELS depend on.
 
@@ -368,6 +387,8 @@ class ModelSpec:
         for k in (*self._KERNEL_INDEPENDENT, *ignore):
             d.pop(k, None)
         d["layer_types"] = sorted(set(self.layer_types))   # which designs, not how many
+        # Engine aliases (phi4 -> phi3) share the recipe, so share the hash.
+        d["family"] = self._KERNEL_FAMILY_ALIAS.get(d.get("family"), d.get("family"))
         # The eps rides in the norm design's env as f"{eps:g}", so the two
         # spellings of it ("1e-06" and the f32-rounded "9.999999974752427e-07")
         # compile the same kernel -- the hash must not tell them apart.
@@ -449,9 +470,13 @@ class ModelSpec:
         hidden = first("embedding_length")
         heads = max(first("attention.head_count", 1), 1)
         kv = first("attention.head_count_kv", heads)
-        head_dim = first("attention.key_length") or hidden // heads
+        # A model with distinct sliding / global head dims uses the SWA width as
+        # its base head (the global width is a second geometry a recipe derives).
+        head_dim = (first("attention.key_length_swa")
+                    or first("attention.key_length") or hidden // heads)
         # llama.cpp writes 0 for "rotate the whole head" on some architectures.
-        rotary = first("rope.dimension_count") or head_dim
+        rotary = (first("rope.dimension_count_swa")
+                  or first("rope.dimension_count") or head_dim)
         try:
             theta = float(raw("rope.freq_base"))
         except (TypeError, ValueError):

@@ -131,13 +131,29 @@ and `build-new-spec.py` own SPEC -> BUILD -> GATE -> CATALOGUE -> REBUILD ->
 REGISTER. What it adds is the front door for "onboard this repo".
 
 **It is not a sibling of `build-new-spec`.** `build-new-spec` takes a known
-recipe and *finishes* a size end to end. `build-new-family` **begins a port
-effort**: it tries building the new model against the nearest existing recipe,
-and if that succeeds the case was only a new size / new spec after all (Bonsai
-needed just a Q2_0 GGUF reader, not a family). If it hits a wall, that wall is
-the signal that real arithmetic port work is required — the tool hands you the
-evidence and stops. Do not read a `would_extend` result as "the family was
-built".
+recipe and *finishes* a size end to end. `build-new-family` is the ONLY way to
+add a new family; `build-new-spec` alone cannot. It tries the nearest existing
+recipe first, and if that succeeds the case was only a new size / new spec after
+all (Bonsai needed just a Q2_0 GGUF reader, not a family). A wall names the
+arithmetic the closest recipe lacks.
+
+When that arithmetic cannot be derived, a dev supplies it as a **design
+contribution** — still through this one tool:
+
+```bash
+oflm dev build-new-family <repo> --design-contrib <dir> --family <name>
+```
+
+The dir carries `recipe.py` (the new family's recipe) and `designs/...` (new
+layer-kind kernels). The tool installs them, derives the spec (promoting
+newly-seen GGUF keys like PLE / shared-KV counts into the candidate), registers
+the family, places the spec, and runs `build-new-spec` and the gates. Everything
+except the kernel arithmetic is the toolkit's job.
+
+Partial steps are normal: like `oflm add` and `build-new-spec`, this tool grew
+by degrees. A wall is honest reporting of missing compatibility, not a reason
+to refuse a model that can mostly run (a 40B model runs on 27B kernels with
+step prefill, and says so in the log).
 
 1. **SPEC** — GGUF-header first; for a GGUF-only repo it scans **every** GGUF
    path, so a dynamic quant in `UD-Q4_K_XL/...-00001-of-00004.gguf` is a geometry
@@ -316,6 +332,7 @@ allows only the build stamps in the xclbin to differ.
 | `status: would_extend` from `build-new-family` | the GGUF/config names an architecture no recipe owns | the nearest recipe was tried as a starting point; a clean build means it was only a new size, a wall means begin the port with `open-family-addition`. Read `build/new-family/<repo>/RESEARCH.md` either way |
 | `status: weights_blocked` from `build-new-family` | the geometry hash matched a checked-in spec, but `oflm add --dry-run` refused every GGUF (unsupported quant or unknown tensor type) | no build/install/gate is attempted; the weights must be converted to a supported quant first -- a geometry match does not make a weight file loadable |
 | `no open kernels found` at load | the model directory has no `open_kernels` link and no set matches | re-run `oflm add`, or check `OFLM_OPEN_KERNELS_DIR` |
+| `no installed set has this geometry` for a newly built set | engine family and recipe family differ (Phi-4-mini: config `phi4`, built spec `phi3`) | `ModelSpec._KERNEL_FAMILY_ALIAS` maps engine names to their recipe family for the kernel hash; `details.family` stays the engine name. If a new alias hits this, add it there — not in the name prefix table |
 | `model.gguf` present but no `gguf` section | a GGUF install linked a q4nx-only set | re-export the set; the engine swaps the whole manifest view |
 
 ## Where to go next

@@ -20,7 +20,8 @@ STACK = 0x1800
 CHUNK = 5120
 Z_ROW = 2048        # one row of z: 512 fp32, one x element
 LORA_K = 256        # the B tile's width
-JMAX = 32           # jobs a table holds
+JMAX = 64           # jobs a table holds (raised from 32: a wide-FF geometry needed
+                    # 34 jobs, and the extra 3584 B of table still fits the L1 budget)
 HEAD_JMAX = 2       # the head's table (mode 2): its first tile, then every other tile
 # a job's fields, as the cores' table stores them (dxl_job.cc reads the same order)
 FIELDS = ("S", "BT", "CPS", "NDRAIN", "KS", "MODE", "OFF", "B0", "S0", "KT", "DMODE", "G0", "NPREP", "REP")

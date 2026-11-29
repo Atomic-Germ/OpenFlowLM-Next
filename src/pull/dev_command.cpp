@@ -205,6 +205,9 @@ void print_help() {
         << "                             delegation + named walls) (wraps\n"
         << "                             utilities/gen-family-recipe.py)\n"
         << "      e.g. oflm dev gen-family-recipe --spec <spec> --family <name> --dry-run\n"
+        << "  import-pieces <url> <ref>  Import geometry/arithmetic pieces from another fork\n"
+        << "                             into a local staging tree (wraps utilities/import-pieces.py)\n"
+        << "      e.g. oflm dev import-pieces <url> <branch> --family gemma4e --dry-run\n"
         << "  op-gate [args...]          Validate missing catalogue points by running fixtures\n"
         << "                             (wraps utilities/op-gate.py)\n"
         << "      e.g. oflm dev op-gate --spec qwen3-8b\n"
@@ -217,8 +220,8 @@ void print_help() {
         << "  help                       Show this help\n\n"
         << "Aliases accepted: --build-new-family, --build-new-spec, --probe-sizes,\n"
         << "                  --export-kernels, --register-alias, --derive-recipe,\n"
-        << "                  --gen-family-recipe, --op-gate, --clean-specs, --env-check,\n"
-        << "                  new-spec, run-kernel, harness, run_kernel.\n\n"
+        << "                  --gen-family-recipe, --import-pieces, --op-gate, --clean-specs,\n"
+        << "                  --env-check, new-spec, run-kernel, harness, run_kernel.\n\n"
         << "Notes:\n"
         << "  - Geometry is the identity: new sizes of supported families are specs + builds,\n"
         << "    not new kernel code. `build-new-spec` runs SPEC->BUILD->GATE->CATALOGUE->REBUILD->REGISTER.\n"
@@ -412,6 +415,9 @@ int run(int argc, char* argv[]) {
     }
     if (cmd == "gen-family-recipe") {
         return run_script(repo, "utilities/gen-family-recipe.py", argc - 1, argv + 1, false);
+    }
+    if (cmd == "import-pieces") {
+        return run_script(repo, "utilities/import-pieces.py", argc - 1, argv + 1, false);
     }
     if (cmd == "build-new-spec" || cmd == "new-spec") {
         return run_script(repo, "utilities/build-new-spec.py", argc - 1, argv + 1, true);

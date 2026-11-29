@@ -431,7 +431,12 @@ def gate_points(spec, spec_path: Path, py, env, harness, *, dry: bool = False,
             continue
         note = f"{spec_path.stem} (utilities/op-gate.py: the {op} fixture at this geometry)"
         print(f"-- gate {op} {kw}", flush=True)
-        fn(spec, kw, py, env, harness, note, dry)
+        try:
+            fn(spec, kw, py, env, harness, note, dry)
+        except GateError as exc:
+            # Name the point that failed so build-new-spec can record it as
+            # UNGATED instead of confusing one bad fixture with the whole run.
+            raise GateError(f"op-gate: {op} {kw} fixture failed: {exc}") from exc
         done.append((op, kw))
         if not dry:
             _reload_catalogue()
