@@ -23,6 +23,21 @@ WHAT THE WEIGHT FILE SAYS IS THE AUTHORITY
     a Qwen3.5-9B). `derive_family()` documents that precedence; the installed
     kernel set is the final fallback for a model whose own content names none.
 
+WHEN TOKENIZER SOURCES DISAGREE, UNION CONTROL TOKENS BY NAME
+    The GGUF wins on geometry, but stopping is different: when tokenizer_config,
+    generation_config, config.json, special_tokens_map/added_tokens and the
+    GGUF header disagree, a model can be missing a stop token and generate past
+    its turn boundary (the "model bug" llama.cpp hacks around). An extra end
+    token it never emits is harmless. `normalize_tokenizer_config()` therefore
+    unions end-of-turn ids from every source it can reach. An id is local to a
+    vocabulary (Bonsai's 248k vs its base's 150k), so only the installed
+    tokenizer's own ids are used directly; ids from other files are translated
+    by token STRING. Mid-stream markers like <think> are never added -- a
+    reasoning model emits those, and stopping on them truncates the answer.
+    The BOS id is never added either: "BOS where the EOS belongs" leaves the
+    real end-of-turn token out of the engine's stop set, so the model keeps
+    generating past its turn.
+
 KERNEL SETS ARE CHOSEN BY GEOMETRY, NOT BY NAME
     `scan_kernel_sets()` asks each installed set whether it SERVES the model via
     `ModelSpec.serves()`: same kernel hash, and a head at least as wide as the
@@ -2217,15 +2232,123 @@ def _tokenizer_vocab_size(target) -> int:
         return 0
 
 
-def normalize_tokenizer_config(target, repo, bases, modelscope=False):
-    """FLM reads eos_token_id (array) / bos_token_id from tokenizer_config.json;
-    stock HF repos keep them in generation_config.json -- merge them over.
+def _json_dict(path):
+    """A JSON object from a config file, or {} when missing/unreadable."""
+    try:
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return d if isinstance(d, dict) else {}
 
-    A GGUF install may carry a tokenizer whose vocab differs from its base
-    model's (Bonsai's 248k vs Qwen3.5's ~150k). In that case the ids in the
-    base's generation_config/config mean DIFFERENT tokens, and unioning them
-    into tokenizer_config makes the engine stop on, or loop over, the wrong
-    ones. The GGUF's own ids are authoritative; skip the base merge then.
+
+# End-of-turn / end-of-sequence control tokens. Only these join the stop set:
+# a reasoning model DOES emit tokens like <think> mid-stream, and stopping on
+# those would cut the answer off. An extra end token it never emits is harmless.
+_END_TOKEN_RE = re.compile(r"eos|eot|eom|end|stop|turn", re.IGNORECASE)
+
+
+def _is_end_token(name):
+    return isinstance(name, str) and bool(_END_TOKEN_RE.search(name))
+
+
+def _token_string(value):
+    """The string an HF token field holds -- a bare string or a {"content": ...}."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict) and isinstance(value.get("content"), str):
+        return value["content"]
+    return None
+
+
+def _end_token_strings(doc):
+    """End-token STRINGS named by an HF config dict.
+
+    An id is only meaningful inside the vocabulary that defined it; a token
+    NAME travels between a GGUF's vocabulary and its base repo's. `eos_token`
+    is always included; additional special tokens are included only when
+    their name says they end a turn (so <think> is never mistaken for a stop
+    token). `bos_token` is deliberately NOT here: the BOS id going into the
+    eos array is the "BOS where the EOS belongs" bug -- the engine would stop
+    on the beginning of a message and the real end-of-turn token goes on
+    generating past its boundary.
+    """
+    if not isinstance(doc, dict):
+        return set()
+    out = set()
+    eos = _token_string(doc.get("eos_token"))
+    if eos:
+        out.add(eos)
+    for v in doc.get("additional_special_tokens") or []:
+        name = _token_string(v) if isinstance(v, dict) else v
+        if _is_end_token(name):
+            out.add(name)
+    return out
+
+
+def _bos_token_strings(doc):
+    """The bos-token STRING a config names, if any (for resolving its id)."""
+    return set(filter(None, (_token_string(doc.get("bos_token")),)) if isinstance(doc, dict) else ())
+
+
+def _end_token_ids(target):
+    """Ids of end-of-turn tokens in the installed tokenizer.json's added_tokens.
+
+    These ids are in the INSTALLED vocabulary, so unlike a base repo's raw ids
+    they stay correct when a GGUF carries a different vocabulary. Listing an
+    extra end token the model never emits is harmless; missing one makes it
+    generate past the turn boundary.
+    """
+    tj = _json_dict(Path(target) / "tokenizer.json")
+    return {a["id"] for a in (tj.get("added_tokens") or [])
+            if isinstance(a, dict) and isinstance(a.get("id"), int)
+            and _is_end_token(a.get("content"))}
+
+
+def _gguf_control_strings(target):
+    """Control-token strings from the GGUF's own tokenizer header (types 2/3/4)."""
+    gguf = Path(target) / "model.gguf"
+    if not gguf.is_file():
+        return set()
+    try:
+        inv = read_gguf_inventory(str(gguf), limit_mb=32)
+    except Exception:
+        return set()
+    kv = inv[0] if inv else {}
+    tokens = kv.get("tokenizer.ggml.tokens") or []
+    types = kv.get("tokenizer.ggml.token_type") or []
+    return {tok for i, tok in enumerate(tokens)
+            if _is_end_token(tok) and (types[i] if i < len(types) else 1) in (2, 3, 4)}
+
+
+def _eos_ids_in(doc):
+    """eos ids from a config dict, whichever spelling HF used (int or array)."""
+    if not isinstance(doc, dict):
+        return set()
+    v = doc.get("eos_token_id")
+    if isinstance(v, int):
+        return {v}
+    if isinstance(v, list):
+        return {int(x) for x in v if isinstance(x, int)}
+    return set()
+
+
+def normalize_tokenizer_config(target, repo, bases, modelscope=False, force=False):
+    """The engine stops on / filters only the ids in tokenizer_config.json.
+    Union eos ids from every source we can reach: the installed tokenizer's
+    own end tokens, tokenizer_config, generation_config, config.json (top
+    level and text tower), special_tokens_map, added_tokens and the GGUF
+    header. Extra control tokens the model will never emit are harmless; a
+    missing one makes it generate past the turn boundary.
+
+    A GGUF may carry a vocabulary that differs from its base repo's (Bonsai's
+    248k vs Qwen3.5's ~150k). A raw id from the base config then names a
+    DIFFERENT token here (the wrong-stop / repetition-loop bug), so ids from
+    other files are translated by token STRING through the installed
+    tokenizer before being added. When the vocabularies match, raw ids are
+    unioned as before (Gemma 4's <turn|> 106 lives only in generation_config).
+
+    `force` (the --refresh path) re-fetches the sidecar configs from the repo
+    and the base chain instead of reusing an installed/old copy.
     """
     tc = target / "tokenizer_config.json"
     if not tc.is_file():
@@ -2259,93 +2382,132 @@ def normalize_tokenizer_config(target, repo, bases, modelscope=False):
         # without writing left the engine to refuse the model.
         tc.write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
     need_bos = cfg.get("bos_token") is not None and "bos_token_id" not in cfg
-    # HF spells the eos ids three ways: tokenizer_config's array (one id, from the
-    # name resolution above -- Gemma 4 turns are ended by <turn|>, id 106, and that
-    # id is in generation_config.json / config.json, never in the GGUF's eos),
-    # generation_config.json's array, and config.json's (top level or the text tower).
-    # The engine reads the array, so union every source rather than pick one.
-    eos_ids: set[int] = set()
-    if isinstance(cfg.get("eos_token_id"), list):
-        eos_ids.update(x for x in cfg["eos_token_id"] if isinstance(x, int))
-    g = None
+
+    # generation_config.json from the install, the repo and the base chain.
+    # A local-directory install passes the dir as `repo`; fetching an HF id
+    # from it is meaningless, and gated bases may have nothing to offer.
     gc = target / "generation_config.json"
     repo_gen = None
-    # A local-directory install passes the directory path as `repo`; fetching
-    # generation_config.json from it as an HF id is meaningless (and raises),
-    # so only attempt it when `repo` is a remote id.
     if not Path(repo).is_dir():
         try:
-            repo_gen = fetch_from_repo(repo, "generation_config.json", gc, modelscope=modelscope)
+            repo_gen = fetch_from_repo(repo, "generation_config.json", gc, modelscope=modelscope,
+                                       force=force)
         except Exception:
             repo_gen = None
-    # Base fetches here must not fail the install: a gated base (401/403)
-    # simply has no generation_config to offer, and the caller already fell
-    # back to the GGUF-embedded tokenizer when that happened.
     base_gens = []
     for b in bases:
         try:
-            base_gens.append(fetch_from_repo(b, "generation_config.json", gc, modelscope=modelscope))
+            base_gens.append(fetch_from_repo(b, "generation_config.json", gc, modelscope=modelscope,
+                                             force=force))
         except Exception:
             base_gens.append(None)
-    for cand in [gc, repo_gen] + base_gens:
-        if cand and Path(cand).is_file():
-            try:
-                g = json.loads(Path(cand).read_text(encoding="utf-8"))
-            except Exception:
-                g = None
-            if g and (isinstance(g.get("eos_token_id"), list) or
-                      need_bos and isinstance(g.get("bos_token_id"), int)):
-                break
-    # A GGUF whose vocab differs from the installed tokenizer's owns its ids:
-    # ids from the base chain's generation_config/config would name DIFFERENT
-    # tokens here (the wrong-stop / repetition-loop bug). Keep only what
-    # tokenizer_config.json already carries (the GGUF's own ids, or the
-    # matching base repo's ids).
+    gen_docs = [_json_dict(p) for p in [gc, repo_gen] + base_gens if p and Path(p).is_file()]
+    picked_gen = next((d for d in gen_docs if isinstance(d.get("eos_token_id"), list) or
+                       (need_bos and isinstance(d.get("bos_token_id"), int))), {})
+    mcfg = _json_dict(target / "config.json")
+    conf_docs = [mcfg, mcfg.get("text_config") or {}]
+
+    # special_tokens_map.json and added_tokens.json name control tokens but
+    # are never copied into the model dir (the engine does not read them).
+    # Read them from the install and the base chain in a temp dir so they do
+    # not become part of the install.
+    control_docs = [cfg] + gen_docs + conf_docs
+    added_names = set()
+    with tempfile.TemporaryDirectory(prefix="oflm-control-") as td:
+        td = Path(td)
+
+        def _docs_for(name):
+            out = []
+            installed = target / name
+            if installed.is_file():
+                out.append(_json_dict(installed))
+            for i, b in enumerate(bases):
+                dest = td / f"{i}-{name}"
+                try:
+                    got = fetch_from_repo(b, name, dest, modelscope=modelscope, force=force)
+                except Exception:
+                    got = None
+                if got and Path(got).is_file():
+                    doc = _json_dict(got)
+                    out.append(doc)
+                    if name == "added_tokens.json":
+                        added_names.update(k for k, v in doc.items()
+                                           if _is_end_token(k) and isinstance(v, int))
+            return out
+
+        control_docs += _docs_for("special_tokens_map.json")
+        control_docs += _docs_for("added_tokens.json")
+
+    control_names = added_names | _gguf_control_strings(target)
+    for d in control_docs:
+        control_names |= _end_token_strings(d)
+
+    # One read of tokenizer.json for all the name -> id translations: a large
+    # vocab can be tens of MB, and models name hundreds of control tokens.
+    tj = _json_dict(Path(target) / "tokenizer.json")
+    name_to_id = {}
+    for a in (tj.get("added_tokens") or []):
+        if (isinstance(a, dict) and isinstance(a.get("content"), str)
+                and isinstance(a.get("id"), int)):
+            name_to_id.setdefault(a["content"], a["id"])
+    for k, v in ((tj.get("model") or {}).get("vocab") or {}).items():
+        if isinstance(k, str) and isinstance(v, int):
+            name_to_id.setdefault(k, v)
+
     gguf_vocab = _gguf_vocab_size(target)
     installed_vocab = _tokenizer_vocab_size(target)
     vocab_mismatch = bool(gguf_vocab and installed_vocab and gguf_vocab != installed_vocab)
-    if vocab_mismatch:
-        log("[INFO] GGUF vocabulary differs from the installed tokenizer; keeping the "
-            "GGUF's own eos/bos ids (not merging the base model's ids)")
-        return
 
-    # Union the generation_config's ids (whole chain's best file won the loop) with
-    # config.json's, top level and text tower; a key the config omits contributes none.
-    cfg_path = target / "config.json"
-    conf_ids: set[int] = set()
-    conf_bos: int | None = None
-    if not vocab_mismatch and cfg_path.is_file():
-        try:
-            mcfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except Exception:
-            mcfg = {}
-        for c in (mcfg, mcfg.get("text_config") or {}):
-            v = c.get("eos_token_id")
-            if isinstance(v, int):
-                conf_ids.add(v)
-            elif isinstance(v, list):
-                conf_ids.update(int(x) for x in v if isinstance(x, int))
-            b = c.get("bos_token_id")
-            if isinstance(b, int):
-                conf_bos = b
-    if isinstance(g, dict) and isinstance(g.get("eos_token_id"), list):
-        eos_ids.update(int(x) for x in g["eos_token_id"] if isinstance(x, int))
-    eos_ids.update(conf_ids)
+    # The installed tokenizer's own control-token ids and every control token
+    # NAME from any source (resolved into this vocabulary) are always safe to
+    # add -- even when the base repo's raw ids are not.
+    eos_ids = _eos_ids_in(cfg) | _end_token_ids(target)
+    for name in control_names:
+        tid = name_to_id.get(name)
+        if tid is not None:
+            eos_ids.add(tid)
+    if vocab_mismatch:
+        log("[INFO] GGUF vocabulary differs from the installed tokenizer; merging "
+            "control tokens by name, not by the base repo's ids")
+    else:
+        # Same vocabulary: the base config's raw ids name the same tokens here.
+        for d in gen_docs + conf_docs:
+            eos_ids |= _eos_ids_in(d)
+
     merged_eos = sorted(eos_ids)
-    changed_list = []
+    changed = []
     if merged_eos != sorted(set(cfg.get("eos_token_id") or [])):
         cfg["eos_token_id"] = merged_eos
-        changed_list.append("eos")
-    g_bos = g.get("bos_token_id") if isinstance(g, dict) else None
-    bos_src = g_bos if isinstance(g_bos, int) else conf_bos
-    if need_bos and isinstance(bos_src, int):
-        cfg["bos_token_id"] = bos_src
-        changed_list.append("bos")
-    if not changed_list:
+        changed.append("eos")
+    if need_bos:
+        bos_id = None
+        if not vocab_mismatch:
+            b = picked_gen.get("bos_token_id")
+            if isinstance(b, int):
+                bos_id = b
+            if bos_id is None:
+                for d in conf_docs:
+                    if isinstance(d.get("bos_token_id"), int):
+                        bos_id = d["bos_token_id"]
+                        break
+        if bos_id is None:
+            # Translate a named bos token from any config into this vocabulary.
+            names = _bos_token_strings(cfg)
+            for d in control_docs:
+                names |= _bos_token_strings(d)
+            for name in names:
+                tid = name_to_id.get(name)
+                if tid is not None:
+                    bos_id = tid
+                    break
+        if bos_id is not None:
+            cfg["bos_token_id"] = bos_id
+            changed.append("bos")
+    if not changed:
         return
     tc.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    log("[INFO] merged eos/bos ids into tokenizer_config.json (union of config.json / "
-        "generation_config.json)")
+    log("[INFO] merged control-token ids into tokenizer_config.json (union of "
+        "tokenizer.json end tokens / config.json / generation_config.json / the GGUF)")
 
 
 def _parse_base_model_frontmatter(text):
@@ -2548,7 +2710,8 @@ def _gguf_remote_map(gguf_name, available):
         return {"model.gguf": gguf_name}
 
 
-def fetch_assets(repo_id, target, modelscope=False, verify=True, force=False, quiet=False, gguf_name=None, want=None):
+def fetch_assets(repo_id, target, modelscope=False, verify=True, force=False, quiet=False,
+                 gguf_name=None, want=None, keep=None):
     """Populate target/ with the model files; returns the list of files present.
 
     With gguf_name set (the GGUF-direct path) the wanted set is the tokenizer
@@ -2556,7 +2719,12 @@ def fetch_assets(repo_id, target, modelscope=False, verify=True, force=False, qu
     every later part lands beside it as model.gguf-NNNNN-of-NNNNN, which is the
     form GgufFile maps as one logical model. Otherwise the default is ALL_FILES;
     an explicit `want` list overrides it (used by the NPU-embedding path, which
-    fetches a safetensors checkpoint, not model.q4nx)."""
+    fetches a safetensors checkpoint, not model.q4nx).
+
+    `keep` names installed files that are never overwritten, even with
+    `force=True` -- the `--refresh` path re-fetches everything else while the
+    weights (model.gguf and its shards, model.q4nx, ...) stay untouched."""
+    keep = keep or set()
     obtained = []
     target.mkdir(parents=True, exist_ok=True)
     domain = None
@@ -2584,7 +2752,7 @@ def fetch_assets(repo_id, target, modelscope=False, verify=True, force=False, qu
             if remote not in entries:
                 continue
             dest = target / fname
-            if dest.is_file() and not force:
+            if dest.is_file() and (fname in keep or not force):
                 obtained.append(fname)
                 continue
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -2619,7 +2787,7 @@ def fetch_assets(repo_id, target, modelscope=False, verify=True, force=False, qu
         if remote not in entries:
             continue
         dest = target / fname
-        if dest.is_file() and not force:
+        if dest.is_file() and (fname in keep or not force):
             obtained.append(fname)
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -2640,7 +2808,10 @@ def fetch_assets(repo_id, target, modelscope=False, verify=True, force=False, qu
     return obtained
 
 
-def copy_from_dir(src_dir, target, force=False, gguf_name=None, want=None):
+def copy_from_dir(src_dir, target, force=False, gguf_name=None, want=None, keep=None):
+    # `keep` (the --refresh path): installed files that are never overwritten,
+    # even with force=True -- the weights stay while the rest is rebuilt.
+    keep = keep or set()
     src_dir = Path(src_dir)
     if gguf_name:
         available = [str(p.relative_to(src_dir)) for p in src_dir.rglob("*.gguf")]
@@ -2656,7 +2827,7 @@ def copy_from_dir(src_dir, target, force=False, gguf_name=None, want=None):
         src = src_dir / gguf_map.get(fname, fname)
         if src.is_file():
             dest = target / fname
-            if dest.is_file() and (not force or src.resolve() == dest.resolve()):
+            if dest.is_file() and (fname in keep or not force or src.resolve() == dest.resolve()):
                 obtained.append(fname)
                 continue
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -4149,8 +4320,9 @@ def install_diffusion_gguf(args, repo, gguf_name, local_dir, dir_name):
             "then oflm add the directory it writes")
     models_root = models_root_dir(args.models_root)
     target = models_root / dir_name
+    rebuild = args.force or args.refresh
     if target.is_symlink():
-        if not args.force:
+        if not rebuild:
             raise SystemExit(f"{target} is a link to {target.resolve()}; --force replaces it")
         target.unlink()
 
@@ -4203,11 +4375,12 @@ def install_bundle(args, source, dir_name, modelscope=False):
         raise SystemExit(f"{system_list} has no flux2-klein entry to install a bundle against")
     models_root = models_root_dir(args.models_root)
     target = models_root / dir_name
+    rebuild = args.force or args.refresh
     # A link here is a previous install that pointed at the build directory (what
     # register-bundle.py does). Writing through it would edit the SOURCE: with --force it
     # even unlinked the source's files one by one. Replace the link with a real directory.
     if target.is_symlink():
-        if not args.force:
+        if not rebuild:
             raise SystemExit(f"{target} is a link to {target.resolve()}; --force replaces it "
                              f"with a real directory")
         target.unlink()
@@ -4245,7 +4418,7 @@ def install_bundle(args, source, dir_name, modelscope=False):
         if src_kernels.is_dir() and target.resolve() != source.resolve():
             dst = target / "open_kernels"
             if dst.is_symlink() or dst.exists():
-                if args.force:
+                if rebuild:
                     shutil.rmtree(dst, ignore_errors=True)
             if not dst.exists():
                 shutil.copytree(src_kernels, dst, copy_function=os.link)
@@ -4295,7 +4468,7 @@ def install_bundle(args, source, dir_name, modelscope=False):
     entry["image_edit_sizes"] = sorted(int(r) for r in bundle.get("edits", {}))
     tag = derive_tag(dir_name, args.tag or args.name, entry["size"])
     tag = register(entry, user_settings_path(args.config), system_registry,
-                   force=args.force, name_override=args.name, tag=tag)
+                   force=rebuild, name_override=args.name, tag=tag)
     log(f"[INFO] Registered tag '{tag}' in {user_settings_path(args.config)}")
     log(f"[INFO] {tag}: {len(entry['files'])} files, {entry['size'] / 2**30:.2f} GiB, "
         f"layout {layout}, sizes {entry.get('image_sizes')}"
@@ -4321,7 +4494,12 @@ def main():
     ap.add_argument("--open-kernels", help="open kernel set for this model (a directory holding manifest.json); default: the installed set whose manifest spec_hash matches")
     ap.add_argument("--no-xclbin", action="store_true", help="Do not create the xclbins symlink (nor the open-kernels link, unless --open-kernels is given)")
     ap.add_argument("--no-verify", action="store_true", help="Skip sha256 verification of downloads")
-    ap.add_argument("--force", action="store_true", help="Overwrite existing model files/links")
+    ap.add_argument("--force", action="store_true", help="Overwrite existing model files/links, including the weights")
+    ap.add_argument("--refresh", action="store_true",
+                    help="Rebuild every model file except the weights: config, tokenizer, chat "
+                         "template and links are re-fetched/re-derived, but model.gguf "
+                         "(and its shards), model.q4nx and .npue containers are left alone. "
+                         "Like --force for everything else, without re-downloading weights.")
     ap.add_argument("--mmproj", default="",
                     help="a repo to take this model's vision projector from, when its own repo "
                          "and its base's do not carry one (a *mmproj*.gguf at the root is used)")
@@ -4334,6 +4512,11 @@ def main():
     ap.add_argument("--verbose", action="store_true",
                     help="show which GGUF candidates were passed over, and why")
     args = ap.parse_args()
+    # --refresh is --force for every file EXCEPT the weights: rebuilt config,
+    # tokenizer and links, existing weights left in place. Both flags together
+    # mean a full --force (weights included).
+    rebuild = args.force or args.refresh
+    keep_weights = args.refresh and not args.force
 
     # Hugging Face is the default hub; --modelscope opts in explicitly and a
     # modelscope.ai/.cn URL implies it on its own.
@@ -4623,6 +4806,18 @@ def main():
             raise
     npue_embed = family in NPU_EMBED_FAMILIES
     whisper_model = family in WHISPER_FAMILIES
+    # --refresh: force every file EXCEPT the weights. The helpers take `keep`
+    # so an existing model.gguf (and its shards), q4nx container or safetensors
+    # checkpoint is left byte-for-byte alone while the rest is rebuilt.
+    if keep_weights:
+        if gguf_mode:
+            keep_files = set(gguf_installed)
+        elif npue_embed:
+            keep_files = {"model.safetensors"}
+        else:
+            keep_files = {"model.q4nx", "vision_weight.q4nx", "audio_weight.q4nx"}
+    else:
+        keep_files = set()
     if npue_embed:
         # NPU-embedding (NpuEmbeddings) model: the authoritative registry entry
         # carries `npue_design_family` + the safetensors file list, and the engine
@@ -4732,7 +4927,7 @@ def main():
             # reads model.gguf and dequantizes); it needs no f32-scale GGUF-direct
             # open_kernels manifest. Just confirm the family is recognized.
             xclbin_source = "Embedding-Gemma-300M-OpenNPU2"
-        elif family in GGUF_DIRECT_UNREADY and not args.force:
+        elif family in GGUF_DIRECT_UNREADY and not rebuild:
             # It would install, load and answer -- wrongly. Refuse by name, and say how
             # to see it anyway (--force), because the numerics work needs to run it.
             raise SystemExit(
@@ -4888,9 +5083,9 @@ def main():
         if not args.quiet:
             log(f"[INFO] Using local model directory: {local_dir}")
         target.mkdir(parents=True, exist_ok=True)
-        files = copy_from_dir(local_dir, target, force=args.force,
+        files = copy_from_dir(local_dir, target, force=rebuild,
                               gguf_name=gguf_name if gguf_mode else None,
-                              want=NPU_EMBED_FILES if npue_embed else None)
+                              want=NPU_EMBED_FILES if npue_embed else None, keep=keep_files)
     else:
         snapshot = ms_cache_snapshot(repo) if modelscope else hf_cache_snapshot(repo)
         # A cache that holds the repo but not the file we want is no use: the
@@ -4905,16 +5100,16 @@ def main():
             if not args.quiet:
                 log(f"[INFO] Found local {'ModelScope' if modelscope else 'HF'} cache: {snapshot}")
             target.mkdir(parents=True, exist_ok=True)
-            files = copy_from_dir(snapshot, target, force=args.force,
+            files = copy_from_dir(snapshot, target, force=rebuild,
                                   gguf_name=gguf_name if gguf_mode else None,
-                                  want=NPU_EMBED_FILES if npue_embed else None)
+                                  want=NPU_EMBED_FILES if npue_embed else None, keep=keep_files)
         else:
             if not args.quiet:
                 log(f"[INFO] Downloading model files from {'ModelScope' if modelscope else 'Hugging Face'}: {repo}")
             target.mkdir(parents=True, exist_ok=True)
-            files = fetch_assets(repo, target, modelscope, verify=not args.no_verify, force=args.force,
+            files = fetch_assets(repo, target, modelscope, verify=not args.no_verify, force=rebuild,
                                  quiet=args.quiet, gguf_name=gguf_name if gguf_mode else None,
-                                 want=NPU_EMBED_FILES if npue_embed else None)
+                                 want=NPU_EMBED_FILES if npue_embed else None, keep=keep_files)
 
     if npue_embed:
         if gguf_mode:
@@ -4974,7 +5169,9 @@ def main():
             # Fetch the tokenizer files here, not from the reconstruction below.
             aux_want = ["config.json", "tokenizer.json", "tokenizer_config.json",
                         "chat_template.jinja"]
-        aux_missing = [f for f in aux_want if not (target / f).is_file()]
+        # --refresh rebuilds these too, not just the absent ones.
+        aux_missing = (list(aux_want) if rebuild
+                       else [f for f in aux_want if not (target / f).is_file()])
         if aux_missing:
             bases = get_base_chain()
             gated_warned = set()
@@ -4984,7 +5181,8 @@ def main():
                     got = None
                     for b in bases:
                         try:
-                            got = fetch_from_repo(b, f, target / f, modelscope=modelscope)
+                            got = fetch_from_repo(b, f, target / f, modelscope=modelscope,
+                                                  force=rebuild)
                         except urllib.error.HTTPError as ex:
                             if ex.code in (401, 403) and b not in gated_warned:
                                 gated_warned.add(b)
@@ -5025,13 +5223,13 @@ def main():
                 log("[INFO] tokenizer.json already present from base repo; skipping GGUF extraction")
             elif (target / "model.gguf").is_file():
                 try:
-                    wrote = extract_tokenizer_from_gguf(target / "model.gguf", target, force=args.force)
+                    wrote = extract_tokenizer_from_gguf(target / "model.gguf", target, force=rebuild)
                 except Exception as ex:
                     log(f"[WARN] GGUF-embedded tokenizer unusable: {ex}")
                 else:
                     log(f"[INFO] tokenizer files from the GGUF itself: {', '.join(wrote)}")
             missing = [f for f in required if not (target / f).is_file()]
-    normalize_tokenizer_config(target, repo, get_base_chain(), modelscope)
+    normalize_tokenizer_config(target, repo, get_base_chain(), modelscope, force=rebuild)
     # The chain ends at the OFFICIAL converted repo: a quant of a base whose own
     # tokenizer_config has no chat_template (Nanbeige 4.3-Base) still finds one in
     # the family's converted container (Nanbeige4.1-3B-NPU2), which is the repo
@@ -5047,6 +5245,8 @@ def main():
         # The tower is a second file, and the engine reads it from the model directory.
         # BEFORE the config repair: the repair translates the projector into the
         # vision_config the adapter reads (a GGUF model has no other description of it).
+        # The projector is weights (an mmproj GGUF), so --refresh leaves an
+        # installed one alone; only --force re-downloads it.
         projector = install_projector(target, repo, modelscope=modelscope, quiet=args.quiet,
                                       force=args.force, mmproj_repo=args.mmproj)
         if projector and projector not in files:
@@ -5108,7 +5308,7 @@ def main():
         entry,
         settings_path,
         system_registry,
-        force=args.force,
+        force=rebuild,
         name_override=args.name,
         tag=tag,
     )
@@ -5126,7 +5326,7 @@ def main():
             design = base_entry.get("npue_design_family")
             if design:
                 link_npue_design(SYSTEM_XCLBIN_PREFIXES, user_xclbin_dir(args.xclbin_dir),
-                                 design, force=args.force, quiet=args.quiet)
+                                 design, force=rebuild, quiet=args.quiet)
         elif system_root is None:
             log("[WARN] Could not locate system xclbins; skipped symlink.")
         else:
@@ -5135,7 +5335,7 @@ def main():
                 user_xclbin_dir(args.xclbin_dir),
                 dir_name,
                 xclbin_source,
-                force=args.force,
+                force=rebuild,
                 quiet=args.quiet,
             )
 
@@ -5151,13 +5351,13 @@ def main():
             kernel_roots,
             override=args.open_kernels,
             prefer=str(gguf_kernel_dir) if gguf_kernel_dir else None,
-            force=args.force,
+            force=rebuild,
             quiet=args.quiet,
         )
 
     if whisper_model and not args.no_xclbin:
         link_whisper_set(target, SYSTEM_XCLBIN_PREFIXES, (base_entry or {}).get("name"),
-                         force=args.force, quiet=args.quiet)
+                         force=rebuild, quiet=args.quiet)
 
     write_vision_sidecar(target, dir_name, quiet=args.quiet)
 

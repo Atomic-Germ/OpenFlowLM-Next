@@ -43,6 +43,22 @@ The installer automates what those chaotic repos don't state:
 
 `--family` and `--tag` always override the heuristics when you know better.
 
+### Fixing up an installed model
+
+Re-run the same `oflm add` command with `--refresh` to rebuild the model's
+config, tokenizer, chat template, registry entry and kernel links from the
+repo — without re-downloading the weights:
+
+```bash
+oflm add unsloth/Qwen3-4B-GGUF --refresh
+```
+
+This is the after-the-fact fix when an installer change (e.g. special-token
+merging) needs to be applied to models that are already installed. An existing
+`model.gguf` (and its shards), `model.q4nx` or `.npue` container is kept
+byte-for-byte; only a missing weight is fetched. `--force` remains the flag
+that also replaces the weights.
+
 ### From a ModelScope repo
 
 Hugging Face is the default hub; pass `--modelscope` for a bare repo id, or just paste a ModelScope URL and it is detected automatically:

@@ -84,6 +84,54 @@ def test_modelscope_selected_gguf_downloads_as_canonical_name(monkeypatch, tmp_p
     assert kwargs["expected_sha"] == "abcd"
 
 
+def test_keep_protects_weights_while_force_rebuilds_the_rest(tmp_path):
+    """The --refresh primitive: `force=True` plus a `keep` set replaces every
+    file except the kept weights (here a split GGUF set)."""
+    src = tmp_path / "repo"
+    src.mkdir()
+    target = tmp_path / "models" / "M"
+    for n in ("m-Q4_1-00001-of-00002.gguf", "m-Q4_1-00002-of-00002.gguf",
+              "tokenizer.json", "tokenizer_config.json", "config.json"):
+        (src / n).write_text(n)
+
+    # First install: nothing to keep, everything copied.
+    oflm_add.copy_from_dir(src, target)
+    (target / "model.gguf").write_text("WEIGHTS KEPT")
+    (target / "model.gguf-00002-of-00002").write_text("SHARD KEPT")
+    (target / "tokenizer_config.json").write_text("STALE")
+
+    keep = {dest for _remote, dest in
+            oflm_add.gguf_install_pairs("m-Q4_1-00001-of-00002.gguf")}
+    oflm_add.copy_from_dir(src, target, force=True,
+                           gguf_name="m-Q4_1-00001-of-00002.gguf", keep=keep)
+
+    assert (target / "model.gguf").read_text() == "WEIGHTS KEPT"
+    assert (target / "model.gguf-00002-of-00002").read_text() == "SHARD KEPT"
+    assert (target / "tokenizer_config.json").read_text() == "tokenizer_config.json"
+    assert (target / "config.json").read_text() == "config.json"
+
+
+def test_fetch_assets_keep_skips_the_gguf_but_redownloads_aux(monkeypatch, tmp_path):
+    """Same `keep` behaviour on the remote/download path."""
+    selected = "weights-Q4_1.gguf"
+    tree = {selected: {"lfs": {"size": 123, "oid": "abc"}},
+            "tokenizer.json": {"size": 5}}
+    seen = []
+    monkeypatch.setattr(oflm_add, "hf_file_tree", lambda repo: [{"path": k, **v} for k, v in tree.items()])
+    monkeypatch.setattr(
+        oflm_add, "download_file",
+        lambda url, dest, **kwargs: seen.append(dest.name) or dest.write_text("fresh"))
+
+    (tmp_path / "model.gguf").write_text("WEIGHTS KEPT")
+    (tmp_path / "tokenizer.json").write_text("STALE")
+    oflm_add.fetch_assets("Org/M", tmp_path, gguf_name=selected, force=True,
+                          keep={"model.gguf"}, quiet=True)
+
+    assert (tmp_path / "model.gguf").read_text() == "WEIGHTS KEPT"
+    assert (tmp_path / "tokenizer.json").read_text() == "fresh"
+    assert "model.gguf" not in seen and "tokenizer.json" in seen
+
+
 def test_explicit_kernel_manifest_can_enable_gguf(tmp_path):
     manifest = tmp_path / "manifest.json"
     manifest.write_text(json.dumps({"gguf": {}}), encoding="utf-8")
@@ -377,6 +425,45 @@ def test_named_local_q4nx_full_install_registers(tmp_path, capsys, monkeypatch):
     assert entry["size"] == 4_000_000_000
     assert sorted(entry["files"]) == ["config.json", "model.q4nx",
                                       "tokenizer.json", "tokenizer_config.json"]
+
+
+def test_refresh_rebuilds_aux_files_but_keeps_the_weights(tmp_path, monkeypatch):
+    """`oflm add <repo> --refresh` is --force for everything except the weight
+    file: stale config/tokenizer files are re-copied, the registry entry is
+    rewritten without needing --force, and model.q4nx is left byte-for-byte."""
+    from pathlib import Path as _Path
+    system_list = _Path(__file__).resolve().parents[3] / "src" / "model_list.json"
+    if not system_list.is_file():
+        return
+    repo = tmp_path / "Qwen3-4B-Custom-NPU2"
+    repo.mkdir()
+    (repo / "model.q4nx").write_bytes(b"q4nx")
+    (repo / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+    (repo / "tokenizer.json").write_text("{}")
+    (repo / "tokenizer_config.json").write_text(json.dumps({"model_max_length": 4096}))
+    (repo / "README.md").write_text("# local test repo\n")
+    argv = ["oflm-add", str(repo), "--system-list", str(system_list),
+            "--config", str(tmp_path / "user_list.json"),
+            "--models-root", str(tmp_path / "models"),
+            "--xclbin-dir", str(tmp_path / "xclbins"), "--quiet"]
+
+    monkeypatch.setattr("sys.argv", argv)
+    oflm_add.main()
+    target = tmp_path / "models" / "Qwen3-4B-Custom-NPU2"
+
+    # Simulate a stale install and an updated source repo.
+    (target / "model.q4nx").write_bytes(b"EDITED WEIGHTS")
+    (target / "tokenizer_config.json").write_text(json.dumps({"model_max_length": 1}))
+    (repo / "tokenizer_config.json").write_text(json.dumps({"model_max_length": 9999}))
+
+    monkeypatch.setattr("sys.argv", argv + ["--refresh"])
+    oflm_add.main()
+
+    assert (target / "model.q4nx").read_bytes() == b"EDITED WEIGHTS"
+    assert json.loads((target / "tokenizer_config.json").read_text())["model_max_length"] == 9999
+    # Re-registering succeeded without --force (otherwise main() would raise).
+    registry = json.loads((tmp_path / "user_list.json").read_text())
+    assert registry["models"]["qwen3-custom"]["4b"]["name"] == "Qwen3-4B-Custom-NPU2"
 
 
 def test_user_install_never_touches_curated_list_or_kernels(tmp_path, monkeypatch):
@@ -989,26 +1076,159 @@ def test_a_key_with_a_manifest_default_may_stay_absent(tmp_path):
 
 
 def test_a_gguf_with_a_different_vocab_keeps_its_own_eos_ids(monkeypatch, tmp_path):
-    """A base repo's eos id names a DIFFERENT token in a 248k-vocab GGUF.
+    """A base repo's RAW eos id names a DIFFERENT token in a 248k-vocab GGUF.
 
-    Unioning it in made a Bonsai model stop on, then loop over, the wrong token.
-    The GGUF's own ids are authoritative when the vocab sizes disagree.
+    Unioning that raw id in made a Bonsai model stop on, then loop over, the
+    wrong token. The id stays out -- but a control token the base config
+    NAMES (<|im_end|>) is translated by string into the GGUF's vocabulary and
+    unioned in, so a differently-numbered stop token is not missed.
     """
     (tmp_path / "tokenizer.json").write_text(json.dumps({
         "model": {"vocab": {"a": 0}},
-        "added_tokens": [{"id": 248046, "content": "<|endoftext|>"}],
+        "added_tokens": [{"id": 248046, "content": "<|endoftext|>"},
+                         {"id": 248047, "content": "<|im_end|>"}],
     }))
     (tmp_path / "tokenizer_config.json").write_text(json.dumps({
         "eos_token": "<|endoftext|>", "eos_token_id": [248046],
     }))
-    (tmp_path / "config.json").write_text(json.dumps({"eos_token_id": 151643}))
+    (tmp_path / "config.json").write_text(json.dumps({
+        "eos_token_id": 151643, "eos_token": "<|im_end|>"}))
     monkeypatch.setattr(oflm_add, "_gguf_vocab_size", lambda target: 248320)
 
     oflm_add.normalize_tokenizer_config(tmp_path, "local", [])
 
     tc = json.loads((tmp_path / "tokenizer_config.json").read_text())
-    assert tc["eos_token_id"] == [248046]
+    assert tc["eos_token_id"] == [248046, 248047]
     assert 151643 not in tc["eos_token_id"]
+
+
+def test_end_tokens_in_the_installed_tokenizer_are_listed(tmp_path):
+    """A GGUF-only install: tokenizer_config names one eos, but the tokenizer
+    carries the other turn-ending control tokens too. The engine stops only on
+    the array in tokenizer_config.json, so a token missing from it is generated
+    past -- the 'model bug' llama.cpp hacks around with extra stop tokens.
+    A mid-stream marker like <think> must NOT join the stop set: a reasoning
+    model emits it and stopping there would cut the answer off."""
+    (tmp_path / "tokenizer.json").write_text(json.dumps({
+        "model": {"vocab": {"a": 0, "<think>": 3}},
+        "added_tokens": [
+            {"id": 101, "content": "<|im_end|>", "special": True},
+            {"id": 102, "content": "<|endoftext|>", "special": True},
+            {"id": 103, "content": "<think>", "special": True},
+        ],
+    }))
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({
+        "eos_token": "<|endoftext|>", "eos_token_id": [102],
+    }))
+
+    oflm_add.normalize_tokenizer_config(tmp_path, "local", [])
+
+    tc = json.loads((tmp_path / "tokenizer_config.json").read_text())
+    assert tc["eos_token_id"] == [101, 102]
+    assert 103 not in tc["eos_token_id"]
+
+
+def test_control_token_names_from_sidecar_configs_are_unioned(tmp_path):
+    """special_tokens_map.json / added_tokens.json are not installed for the
+    engine, but they name control tokens that must join the eos array."""
+    (tmp_path / "tokenizer.json").write_text(json.dumps({
+        "model": {"vocab": {"x": 0, "<|end_of_text|>": 8, "<|eot_id|>": 9}},
+    }))
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({
+        "eos_token": "<|end_of_text|>", "eos_token_id": [8],
+    }))
+    (tmp_path / "special_tokens_map.json").write_text(json.dumps({
+        "eos_token": "<|eot_id|>",
+        "additional_special_tokens": ["<|fim_prefix|>"],
+    }))
+    (tmp_path / "added_tokens.json").write_text(json.dumps({"<|eot_id|>": 9}))
+
+    oflm_add.normalize_tokenizer_config(tmp_path, "local", [])
+
+    tc = json.loads((tmp_path / "tokenizer_config.json").read_text())
+    assert tc["eos_token_id"] == [8, 9]
+
+
+def test_base_chain_control_token_name_is_translated_into_the_gguf_vocab(monkeypatch, tmp_path):
+    """The base chain's special_tokens_map names a stop token the GGUF's
+    tokenizer_config forgot. Its id must be looked up in the INSTALLED vocab,
+    never taken from the base config's differently-sized one."""
+    (tmp_path / "tokenizer.json").write_text(json.dumps({
+        "model": {"vocab": {"a": 0}},
+        "added_tokens": [{"id": 248049, "content": "<|eot_id|>"},
+                         {"id": 248050, "content": "<|im_end|>"}],
+    }))
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({
+        "eos_token": "<|eot_id|>", "eos_token_id": [248049],
+    }))
+    (tmp_path / "config.json").write_text(json.dumps({"eos_token_id": 1234}))
+    monkeypatch.setattr(oflm_add, "_gguf_vocab_size", lambda target: 248320)
+
+    def fake_fetch(repo_id, fname, dest, modelscope=False, force=False):
+        if fname == "special_tokens_map.json":
+            dest.write_text(json.dumps({"eos_token": "<|im_end|>"}), encoding="utf-8")
+            return dest
+        return None
+
+    monkeypatch.setattr(oflm_add, "fetch_from_repo", fake_fetch)
+    oflm_add.normalize_tokenizer_config(tmp_path, "org/Quant", ["org/Base"])
+
+    tc = json.loads((tmp_path / "tokenizer_config.json").read_text())
+    assert tc["eos_token_id"] == [248049, 248050]
+    assert 1234 not in tc["eos_token_id"]
+
+
+def test_bos_is_never_added_to_the_eos_stop_set(tmp_path):
+    """A model whose BOS and EOS are different tokens: the BOS id must stay OUT
+    of eos_token_id. Adding it there makes the engine stop on the beginning of
+    a message (`is_eos(bos)`) and hides the real turn boundary."""
+    (tmp_path / "tokenizer.json").write_text(json.dumps({
+        "model": {"vocab": {"a": 0}},
+        "added_tokens": [
+            {"id": 128000, "content": "<|begin_of_text|>"},
+            {"id": 128009, "content": "<|eot_id|>"},
+        ],
+    }))
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({
+        "bos_token": "<|begin_of_text|>", "bos_token_id": 128000,
+        "eos_token": "<|eot_id|>", "eos_token_id": [128009],
+    }))
+
+    oflm_add.normalize_tokenizer_config(tmp_path, "local", [])
+
+    tc = json.loads((tmp_path / "tokenizer_config.json").read_text())
+    assert tc["eos_token_id"] == [128009]
+    assert 128000 not in tc["eos_token_id"]
+
+
+def test_a_gguf_eos_that_names_bos_is_healed_from_the_base(tmp_path):
+    """The 'BOS where the EOS belongs' bug: a buggy GGUF points eos at the BOS
+    token, so the model never stops on its real end-of-turn token and leaks
+    structural tokens like <|start_header_id|> into the chat. The base repo's
+    config names the real EOS; its id must be merged in while the GGUF's own
+    id is kept (bias toward the GGUF, without dropping the base's)."""
+    (tmp_path / "tokenizer.json").write_text(json.dumps({
+        "model": {"vocab": {"a": 0}},
+        "added_tokens": [
+            {"id": 128000, "content": "<|begin_of_text|>"},
+            {"id": 128009, "content": "<|eot_id|>"},
+        ],
+    }))
+    # GGUF-derived tokenizer_config: eos wrongly named as the BOS token.
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({
+        "bos_token": "<|begin_of_text|>", "bos_token_id": 128000,
+        "eos_token": "<|begin_of_text|>", "eos_token_id": [128000],
+    }))
+    # Base config carries the real end-of-turn token.
+    (tmp_path / "config.json").write_text(json.dumps({
+        "eos_token": "<|eot_id|>", "eos_token_id": [128009],
+    }))
+
+    oflm_add.normalize_tokenizer_config(tmp_path, "local", [])
+
+    tc = json.loads((tmp_path / "tokenizer_config.json").read_text())
+    assert 128009 in tc["eos_token_id"]      # the real EOS is no longer missing
+    assert 128000 in tc["eos_token_id"]      # the GGUF's own id is not dropped
 
 
 def test_eos_falls_back_when_generation_config_exists_but_has_no_id(tmp_path):

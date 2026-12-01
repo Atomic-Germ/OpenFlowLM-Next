@@ -24,7 +24,9 @@ NON_SETTING_FLAGS = {
     # command selection / CLI plumbing, not tunable values
     "--accept-shipped", "--asr", "--asrmodel", "--bench-iterations",
     "--command", "--cors", "--embed", "--embeddingmodel", "--filter",
-    "--force", "--host", "--image", "--imagegen", "--imagemodel",
+    # --refresh is oflm-add's "recompute every file except the weights" flag;
+    # like --force it is an installer action, not a tunable user setting.
+    "--force", "--refresh", "--host", "--image", "--imagegen", "--imagemodel",
     "--json", "--keep-all", "--max-batch", "--out", "--port",
     "--prompt", "--prompt-name", "--q-len", "--quiet", "--seed",
     "--size", "--steps", "--socket", "--preemption", "--img-pre-resize",
