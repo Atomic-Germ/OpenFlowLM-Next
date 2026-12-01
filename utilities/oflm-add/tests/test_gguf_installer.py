@@ -571,6 +571,13 @@ def test_verify_choice_matches_tensors_against_claim(tmp_path):
     trap.write_bytes(_gguf_bytes(_llama_kv(), [("w", 31, [8, 8])]))
     ok, note = oflm_add.verify_gguf_choice(str(trap), "t.gguf", "Q4_0")
     assert not ok and "Q4_0_4_4" in note
+    # A UD dynamic mix with one un-packable finer type gets an actionable hint,
+    # naming the tensor and a working quant from the same family.
+    ud = tmp_path / "M-UD-Q4_K_XL.gguf"
+    ud.write_bytes(_gguf_bytes(_llama_kv(), [("w", 12, [8, 8]), ("o", 11, [8, 8])]))
+    ok, note = oflm_add.verify_gguf_choice(str(ud), ud.name, "Q4_K")
+    assert not ok and "blk" in note or "o" in note
+    assert "dynamic mixes" in note and "Q6_K" in note
 
 
 def _split_names():

@@ -539,6 +539,10 @@ class ModelSpec:
             final_softcap=softcap,
             quant="q4_1",
             extra={"architecture": arch, "source": "gguf", "nearest_recipe": family,
+                   # Rotated ternary weight bases (Prism Bonsai): the engine must
+                   # apply this activation transform before each folded GEMV.
+                   "rotated_basis": (md.get("prism.hadamard.transform")
+                                     if md.get("prism.hadamard.version") else ""),
                    "gguf": {k: v for k, v in md.items()
                             if k.startswith(arch + ".") or k.startswith("general.")}},
         )

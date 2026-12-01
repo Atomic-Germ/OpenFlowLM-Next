@@ -3862,9 +3862,20 @@ def verify_gguf_choice(source, gguf_name, claimed_family):
     bad = sorted({GGML_TYPE_NAMES[t] for _, t, _ in tensors
                    if GGML_TYPE_NAMES[t] not in GGUF_ENGINE_TYPES})
     if bad:
-        return False, (f"tensors use {'/'.join(bad)}, which the NPU packers do not ingest "
+        where = [n for n, t, _ in tensors if GGML_TYPE_NAMES.get(t) in bad]
+        hint = ""
+        if "-UD-" in str(gguf_name) or str(gguf_name).startswith("UD-"):
+            # Unsloth's UD names are DYNAMIC MIXES: the title quant is only the
+            # dominant type; sensitive tensors may be finer or coarser. A single
+            # Q3_K / IQ3_S among Q5_K/Q8_0 is the usual reason a `_XL`/`_M`
+            # export is refused while the uniform `Q6_K` of the same repo works.
+            hint = (" Unsloth's UD quants are dynamic mixes: the name is the dominant "
+                    "type, not every tensor. Try the uniform Q6_K / Q5_K_M of the same "
+                    "model, or pass :Q6_K.")
+        return False, (f"tensors use {'/'.join(bad)} "
+                       f"(e.g. {where[0]}), which the NPU packers do not ingest "
                        "(have F32/F16/BF16/Q2_0/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K/"
-                       "IQ4_NL/IQ4_XS)")
+                       "IQ4_NL/IQ4_XS)." + hint)
     # llama.cpp's quantizers MIX types by importance: the body at the named quant,
     # the output projection and the attention V at a finer one (a Q4_1 file holds
     # Q6_K beside its Q4_1; an IQ4_XS file holds Q5_K). So the name is a hint, not
