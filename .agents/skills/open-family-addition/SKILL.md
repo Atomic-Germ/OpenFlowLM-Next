@@ -172,6 +172,23 @@ generation_config, config.json top level + text tower), never pick one.
 That merged the gemma-4 12B base into `[1, 50, 106]` and the model stopped
 where it should.
 
+Two refinements, both in `utilities/oflm-add/oflm_add/__init__.py`:
+- **Union by name when vocabularies disagree.** A GGUF can carry a different
+  vocab from its base repo (Bonsai 248k vs Qwen3.5 ~150k): a base config's raw
+  id then names a DIFFERENT token and causes wrong-stops / repetition loops.
+  The installer still refuses those raw ids when the vocab sizes differ, but it
+  translates control-token NAMES from every source through the installed
+  `tokenizer.json` and unions the resulting ids. It also collects names from
+  `special_tokens_map.json` / `added_tokens.json` (fetched from the base chain
+  into a temp dir, never installed) and from the GGUF header's type 2/3/4
+  tokens. An extra stop token the model never emits is harmless; a missing one
+  is not.
+- **Only end-of-turn tokens join the stop set.** The installer adds the
+  installed tokenizer's added tokens whose name matches `eos|eot|eom|end|stop|
+  turn`. A mid-stream reasoning marker such as `<think>` must never be added:
+  the model emits it, and stopping there truncates the answer. The same filter
+  applies to `additional_special_tokens` and `added_tokens.json` keys.
+
 ## Verifying numerics against llama.cpp
 
 ```bash

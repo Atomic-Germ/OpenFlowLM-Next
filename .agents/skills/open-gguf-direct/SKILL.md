@@ -260,6 +260,40 @@ bge-base Q8_0 0.99962, nomic Q8_0 0.99813, MiniLM Q8_0 0.99946.
 - A diffusion GGUF (FLUX.2 klein) takes its own install path and its own
   kernel set; see `open-diffusion` / `open-diffusion-edits`.
 
+## Control tokens at install (missing stop tokens)
+
+`normalize_tokenizer_config()` unions end-of-turn control-token ids into
+`tokenizer_config.json`'s `eos_token_id` from every source it can reach: the
+installed `tokenizer.json`'s added tokens, `tokenizer_config.json`,
+`generation_config.json`, `config.json` (top level + `text_config`),
+`special_tokens_map.json` / `added_tokens.json` (fetched from the base chain
+into a temp dir, never installed), and the GGUF header's own control tokens.
+A model that is missing a stop token generates past its turn boundary (the
+"model bug" llama.cpp works around with extra `--eos` flags); an extra one it
+never emits is harmless, so over-include.
+
+Ids are local to a vocabulary: when the GGUF's vocab differs from its base
+repo's (Bonsai 248k vs Qwen3.5 ~150k), raw ids from the base are NOT pasted in
+(the wrong-stop / repetition-loop regression). Instead every control token
+NAME is resolved through the installed `tokenizer.json`. Only end-of-turn
+names (`eos|eot|eom|end|stop|turn`) are added — a reasoning model emits
+`<think>` mid-stream, and stopping on it would truncate the answer. The same
+guard applies to `additional_special_tokens` and `added_tokens.json`.
+
+After an installer fix like the one above, apply it to models already installed
+with `oflm add <repo> --refresh`: it re-fetches/re-derives every file except the
+weights (model.gguf + shards, model.q4nx, .npue), so a config/tokenizer heal
+lands without re-downloading the model. `--force` remains the full reinstall.
+
+BOS is NEVER added to `eos_token_id`. The engine's `is_eos()` reads that array,
+and `is_normal_token()` filters only BOS plus the array — so "BOS where the EOS
+belongs" (a buggy GGUF whose `eos` points at the BOS token, or a merge that adds
+the BOS id) leaves the real end-of-turn token out: the model runs past its turn
+("filling in the user part, then just keep on going") and leaks structural
+tokens like `<|start_header_id|>` into the chat. The heal is to keep the GGUF's
+own id AND merge the base's real EOS by name; a missing stop token is the
+failure, an extra one is harmless.
+
 ## Numerics and verification
 
 The GGUF numeric gate is `open_kernels/model/gguf_ref.py` plus
