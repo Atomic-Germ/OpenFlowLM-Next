@@ -112,6 +112,32 @@ __attribute__((noinline)) inline void attn_pair_row(const bfloat16 *__restrict K
       // over a long context is the overwhelming majority. Skipping the rescale is
       // not just a multiply by one saved -- it also leaves the fp32 accumulator
       // alone instead of round-tripping it through a bf16 pair.
+#if defined(ATTN_PAIR_PV_INTERLEAVE) && ATTN_PAIR_PV_INTERLEAVE == 1
+      static_assert(kV == 32 && kHD % (2 * kV) == 0);
+      const bfloat16 *vl = Vl + kvh * kHD;
+      #pragma clang loop unroll(disable)
+      for (unsigned j = 0; j < kHD; j += 2 * kV) {
+        // Adjacent chunks do not alias. Only interleave the dependency chains;
+        // each chunk still accumulates Vhi*bhi, Vhi*blo, Vlo*bhi, Vlo*blo in order.
+        accf32 a, b;
+        a.from_vector(aie::load_v<kV>(o + j));
+        b.from_vector(aie::load_v<kV>(o + j + kV));
+        const vbN<kV> vh0 = aie::load_v<kV>(v + j);
+        const vbN<kV> vh1 = aie::load_v<kV>(v + j + kV);
+        a = aie::mac(a, vh0, bhh);
+        b = aie::mac(b, vh1, bhh);
+        a = aie::mac(a, vh0, bll);
+        b = aie::mac(b, vh1, bll);
+        const vbN<kV> vl0 = aie::load_v<kV>(vl + j);
+        const vbN<kV> vl1 = aie::load_v<kV>(vl + j + kV);
+        a = aie::mac(a, vl0, bhh);
+        b = aie::mac(b, vl1, bhh);
+        a = aie::mac(a, vl0, bll);
+        b = aie::mac(b, vl1, bll);
+        aie::store_v(o + j, a.template to_vector<float>());
+        aie::store_v(o + j + kV, b.template to_vector<float>());
+      }
+#else
       #pragma clang loop unroll(disable)
       for (unsigned j = 0; j < kHD; j += kV) {
         accf32 acc;
@@ -124,6 +150,7 @@ __attribute__((noinline)) inline void attn_pair_row(const bfloat16 *__restrict K
         acc = aie::mac(acc, vlj, bll);
         aie::store_v(o + j, acc.template to_vector<float>());
       }
+#endif
     } else {
       const bfloat16 ahh = ah[hl], all = al[hl];
       #pragma clang loop unroll(disable)
