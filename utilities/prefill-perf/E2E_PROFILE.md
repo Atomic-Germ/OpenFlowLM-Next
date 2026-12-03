@@ -154,10 +154,9 @@ at 2048, growing linearly. Even a perfect DeltaNet returns 2 %.
 
 **5. `unattributed` is 7.8 % of wall and does not fit "fixed cost".** It grows linearly
 at ~2856 ms **per 256-token block** (2926.7 → 2887.0 → 2865.4 → 2855.9 ms/block), so it
-is per-block work, not one-off setup. Phase 21 attributed 10.2 % the same way; two
-independent runs agree on the magnitude. It is the one honest gap left, and Phase 25
-bounded it (see below) rather than closing it — see
-[`PHASE25_UPSTREAM.md`](PHASE25_UPSTREAM.md).
+is per-block work, not one-off setup. Two independent runs agree on its magnitude.
+Named categories are already outside this remainder; its individual components
+require further instrumentation.
 
 **6. `outside_engine` is 3.4 % of wall and genuinely constant** (10315.0 / 9956.6 /
 9936.2 / 9877.2 ms — it does not grow with the prompt). That is model load, xclbin
@@ -167,10 +166,7 @@ run has a poor tok/s.
 
 ## The 1024 dispatches per block — corrected
 
-Phase 24 claimed this was `64 layers × 2 GEMMs × 8 array columns`, i.e. "every array
-column is dispatched separately". **That was wrong**, and Phase 25 refuted it from the
-dataflow (see [`PHASE25_UPSTREAM.md`](PHASE25_UPSTREAM.md)). The correct decomposition,
-from the measured dispatch table, is:
+The measured dispatch table decomposes the count as follows:
 
 ```
 1024 dispatches per 256-token block
@@ -188,6 +184,28 @@ The eight columns are inside a single launch: `gemm_q4_prefill.py` builds
 `Worker.grid(N_AIE_ROWS=4, N_AIE_COLS=8, ...)` over **one** `Program(dev, rt, workers=...)`
 whose `Runtime` has **one** `sequence`, and the host issues **one** `xrt::run` per
 `Step` in `gemm_dispatch`. **The host does not submit eight runs.**
+
+## Architecture and rejected alternatives
+
+The Q4 prefill design uses the whole-array grid and accumulator lifetime of
+`npu_offload/gemm_rtp/gemm_pretiled.py`, but swaps operand roles, dequantizes Q4
+weights on the cores and applies the four-product paired fold. The reference does
+not remove the paired precision requirement. Dropping products fails full-depth
+numerical gates; see [the precision experiments](README.md).
+
+At eight columns, activation `b_reuse` cannot build because shim `repeat_count`
+is unavailable and the memory-tile BD pool is limited. The runtime barrier
+deadlocks because the core body runs once per weight row-block group, not once
+per dispatch. A 64-wide activation tile exceeds local memory. K slicing does not
+reduce total weight refetches. These constraints rule out treating the apparent
+factor of eight as eight avoidable column submissions.
+
+In this single 2048-token run, eliminating all host tiling and transpose would
+have an idealized ceiling of 1.12x; it is not an achievable measured speedup.
+Low-weight dispatches were 6.1–7.3% slower than their high counterparts despite
+identical instruction streams and separate contexts. Context packaging is a
+possible contributor, not proof of an independently measured optimization.
+Reproduce the accounting from the retained JSON using the command below.
 
 ## Selection rule applied
 

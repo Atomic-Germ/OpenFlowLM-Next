@@ -121,13 +121,15 @@ If an item is not done, the PR stays a draft and lists the item.
   extensive narrative reports.
 - Retain machine-readable evidence only when required for automated validation,
   reproducibility, or preservation of unique measurements.
+- Avoid duplicating information across formats without a practical reason.
 - Keep large raw benchmark captures, temporary diagnostic artifacts, generated
   binaries, and model weights outside Git.
 - Use Git history to preserve intermediate development decisions rather than
   maintaining redundant historical documentation.
 - Do not create tests that merely enforce report wording, historical benchmark
   values, or predetermined engineering verdicts.
-- Use descriptive technical names instead of internal numerical PR identifiers.
+- Use descriptive technical names instead of internal numerical PR identifiers
+  in documentation, branch names, commits, and public descriptions.
 - Do not reduce correctness, regression testing, or performance validation
   requirements to minimize documentation.
 
