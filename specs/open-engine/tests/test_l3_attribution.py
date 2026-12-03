@@ -74,6 +74,52 @@ def test_exact_control_rejects_one_ulp_and_dtype_changes():
     with pytest.raises(ValueError):m.exact(a.astype(np.float64),a)
 
 
+def test_paired_pv_opt_in_changes_build_identity(monkeypatch):
+    load()  # Set up the open-kernel imports the same way as the replay.
+    from recipes.attnknobs import probe_env
+    from recipes.cache import build_key
+    from recipes.load import load_spec
+
+    name = 'ATTN_PAIR_PV_INTERLEAVE'
+    spec = load_spec(ROOT / 'open_kernels/recipes/specs/qwen35-27b.json')
+    monkeypatch.delenv(name, raising=False)
+    unchanged = build_key(spec)
+    assert name not in probe_env()
+    monkeypatch.setenv(name, '1')
+    assert probe_env()[name] == '1'
+    assert build_key(spec) != unchanged
+    monkeypatch.delenv(name)
+    assert build_key(spec) == unchanged
+
+
+@pytest.mark.parametrize('fault', ['reordered', 'cross-chain', 'missing'])
+def test_paired_pv_exact_gate_detects_contribution_and_chain_faults(fault):
+    m = load()
+    # All products are exact binary fractions from BF16 operands. A low term
+    # added to 1.0 instead of after cancellation rounds away in FP32.
+    initial = np.stack((np.ones(32), np.full(32, -0.75))).astype(np.float32)
+    values = np.array([[-2, 2**-9], [0.75, -2**-10]])[:, :, None]
+    terms = [values[:, plane] * weight for plane in range(2) for weight in (0.5, 2**-16)]
+
+    def accumulate(parts):
+        running = initial.copy()
+        for part in parts:
+            running = (running.astype(np.float64) + part).astype(np.float32)
+        return running
+
+    wanted = accumulate(terms)
+    parts = terms.copy()
+    if fault == 'reordered':
+        parts.reverse()
+    elif fault == 'cross-chain':
+        parts[2] = parts[2][::-1]
+    else:
+        parts.pop()
+    m.exact(wanted, wanted.copy())
+    with pytest.raises(ValueError, match='byte-for-byte'):
+        m.exact(accumulate(parts), wanted)
+
+
 def test_only_complete_ordered_target_inventory_is_valid():
     m=load();rows=[dict(position=p) for p in m.TARGETS];m.coverage(rows)
     for bad in (rows[:-1],rows[::-1],rows+[rows[0]]):
