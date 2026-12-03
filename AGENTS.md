@@ -106,6 +106,33 @@ show each of these with measurements:
 
 If an item is not done, the PR stays a draft and lists the item.
 
+## Documentation and Evidence Policy
+
+- Keep documentation concise, actionable, and focused on development and
+  maintenance.
+- Prefer updating existing documentation over creating new files.
+- Maintain at most one consolidated research report per optimization area
+  unless separate documentation is technically necessary.
+- Do not create standalone reports for routine implementation steps,
+  intermediate experiments, code reviews, bug fixes, or test executions.
+- Preserve essential architectural decisions, significant negative findings,
+  validated performance results, limitations, and reproduction commands.
+- Prefer executable behavioral tests and reproducible benchmark tools over
+  extensive narrative reports.
+- Retain machine-readable evidence only when required for automated validation,
+  reproducibility, or preservation of unique measurements.
+- Keep large raw benchmark captures, temporary diagnostic artifacts, generated
+  binaries, and model weights outside Git.
+- Use Git history to preserve intermediate development decisions rather than
+  maintaining redundant historical documentation.
+- Do not create tests that merely enforce report wording, historical benchmark
+  values, or predetermined engineering verdicts.
+- Use descriptive technical names instead of internal numerical PR identifiers.
+- Do not reduce correctness, regression testing, or performance validation
+  requirements to minimize documentation.
+
+Documentation must support engineering work, not become an independent development objective.
+
 ## Git rules for agents
 
 **Never use `git add -A`, `git add .`, or `git add --all`.** Stage the
