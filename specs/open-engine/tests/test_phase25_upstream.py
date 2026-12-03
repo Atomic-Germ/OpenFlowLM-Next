@@ -1,6 +1,6 @@
 """Phase 25: the architecture comparison must not be re-litigable from memory.
 
-Three claims were made in PHASE25_UPSTREAM.md that a future agent could easily reverse by
+Three claims are discussed in utilities/prefill-perf/E2E_PROFILE.md and can be reversed by
 assuming them away:
 
   * that the factor-8 "eight column submissions" theory was WRONG, and what the dispatch
@@ -136,6 +136,5 @@ def test_the_residue_cannot_be_any_of_the_named_categories():
     per_block = [d['data'][str(n)]['allocation']['exclusive']['unattributed_engine'] / (-(-n // 256))
                  for n in d['lengths']]
     assert max(per_block) - min(per_block) < 100, per_block
-
 
 
