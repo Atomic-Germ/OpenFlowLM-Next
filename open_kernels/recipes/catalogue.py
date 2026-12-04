@@ -164,7 +164,7 @@ class Template:
 CATALOGUE: dict[str, Template] = {t.name: t for t in [
     Template("gemv_q4", "designs/gemv_q4/gemv_q4.h",
              {"K": values(1024, 2048, 3072, 3584, 3840, 4096, 2560, 5120, 6144, 8192, 9216, 9728, 10240,
-                          10752, 11264, 12288, 14336, 15360, 10496, 11008, 1536, 8960, 5376, 13824, 11520, 13312, 6912, 4608, 768, 1280, 12800),
+                          10752, 11264, 12288, 14336, 15360, 10496, 11008, 768, 12800, 4608, 1536, 6912, 7168, 11520, 8960, 5632, 2816, 13824, 13312),
                                                  # 2048 / 4096: the 27B layers; 2560 / 9728: Qwen3-4B;
                                                  # 14336: Llama 3.1 8B; 10240: Gemma 3 4B; 12288: Qwen3-8B;
                                                  # 6144: Qwen3-1.7B; 1024 / 3072: Qwen3-0.6B;
@@ -177,7 +177,7 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                                                  # FF 17408 runs as K 8192 + 9216, qwen36moe.down_split)
               "rs": values(2, 4),                # band row split: standard layout / expert stripes
               "rows_per_core": multiple_of(64),  # one y element per 64-row band
-              "per_call": values(2, 1)},         # chunks per w element (10 KB; 5 KB when the table is wide)  # Nanbeige4.1-3B (designs/gemv_q4 fixture, K=10496 PASS)  # qwen25-3b (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # qwen2.5-1.5b-instruct-i1-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # qwen2.5-1.5b-instruct-i1-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # gemma-3-27b-it-i1-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # qwen2.5-14b-instruct-i1-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # mistral-nemo-minitron-8b-base-chatml-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # qwen3-32b-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # lfm2-700m-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # lfm2-350m-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # granite-4.0-h-small-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # qwen2-falcon-h1-3b-instruct-i1 (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # granite-4.2-8b-i1 (utilities/op-gate.py: the gemv_q4 fixture at this geometry)
+              "per_call": values(2, 1)},         # chunks per w element (10 KB; 5 KB when the table is wide)  # Nanbeige4.1-3B (designs/gemv_q4 fixture, K=10496 PASS)  # qwen25-3b (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # amd-llama-350m-upgraded-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # granite-3.3-8b-base-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # lfm2-350m-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # lfm2-700m-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # lfm2-700m-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # llama3.1-elm-turbo-4b-instruct-i1-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # mistral-nemo-minitron-8b-base-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # qwen2-1.5b-instruct-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # tinyllama-2b-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # qwen1.5-0.5b-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # qwen2.5-14b-instruct-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # qwen2.5-32b-instruct-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)
              note="a new K needs gemv_q4/make_test.py + compare.py at that K first"),
     Template("gemv_q8", "designs/gemv_q4/gemv_q8.h",
              {"K": values(2048, 4096),           # 2048: the 35B's qkv / z / q / k / v / gate;
@@ -218,15 +218,16 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                                                                  # attention element yet at 512 B (OPEN-ATTN-QKV-BIAS)
                  (128, 40, 8, 128, True, False, False, False),   # qwen3-14b (the attention gate, designs/attn/probe_dense.py)
                  (512, 16, 2, 128, True, False, False, False),   # Gemma 4 12B's global layers: head dim 512, one kv head, proportional RoPE; attention gate PASS on Krackan NPU2 2026-11-12 (PR #225 verified on Strix Point)
-                 (64, 24, 8, 64, True, False, False, False),     # lfm2-700m-gguf (the attention gate, designs/attn/probe_dense.py)
-                 (128, 12, 2, 128, False, False, False, True),   # qwen2.5-1.5b-instruct-gguf (the attention gate, designs/attn/probe_dense.py)
+                 (64, 12, 12, 64, False, False, False, False),   # amd-llama-350m-upgraded-gguf (the attention gate, designs/attn/probe_dense.py)
+                 (128, 16, 4, 128, True, True, False, False),    # d1-2b-gguf (the attention gate, designs/attn/probe_dense.py)
                  (64, 16, 8, 64, True, False, False, False),     # lfm2-350m-gguf (the attention gate, designs/attn/probe_dense.py)
-                 (128, 32, 4, 128, True, False, False, False),   # qwen3-coder-30b-a3b-instruct-gguf (the attention gate, designs/attn/probe_dense.py)
-                 (128, 16, 4, 128, True, True, False, False),    # lfm3-1.7b-gguf (the attention gate, designs/attn/probe_dense.py)
-                 (128, 32, 4, 128, False, False, False, False),  # peach-2.0-9b-8k-roleplay-heretic-i1-gguf (the attention gate, designs/attn/probe_dense.py)
-                 (128, 8, 2, 128, False, False, False, True),    # qwen2-falcon-h1-1.5b-instruct (the attention gate, designs/attn/probe_dense.py)
-                 (128, 16, 4, 128, False, False, False, False),  # hunyuan-smollm3-3b-128k (the attention gate, designs/attn/probe_dense.py)
-                 (128, 10, 2, 128, False, False, False, True),   # qwen2-falcon-h1-3b-instruct-i1 (the attention gate, designs/attn/probe_dense.py)
+                 (64, 24, 8, 64, True, False, False, False),     # lfm2-700m-gguf (the attention gate, designs/attn/probe_dense.py)
+                 (128, 16, 2, 128, False, False, False, False),  # minicpm5-1b-gguf (the attention gate, designs/attn/probe_dense.py)
+                 (128, 32, 2, 128, False, False, False, False),  # minicpm-v-4-gguf (the attention gate, designs/attn/probe_dense.py)
+                 (128, 12, 2, 128, False, False, False, True),   # qwen2-1.5b-instruct-gguf (the attention gate, designs/attn/probe_dense.py)
+                 (64, 32, 4, 64, False, False, False, False),    # tinyllama-2b-gguf (the attention gate, designs/attn/probe_dense.py)
+                 (128, 32, 4, 128, False, False, False, False),  # yi-9bx2-moe-i1-gguf (the attention gate, designs/attn/probe_dense.py)
+                 (64, 16, 16, 64, False, False, False, True),    # qwen1.5-0.5b-gguf (the attention gate, designs/attn/probe_dense.py)
                  keys=("head_dim", "num_heads", "num_kv_heads", "rotary_dim",
                        "qk_norm", "attn_gate", "qk_norm_post_rope", "qkv_bias"),
                  # the MoE and Qwen3.5 recipes predate the post-RoPE and bias knobs and never set them
@@ -247,16 +248,6 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                   "(128, 16, 8) -- a GQA group of 2 at head dim 128 -- through silently, "
                   "because each value came from a different model. A new tuple needs a family "
                   "procedure run at exactly that configuration"),
-    Template("attn_gemma4", "designs/attn/attn.h",
-             combos=(combination(
-                 # E4B's four kinds and E2B's four at one kv head (OPEN-FAMILY-GEMMA4-E):
-                 # the whole-model replay against the fp64 replica validated these points.
-                 (256, 8, 2, 256, False), (512, 8, 2, 128, False),
-                 (256, 8, 2, 256, True), (512, 8, 2, 128, True),
-                 (256, 8, 1, 256, False), (512, 8, 1, 128, False),
-                 (256, 8, 1, 256, True), (512, 8, 1, 128, True),
-                 keys=("head_dim", "num_heads", "num_kv_heads", "rotary_dim", "kv_shared")),),
-             note="Gemma 4 E-series: one hardware context, the replica validated each layer kind"),
     Template("deltanet", "designs/layer_x/dnx.h",
              {"heads": values(16, 32, 48), "dim": values(128), "key_heads": values(16), "conv_kernel": values(4)},
              note="Qwen3-Next / 3.5 / 3.6 families only; heads/key_heads is the value heads per "
@@ -264,13 +255,13 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                   "to 32 lanes; 16 entered with OPEN-FAMILY-QWEN35's 2B / 0.8B pass, 48 (64 lanes, "
                   "glue_ab_w.cc) with its 27B pass"),
     Template("short_conv", "designs/short_conv/sc.h",
-             {"taps": values(3), "width": values(2048, 1536, 1024)},  # lfm2-700m-gguf (utilities/op-gate.py: the short_conv fixture at this geometry)  # lfm2-350m-gguf (utilities/op-gate.py: the short_conv fixture at this geometry)
+             {"taps": values(3), "width": values(2048, 1024, 1536)},  # lfm2-350m-gguf (utilities/op-gate.py: the short_conv fixture at this geometry)  # lfm2-700m-gguf (utilities/op-gate.py: the short_conv fixture at this geometry)
              note="LFM2's depthwise causal conv, which REPLACES attention in a layer. (3, 2048) is "
                   "LFM2-1.2B, OPEN-SHORT-CONV-KERNEL's procedure through oflm serve on 2026-09-13; "
                   "the core holds taps - 1 state rows, so another tap count is a design change, "
                   "not a knob"),
     Template("ln", "designs/ln/ln.cc",
-             {"width": values(1024, 2048, 2560, 3072, 3840, 4096, 5120, 1536, 5376)},  # qwen2.5-1.5b-instruct-i1-gguf (utilities/op-gate.py: the ln fixture at this geometry)  # gemma-3-27b-it-i1-gguf (utilities/op-gate.py: the ln fixture at this geometry)
+             {"width": values(1024, 2048, 2560, 3072, 3840, 4096, 5120, 768, 1536)},  # amd-llama-350m-upgraded-gguf (utilities/op-gate.py: the ln fixture at this geometry)  # lfm2-700m-gguf (utilities/op-gate.py: the ln fixture at this geometry)
              combos=(combination(
                  # (width, groups); 1024 / 2048 take the fused single-core path (N <= 2048),
                  # 2560 / 3072 / 4096 the split-output one, 5120 the streamed residual (ln.py
@@ -282,8 +273,8 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                  # (4096, 4): K2-Horizon-7B's GroupRMSNorm(4), make_test PASS on the NPU 2026-10-08 (OPEN-FAMILY-K2).
                  (1024, 1), (2048, 1), (2560, 1), (2560, 2), (3072, 1), (3840, 1), (4096, 1), (4096, 4),
                  (5120, 1),
-                 (1536, 1),  # qwen2.5-1.5b-instruct-i1-gguf (utilities/op-gate.py: the ln fixture at this geometry)
-                 (5376, 1),  # gemma-3-27b-it-i1-gguf (utilities/op-gate.py: the ln fixture at this geometry)
+                 (768, 1),  # amd-llama-350m-upgraded-gguf (utilities/op-gate.py: the ln fixture at this geometry)
+                 (1536, 1), # lfm2-700m-gguf (utilities/op-gate.py: the ln fixture at this geometry)
                  keys=("width", "groups"),
                  defaults={"groups": 1}),),),
     Template("router", "designs/router/router.h",
@@ -298,7 +289,7 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                   "then 4096 (the 9B) and 1024 (the 0.8B) with the rest of that family, 5120 with "
                   "the 27B"),
     Template("lm_head_q4", "designs/lm_head_q4/lm_head_q4.py",
-             {"K": values(1024, 2048, 2560, 3072, 3840, 4096, 5120, 1536, 5376), "vocab": multiple_of(64)},  # qwen3-14b (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # qwen2.5-1.5b-instruct-i1-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # gemma-3-27b-it-i1-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)
+             {"K": values(1024, 2048, 2560, 3072, 3840, 4096, 5120, 768, 1536), "vocab": multiple_of(64)},  # qwen3-14b (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # amd-llama-350m-upgraded-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # lfm2-700m-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)
              note="the q4 head is the gemv_q4 kernel with lm_head_q8's uneven band split; validated per K"),
 ]}
 
