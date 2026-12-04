@@ -158,4 +158,20 @@ def test_alias_kind_distinguishes_model_type_from_arch():
     assert BNF.alias_kind("brand-new-arch") == "arch"      # a new name defaults to arch
 
 
+def test_validate_reports_missing_prerequisites(monkeypatch, capsys):
+    """The numeric gate auto-derives what it can; when the toolchain is absent it
+    names what is missing instead of silently skipping the numbers."""
+    import types
+    monkeypatch.setattr(BNF, "ensure_cli", lambda env: None)
+    monkeypatch.setattr(BNF, "ensure_ref_dump", lambda: None)
+    args = types.SimpleNamespace(cli="", ref_model="", install_dir="", ids="1,2,3",
+                                 work="", base_set="")
+    BNF.validate(args, {}, BNF.Derived(), "")
+    err = capsys.readouterr().err
+    assert "missing" in err
+    assert "open_qwen36_cli" in err
+    assert "the installed model" in err
+
+
+
 

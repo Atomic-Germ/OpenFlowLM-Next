@@ -1038,14 +1038,17 @@ def weight_errors(output: str) -> list[str]:
 
 
 def install_with_fallback(args: argparse.Namespace, oflm: str, install_target: str,
-                          probe: dict[str, Any], env: dict[str, str]) -> int:
+                          probe: dict[str, Any], env: dict[str, str]) -> tuple[int, str]:
     """Run `oflm add`; on failure, try each alternative quant the probe named.
 
     A first failure is not the end: the dry run already told us which files are
-    installable, so retrying them is scriptable. Returns 0 on any success,
-    otherwise a clear report and 1 -- never a bare `FAILED` line.
+    installable, so retrying them is scriptable. Returns (rc, install_dir) --
+    the install dir is the numeric-acceptance input -- never a bare `FAILED` line.
     """
+    install_dir = ""
+
     def invoke(target: str) -> int:
+        nonlocal install_dir
         cmd = [oflm, "add", target]
         if args.family:
             cmd += ["--family", args.family]
@@ -1054,11 +1057,16 @@ def install_with_fallback(args: argparse.Namespace, oflm: str, install_target: s
         if args.verbose:
             cmd += ["--verbose"]
         print("-- install:", " ".join(cmd), flush=True)
-        return run(cmd, env=env, check=False)
+        rc, out = run(cmd, env=env, check=False, capture=True)
+        print(out.rstrip(), flush=True)
+        m = re.search(r"^models dir\s*:\s*(\S+)", out, re.M)
+        if m:
+            install_dir = m.group(1).strip()
+        return rc
 
     rc = invoke(install_target)
     if rc == 0:
-        return 0
+        return 0, install_dir
     # Try the other supported quant tokens the probe listed in its
     # `skipped` lines, as `repo:QUANT` requests.
     bare = install_target.split(":")[0]
@@ -1070,12 +1078,12 @@ def install_with_fallback(args: argparse.Namespace, oflm: str, install_target: s
         rc = invoke(f"{bare}:{quant}")
         if rc == 0:
             print(f"-- installed with quant {quant}", flush=True)
-            return 0
+            return 0, install_dir
     print(f"\n-- install: no compatible GGUF in {install_target}. The probe refused every "
           f"candidate (see its `skipped` lines above); this model cannot be installed "
           f"until it is converted to a supported quant. Geometry matched, but the "
           f"weight file is not loadable.", file=sys.stderr)
-    return 1
+    return 1, install_dir
 
 
 def spec_name_for(family: str, repo: str, data: dict[str, Any]) -> str:
@@ -1336,31 +1344,68 @@ def ensure_ref_dump() -> Path | None:
     return REF_DUMP if REF_DUMP.is_file() else None
 
 
+def ensure_cli(env: dict[str, str]) -> Path | None:
+    """Build (or find) open_qwen36_cli, the NPU layer-dump tool.
+
+    The numeric acceptance compares this against a llama.cpp reference dump; it
+    is the same binary the `next steps` used to print a cmake recipe for. Built
+    once, then reused -- the exact thing "if you can tell someone to do it, you
+    can script it" is about.
+    """
+    cli = ROOT / "build-qwen36" / "open_qwen36_cli"
+    if cli.is_file():
+        return cli
+    src = ROOT / "src" / "open_qwen36"
+    if not (src / "CMakeLists.txt").is_file():
+        return None
+    run(["cmake", "-S", str(src), "-B", str(cli.parent), "-DCMAKE_BUILD_TYPE=Release"],
+        env=env, check=False, capture=True)
+    run(["cmake", "--build", str(cli.parent), "--target", "open_qwen36_cli"],
+        env=env, check=False, capture=True)
+    return cli if cli.is_file() else None
+
+
 def validate(args: argparse.Namespace, env: dict[str, str], derived: Derived,
-             set_name: str) -> None:
-    if args.ref_model and args.cli and args.install_dir:
-        dump = ensure_ref_dump()
-        if not dump:
-            print("validation: dump_ref is unavailable; install libllama or run "
-                  f"{REF_BUILD}", file=sys.stderr)
-            return
-        out = Path(args.work or (ROOT / "build" / "new-family")) / "numeric"
-        out.mkdir(parents=True, exist_ok=True)
-        ids = args.ids or "1,2,3"
-        run([dump, "--model", args.ref_model, "--ids", ids, "--out", out / "ref"], env=env)
-        cli = Path(args.cli)
-        e = dict(env, OFLM_OPEN_LAYER_NAN="1", OFLM_OPEN_LAYER_DUMP=str(out / "npu"))
-        install = Path(args.install_dir)
-        run([cli, "--model", install, "--kernels", install / "open_kernels",
-             "--ids", ids, "--prefill-logits"], env=e)
-        run([sys.executable, CMP_LAYERS, out / "ref", out / "npu"], env=env)
-        if args.base_set and set_name:
-            for mode in ("logits", "corr", "greedy"):
-                run([sys.executable, DECODE_GATES, mode, "--cli", cli,
-                     "--model", install, "--sets", args.base_set, set_name], env=env)
-    else:
-        print("\nvalidation: supply --cli, --ref-model and --install-dir to run the "
-              "layer/decode gates here; the commands above are the required evidence.")
+             set_name: str, install_dir: str = "") -> None:
+    """Run the numeric acceptance gates, auto-deriving every path it can.
+
+    The reference model is the installed `model.gguf` (the same file the open
+    kernels stream), the CLI is built on demand, and the install dir comes from
+    `oflm add`. Any of `--cli` / `--ref-model` / `--install-dir` still overrides.
+    When a prerequisite is missing the gates stay un-run and the commands print
+    as the remaining evidence -- never a silent skip of the numbers.
+    """
+    cli = Path(args.cli) if args.cli else ensure_cli(env)
+    inst_s = args.install_dir or install_dir or ""
+    inst = Path(inst_s) if inst_s else None
+    ref = Path(args.ref_model) if args.ref_model else (inst / "model.gguf" if inst else None)
+    dump = ensure_ref_dump()
+
+    missing = []
+    if cli is None or not cli.is_file():
+        missing.append("open_qwen36_cli (--cli)")
+    if dump is None:
+        missing.append("dump_ref (install libllama / run " + str(REF_BUILD) + ")")
+    if inst is None or not inst.is_dir():
+        missing.append("the installed model (--install-dir)")
+    elif ref is None or not ref.is_file():
+        missing.append(f"a reference GGUF at {inst / 'model.gguf'} (--ref-model)")
+    if missing:
+        print("\nvalidation: not run -- missing " + "; ".join(missing), file=sys.stderr)
+        return
+
+    out = Path(args.work or (ROOT / "build" / "new-family")) / "numeric"
+    out.mkdir(parents=True, exist_ok=True)
+    ids = args.ids or "1,2,3"
+    run([dump, "--model", ref, "--ids", ids, "--out", out / "ref"], env=env)
+    e = dict(env, OFLM_OPEN_LAYER_NAN="1", OFLM_OPEN_LAYER_DUMP=str(out / "npu"))
+    run([cli, "--model", inst, "--kernels", inst / "open_kernels",
+         "--ids", ids, "--prefill-logits"], env=e)
+    run([sys.executable, CMP_LAYERS, out / "ref", out / "npu"], env=env)
+    if args.base_set and set_name:
+        for mode in ("logits", "corr", "greedy"):
+            run([sys.executable, DECODE_GATES, mode, "--cli", cli,
+                 "--model", inst, "--sets", args.base_set, set_name], env=env)
 
 
 def contribution_from_ref(ref: str, family: str, work: Path) -> Path:
@@ -1593,7 +1638,7 @@ def main() -> int:
     bases = base_models_for(repo, add)
     install_target = args.gguf if (args.gguf and not repo) else (args.repo_opt or args.repo or args.gguf)
 
-    slug = slugify(args.repo or args.gguf or "model")[:64]
+    slug = slugify(args.repo_opt or args.repo or args.gguf or "model")[:64]
     if args.dry_run:
         tmp = Path(args.work) if args.work else Path(tempfile.mkdtemp(prefix="oflm-new-family-"))
         tmp.mkdir(parents=True, exist_ok=True)
@@ -1781,13 +1826,14 @@ def main() -> int:
               "install or numeric gate can proceed until the weights are converted.",
               file=sys.stderr)
         return 1
+    install_dir = ""
     if not args.skip_install and install_target:
         oflm = os.environ.get("OFLM_EXECUTABLE") or shutil.which("oflm") or "oflm"
-        rc = install_with_fallback(args, oflm, install_target, probe, env)
+        rc, install_dir = install_with_fallback(args, oflm, install_target, probe, env)
         if rc != 0:
             return rc
     if not args.skip_validate:
-        validate(args, env, derived, set_name)
+        validate(args, env, derived, set_name, install_dir=install_dir)
     return 0
 
 

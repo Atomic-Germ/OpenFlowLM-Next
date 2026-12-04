@@ -145,6 +145,8 @@ EXPECTED = {
     "deepseek-r1-0528-qwen3-8b-gguf": "DeepSeek-R1-0528-Qwen3-8B-GGUF-NPU2",
     "meta-llama-3.1-8b-i1-gguf": "Meta-Llama-3.1-8B-i1-GGUF-NPU2",
     "yi-coder-9b-gguf": "Yi-Coder-9B-GGUF-NPU2",
+    "userlm-2.0-gguf": "UserLM-2.0-GGUF-NPU2",
+    "userlm-8b-i1-gguf": "UserLM-8b-i1-GGUF-NPU2",
 }
 
 

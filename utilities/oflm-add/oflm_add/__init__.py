@@ -3990,9 +3990,11 @@ def family_from_gguf_arch(gguf_source):
 def family_from_config_dict(cfg):
     """details.family from a HuggingFace config.json dict, or None.
 
-    model_type first (exact); then the architectures list, substring-matched
-    against FAMILY_ALIASES so Qwen3ForCausalLM-style class names resolve.
-    Neither fires for unknown shapes -- the caller must ask for --family."""
+    model_type only, exact. An architecture class name must NOT be guessed from a
+    substring: "Qwen3MoeForCausalLM" contains "qwen3", so a prefix probe routes a
+    MoE to the dense recipe. Unknown shapes return None -- the caller asks for
+    --family, or scores the recipes by geometry (build-new-family), never trusts
+    a name."""
     if not isinstance(cfg, dict):
         return None
     model_type = cfg.get("model_type")
@@ -4006,16 +4008,6 @@ def family_from_config_dict(cfg):
         family = CONFIG_MODEL_FAMILIES.get(lowered_type)
         if family:
             return family
-    archs = cfg.get("architectures") or []
-    if isinstance(archs, str):
-        archs = [archs]
-    for arch in archs:
-        if not isinstance(arch, str):
-            continue
-        lowered = arch.lower()
-        for prefix, family in FAMILY_ALIASES:
-            if prefix.lower() in lowered:
-                return family
     return None
 
 

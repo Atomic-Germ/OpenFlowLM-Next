@@ -254,10 +254,15 @@ def test_gguf_arch_map_covers_common_families(tmp_path):
 def test_config_model_type_resolves_family():
     assert oflm_add.family_from_config_dict({"model_type": "qwen3"}) == "qwen3"
     assert oflm_add.family_from_config_dict({"model_type": "llama"}) == "llama3"
+    # An architecture class name is NOT a family marker: "Qwen3MoeForCausalLM"
+    # contains "qwen3" but is a MoE, and a substring probe routes it to the dense
+    # recipe. Only an exact model_type resolves; an unmapped name returns None so
+    # the caller scores the recipes by geometry (or asks --family) instead of
+    # trusting a name.
+    assert oflm_add.family_from_config_dict({"architectures": ["Qwen3ForCausalLM"]}) is None
+    assert oflm_add.family_from_config_dict({"architectures": ["GraniteForCausalLM"]}) is None
     assert oflm_add.family_from_config_dict(
-        {"architectures": ["Qwen3ForCausalLM"]}) == "qwen3"
-    assert oflm_add.family_from_config_dict(
-        {"architectures": ["GraniteForCausalLM"]}) == "granite"
+        {"model_type": "qwen3_moe", "architectures": ["Qwen3MoeForCausalLM"]}) is None
     # A VISION family is its own family, never folded onto the text one it borrows kernels
     # from (qwen2vl runs on qwen2's set, and the adapter that prepares images is chosen by
     # the former).
