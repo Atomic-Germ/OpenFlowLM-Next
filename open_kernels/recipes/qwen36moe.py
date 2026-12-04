@@ -544,22 +544,27 @@ FFN_MS_FLOATS = 2 * BAND_ROWS          # `ms` for the dense tail: u[64] | g[64]
 
 
 def core_l1(tab: int, ms_floats: int, ds_floats: int, pc: int = PER_CALL,
-            chunk: int = CHUNK, stack: int = STACK) -> int:
+            chunk: int = CHUNK, stack: int = STACK, x_elems: int = 2) -> int:
     """A main core's L1 bytes for a given scratch layout.
 
-    Every main core carries the same six things and nothing else
+    Every main core carries the same things and nothing else
     (`designs/layer_x/xcommon.py core_buffers`, and the fifo depths in `lx.py` / `dx.py`):
     the activation table, the `ms` and `ds` scratch buffers, then depth-2 fifos for the
-    weight elements, the x elements and the y elements, over a 0x1800 stack. Both tails
-    compute it here rather than each restating the sum, for the reason the band law is
-    shared -- two copies of a budget drift, and the one that drifts is the one no shipped
-    model exercises.
+    weight elements and the y elements, an `x_elems`-deep x fifo, over a 0x1800 stack.
+    Both tails compute it here rather than each restating the sum, for the reason the band
+    law is shared -- two copies of a budget drift, and the one that drifts is the one no
+    shipped model exercises.
+
+    `x_elems` is 2 for the layer_x designs (they stream the x one element at a time and
+    the fifo never holds more than two), but the dense design (`dx.py`) acquires the whole
+    xn at once, so its `of_x` depth is `max(2, XN_ELEMS, OG_ELEMS, XM_ELEMS)` -- the dense
+    recipe passes that real depth, and everyone else keeps the default.
 
     `chunk` and `stack` are the two the dense recipe's f32-scale build changes (a 6 KB
     chunk and a 5 KB stack); the MoE tail has one of each.
     """
     return (tab + ms_floats * 4 + ds_floats * 4
-            + 2 * pc * chunk + 2 * ELEM + 2 * BAND_ROWS * 4 + stack)
+            + 2 * pc * chunk + x_elems * ELEM + 2 * BAND_ROWS * 4 + stack)
 
 
 def per_call(spec: ModelSpec, ffn: str = "moe") -> int:
@@ -590,7 +595,8 @@ def kwide(spec: ModelSpec, ffn: str = "moe") -> int:
     return max(wide, *(down_split(spec) or (spec.intermediate,)))
 
 
-def down_split(spec: ModelSpec, chunk: int = CHUNK, stack: int = STACK) -> tuple[int, ...]:
+def down_split(spec: ModelSpec, chunk: int = CHUNK, stack: int = STACK,
+               x_elems: int = 2) -> tuple[int, ...]:
     """The dense down GEMV's K pieces, or () when FF's table fits a main core whole.
 
     The down GEMV reduces over FF, and its activation table is 2.25 FF bytes. At the 27B's
@@ -606,7 +612,8 @@ def down_split(spec: ModelSpec, chunk: int = CHUNK, stack: int = STACK) -> tuple
     Shared with the dense recipe (recipes/dense.py): both tails run the same split, so the
     pieces and the budget they are measured against live in one place. `chunk` and `stack`
     are the build's own (the dense f32-scale build's chunk is 6 KB), so the decision and
-    the budget agree.
+    the budget agree. `x_elems` is the x-fifo depth (the dense design's real one, 2 for the
+    layer_x designs).
     """
     if not spec.intermediate:
         return ()
@@ -614,7 +621,7 @@ def down_split(spec: ModelSpec, chunk: int = CHUNK, stack: int = STACK) -> tuple
                spec.attn_q_width if spec.has_full else 0)
     ds = DN_SCRATCH_FLOATS if spec.has_linear else 0
     ff = spec.intermediate
-    if core_l1(tab_bytes(max(base, ff)), FFN_MS_FLOATS, ds, 1, chunk, stack) <= L1_BUDGET:
+    if core_l1(tab_bytes(max(base, ff)), FFN_MS_FLOATS, ds, 1, chunk, stack, x_elems) <= L1_BUDGET:
         return ()
     e = ELEM // 4
     k0 = ff // 2 // e * e
@@ -627,7 +634,7 @@ def down_split(spec: ModelSpec, chunk: int = CHUNK, stack: int = STACK) -> tuple
         raise OpRangeError(f"dense: an FF of {ff} is {ff % e} values short of a whole f32 "
                            f"element ({e}); the down GEMV needs partial-element prep, which "
                            f"is not implemented (a different split count cannot help)")
-    if not k0 or any(core_l1(tab_bytes(max(base, k)), FFN_MS_FLOATS, ds, 1, chunk, stack) > L1_BUDGET
+    if not k0 or any(core_l1(tab_bytes(max(base, k)), FFN_MS_FLOATS, ds, 1, chunk, stack, x_elems) > L1_BUDGET
                      for k in pieces):
         raise OpRangeError(f"dense: an FF of {ff} does not fit a main core's L1 in two pieces of "
                            f"whole f32 elements ({pieces}); a three-way split is not implemented")

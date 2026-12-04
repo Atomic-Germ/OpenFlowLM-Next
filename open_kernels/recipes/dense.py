@@ -283,6 +283,18 @@ L1_BUDGET = 60 * 1024      # a main core's 64 KB data memory less IRON's own boo
 STACK = 0x1800
 
 
+def _x_fifo_depth(spec: ModelSpec) -> int:
+    """The dense design's x-fifo depth (dx.py `of_x`): the largest activation acquire in
+    4 KB x elements -- xn (hidden) and xm (hidden) are acquired whole, og (attn_q_width)
+    when it fits two elements. The layer_x designs stream the x and keep the fifo at 2,
+    which is `core_l1`'s default; the dense design acquires the whole xn, so its depth is
+    `max(2, XN_ELEMS, OG_ELEMS, XM_ELEMS)` and the dense recipe must pass it or the L1 check
+    under-counts the fifo (hidden 5120 -> 3 elements -> 4 KB the formula used to miss).
+    """
+    return max(2, roundup(spec.hidden * 2, ELEM) // ELEM,
+               roundup(spec.attn_q_width * 2, ELEM) // ELEM)
+
+
 def _ffn_split(spec: ModelSpec) -> tuple[int, ...]:
     """The down GEMV's K pieces for this spec (empty when the FF's table fits whole).
 
@@ -301,7 +313,7 @@ def _ffn_split(spec: ModelSpec) -> tuple[int, ...]:
         return pieces
     ch = chunk_bytes(pool_quant(spec))
     stack = 0x1400 if pool_quant(spec) == "q4_1_f32" else STACK
-    return down_split(spec, ch, stack)
+    return down_split(spec, ch, stack, _x_fifo_depth(spec))
 
 
 def per_call(spec: ModelSpec) -> int:
@@ -318,8 +330,9 @@ def per_call(spec: ModelSpec) -> int:
     # the ordinary 6 KiB stack. The generated main-core body fits the 5 KiB
     # stack used by dx.py for f32 builds, retaining the 4 KiB safety margin.
     stack = 0x1400 if pool_quant(spec) == "q4_1_f32" else STACK
+    x_elems = _x_fifo_depth(spec)
     for pc in (2, 1):
-        if core_l1(tab_bytes(wide), 2 * BAND_ROWS, 0, pc, ch, stack) <= L1_BUDGET:
+        if core_l1(tab_bytes(wide), 2 * BAND_ROWS, 0, pc, ch, stack, x_elems) <= L1_BUDGET:
             cap = (spec.extra or {}).get("per_call")
             return min(pc, int(cap)) if cap else pc
     raise OpRangeError(f"dense: a {wide}-wide activation table does not leave room for the streams in a core's L1")

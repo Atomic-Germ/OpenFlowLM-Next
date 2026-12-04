@@ -162,23 +162,24 @@ def gemv_q4(w: In, x: In, y: Out, *, n: CompileTime[int], k: CompileTime[int],
     y_total = ytot or (n + yoff)
     y_ty = np.ndarray[(y_total,), np.dtype[np.float32]]
     n_xblocks = k // 32
-    # Large-K standalone fixtures/gates: full x (~2*K) + tab (~2.25*K) + 2*w
-    # buffers can exceed 64 KB L1. Stream x as 32-bf16 blocks and prep
-    # block-by-block into tab to avoid keeping the full x buffer resident.
-    # Budget the full-x path against the core's 64 KB L1: stack + tab + x +
-    # two weight elements + two y elements. The old 56000 threshold missed
-    # K=12800 (69 KB with per_call=1); stream x whenever the full-x path would
-    # exceed ~60 KB. A streamed x block is only 64 B, so this leaves ample room.
-    _full_x_bytes = 0x1000 + tab_bytes(k) + 2 * k + 2 * call_bytes + 2 * 4 * 32
-    stream_x = int(os.environ.get("GEMV_STREAM_X", "1" if _full_x_bytes >= 60000 else "0")) != 0
-    xblk_ty = np.ndarray[(32,), np.dtype[bfloat16]]
-    i32_ty = np.ndarray[(1,), np.dtype[np.int32]]
     # One weight element is `per_call * CHUNK` bytes. At a large per_call that
     # element alone can be ~50 KB, and double-buffering it puts TWO copies in a
     # core's 64 KB L1 (the standalone fixture's w-buffer overflow). The core
     # consumes each weight element once with no reload or reuse, so a second
     # buffer buys no overlap -- let a big-K gate use depth 1.
     w_depth = int(os.environ.get("GEMV_W_DEPTH", "1" if call_bytes >= 16384 else "2"))
+    # Large-K standalone fixtures/gates: full x (~2*K) + tab (~2.25*K) + w
+    # buffers can exceed 64 KB L1. Stream x as 32-bf16 blocks and prep
+    # block-by-block into tab to avoid keeping the full x buffer resident.
+    # Budget the full-x path against the core's 64 KB L1: stack + tab + x +
+    # the weight fifo (w_depth elements, not always 2) + two y elements. The
+    # old 56000 threshold missed K=12800 (69 KB with per_call=1); stream x
+    # whenever the full-x path would exceed ~60 KB. A streamed x block is only
+    # 64 B, so this leaves ample room. (y is 32*rs floats per element.)
+    _full_x_bytes = 0x1000 + tab_bytes(k) + 2 * k + w_depth * call_bytes + 2 * 32 * rs * 4
+    stream_x = int(os.environ.get("GEMV_STREAM_X", "1" if _full_x_bytes >= 60000 else "0")) != 0
+    xblk_ty = np.ndarray[(32,), np.dtype[bfloat16]]
+    i32_ty = np.ndarray[(1,), np.dtype[np.int32]]
 
     kernels = [
         ExternalFunction(
