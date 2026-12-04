@@ -25,10 +25,9 @@ SPECS_DIR = ROOT / "open_kernels" / "recipes" / "specs"
 # Reuse oflm-add alias tables if available.
 sys.path.insert(0, str(ROOT / "utilities" / "oflm-add"))
 try:
-    from oflm_add import CONFIG_MODEL_FAMILIES, FAMILY_ALIASES  # type: ignore
+    from oflm_add import CONFIG_MODEL_FAMILIES  # type: ignore
 except Exception:
     CONFIG_MODEL_FAMILIES = {}
-    FAMILY_ALIASES = []
 
 # The real spec machinery: `ModelSpec.from_hf_config` knows the family builders
 # (layer types off full_attn_idxs / layer_types, LFM2's FF adjustment, llama3's
@@ -132,11 +131,12 @@ def family_from_config(cfg: dict) -> str | None:
             if low in RECIPE_ALIASES:
                 return RECIPE_ALIASES[low][1]
             return fam
-    for arch in (cfg.get("architectures") or []):
-        low = arch.lower()
-        for prefix, fam in FAMILY_ALIASES:
-            if prefix.lower() in low:
-                return fam
+    # No exact model_type. An architecture class name must NOT be guessed from a
+    # substring: "Qwen3MoeForCausalLM" contains "qwen3", so a prefix probe routes a
+    # MoE to the dense recipe (Qwen3-30B-A3B -> "qwen3", then a garbage dense spec
+    # and a spurious layer_types wall). The numbers decide, and only where a recipe
+    # owns them; an unmapped name is the caller's cue to score the recipes by
+    # geometry (build-new-family's nearest_recipe) instead of trusting a name.
     return None
 
 

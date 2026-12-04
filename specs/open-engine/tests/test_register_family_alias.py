@@ -34,7 +34,9 @@ def test_register_resolves_then_remove_is_clean(tmp_path, monkeypatch):
         result = rfa.register("qwen35", model_types=["zzcycle_v1"], arches=["zzcyclearch"],
                               prefixes=["zzcycle"])
         assert result["builder"]
-        assert '"zzcycle_v1": "qwen35"' in rfa._read(rfa.ADD)
+        # The runtime tables store the registry name, not the recipe name.
+        assert '"zzcycle_v1": "qwen3.5"' in rfa._read(rfa.ADD)
+        assert '"zzcyclearch": "qwen3.5"' in rfa._read(rfa.ADD)
         assert '"zzcyclearch": "_qwen35_gguf"' in rfa._read(rfa.SPEC)
         rfa.register("qwen35", model_types=["zzcycle_v1"], arches=["zzcyclearch"],
                      prefixes=["zzcycle"], remove=True)

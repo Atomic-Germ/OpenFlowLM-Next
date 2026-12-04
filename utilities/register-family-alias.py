@@ -152,6 +152,30 @@ def gguf_builder_for(family: str, hf_builder: str) -> str:
     return hf_builder
 
 
+def runtime_family(family: str) -> str:
+    """The runtime (oflm-add) family name for a spec.py recipe family.
+
+    The recipe and the registry name families differently -- spec.py says
+    `qwen35` / `qwen36moe`, the runtime says `qwen3.5` / `qwen3.6-moe` -- and a
+    name written in one namespace silently refuses in the other (oflm_add's
+    comment at GGUF_ARCH_FAMILIES). Read the EXISTING arch/model_type entries as
+    the reference instead of hard-coding the mapping: whatever runtime name the
+    family's already-registered arch maps to is the name this family runs under.
+    Falls back to the spec.py name for a family that has no runtime entry yet.
+    """
+    sys.path.insert(0, str(ROOT / "open_kernels"))
+    from recipes import spec as S                            # noqa: PLC0415
+    sys.path.insert(0, str(ROOT / "utilities" / "oflm-add"))
+    import oflm_add                                          # noqa: PLC0415
+    for arch in S.gguf_architectures(family):
+        if arch in oflm_add.GGUF_ARCH_FAMILIES:
+            return oflm_add.GGUF_ARCH_FAMILIES[arch]
+    for mt in S.hf_model_types(family):
+        if mt in oflm_add.CONFIG_MODEL_FAMILIES:
+            return oflm_add.CONFIG_MODEL_FAMILIES[mt]
+    return family
+
+
 def register(family: str, *, model_types=(), arches=(), prefixes=(),
              dry: bool = False, remove: bool = False) -> dict:
     # Validate the family really has a recipe before touching anything.
@@ -166,14 +190,17 @@ def register(family: str, *, model_types=(), arches=(), prefixes=(),
                          "this tool only aliases names to an EXISTING builder -- the spec "
                          "builder itself is research (see open-family-addition)")
     gguf_builder = gguf_builder_for(family, builder)
+    # The runtime name differs from the recipe name; the three oflm-add tables
+    # store the runtime one.
+    runtime = runtime_family(family)
 
     add = _read(ADD)
     for mt in model_types:
-        add = _dict_entry(add, "CONFIG_MODEL_FAMILIES", mt, family, remove)
+        add = _dict_entry(add, "CONFIG_MODEL_FAMILIES", mt, runtime, remove)
     for arch in arches:
-        add = _dict_entry(add, "GGUF_ARCH_FAMILIES", arch, family, remove)
+        add = _dict_entry(add, "GGUF_ARCH_FAMILIES", arch, runtime, remove)
     for p in prefixes:
-        add = _alias_entry(add, p, family, remove)
+        add = _alias_entry(add, p, runtime, remove)
 
     spec = _read(SPEC)
     for mt in model_types:

@@ -66,6 +66,7 @@ DECODE_GATES = ROOT / "utilities" / "decode-gates" / "decode_gates.py"
 REF_DUMP = ROOT / "utilities" / "ref-dump" / "dump_ref"
 REF_BUILD = ROOT / "utilities" / "ref-dump" / "build.sh"
 RUNTIME_FAMILIES = ROOT / "src" / "include" / "AutoModel" / "model_families.hpp"
+FAMILY_PACKAGE = ROOT / "utilities" / "family_package.py"
 
 
 class StageError(RuntimeError):
@@ -116,6 +117,18 @@ def load_model_spec():
     return ModelSpec, SpecError
 
 
+def load_family_package():
+    """The new-family package schema (utilities/family_package.py)."""
+    mod = load_module("_family_package", FAMILY_PACKAGE)
+    return mod
+
+
+def load_register_alias():
+    """The mechanical name-alias registrar (register-family-alias.py)."""
+    return load_module("_register_family_alias",
+                       ROOT / "utilities" / "register-family-alias.py")
+
+
 def prepare_environment(dry_run: bool) -> tuple[str, dict[str, str]]:
     """The Python and PATH the size pipeline expects.
 
@@ -144,6 +157,25 @@ def prepare_environment(dry_run: bool) -> tuple[str, dict[str, str]]:
 def slugify(value: str) -> str:
     # Dots are meaningful in size names (qwen3-0.6b, gemma-3-1b); keep them.
     return re.sub(r"[^A-Za-z0-9.]+", "-", value).strip("-").lower() or "model"
+
+
+def model_label(args: argparse.Namespace, repo: str, facts: GGUFFacts | None) -> str:
+    """`extra.model` for a derived spec -- the export destination name.
+
+    The weight file's own `general.name` is the model's name; a repo slug or the
+    GGUF file stem are fallbacks. Never the empty string, which is how a
+    `--gguf` run (no repo) produced a spec named `-NPU2` and a spec stem
+    `qwen35-npu2` that named nothing.
+    """
+    if args.model_name:
+        return args.model_name
+    if facts and facts.name:
+        return slugify(facts.name) + "-NPU2"
+    if repo:
+        return repo.rstrip("/").split("/")[-1] + "-NPU2"
+    if args.gguf:
+        return Path(args.gguf).stem + "-NPU2"
+    return "model-NPU2"
 
 
 def display(path: Path) -> str:
@@ -539,6 +571,98 @@ def nearest_recipe(data: dict[str, Any], facts: GGUFFacts) -> tuple[str, list[st
     if not reasons:
         reasons = [f"no geometry field matched any recipe; using {family} as the starting point"]
     return family, reasons
+
+
+def name_only_source(kv: dict[str, Any], family: str) -> dict[str, Any] | None:
+    """The spec `family`'s GGUF builder derives from this arch's metadata, or None.
+
+    A builder reads `{general.architecture}.*` keys, so a RENAMED architecture
+    derives through the family's builder unchanged: `qwen35x`'s keys are
+    `qwen35`'s with a different prefix, and `_qwen35_gguf` reads them as-is. When
+    it succeeds the arch is a name-only difference from `family`, and this is the
+    REAL spec -- the generic candidate (`from_gguf_candidate`) would drop the
+    linear/conv/expert geometry the builder knows. Returns None when no builder of
+    the family reads the arch (a genuinely different architecture).
+
+    This is the generalisation the nearest-recipe path was missing: qwen4exp,
+    qwen3-next and a stream of renames are "almost identical" and should register
+    an alias instead of falling into `from_gguf_candidate` and a wall.
+    """
+    sys.path.insert(0, str(ROOT / "open_kernels"))
+    from recipes import spec as S
+    builders = dict.fromkeys(S.GGUF_FAMILIES[a] for a in S.gguf_architectures(family))
+    for builder in builders:
+        try:
+            return builder(kv).to_dict()
+        except Exception:  # noqa: BLE001 - a builder for another arch refuses this one
+            continue
+    return None
+
+
+def alias_kind(name: str) -> str:
+    """Whether `name` is a model_type or an arch, per the spec.py tables.
+
+    A brand-new name defaults to `arch`: the GGUF architecture is the primary
+    routing key, and a model_type only matters when a config carries it.
+    """
+    sys.path.insert(0, str(ROOT / "open_kernels"))
+    from recipes import spec as S
+    if name in S.HF_FAMILIES:
+        return "model_type"
+    if name in S.GGUF_FAMILIES:
+        return "arch"
+    return "arch"
+
+
+def resolve_source_family(source: str) -> str | None:
+    """The spec.py recipe family a `--source` names, from any of its namespaces.
+
+    `--source` may be the recipe family (`qwen36moe`), an arch (`qwen35moe`), a
+    model_type (`qwen3_5_moe`) or the runtime family (`qwen3.6-moe`). All four
+    resolve to the same recipe, so accept any and return the spec.py name
+    `register()` validates against.
+    """
+    sys.path.insert(0, str(ROOT / "open_kernels"))
+    from recipes import families as F
+    from recipes import spec as S
+    if source in F.FAMILIES:
+        return source
+    for arch, builder in S.GGUF_FAMILIES.items():
+        if arch == source:
+            return S._FAMILY_OF.get(builder)
+    for mt, builder in S.HF_FAMILIES.items():
+        if mt == source:
+            return S._FAMILY_OF.get(builder)
+    add = load_oflm_add()
+    for arch, runtime in add.GGUF_ARCH_FAMILIES.items():
+        if runtime == source and arch in S.GGUF_FAMILIES:
+            return S._FAMILY_OF.get(S.GGUF_FAMILIES[arch])
+    for mt, runtime in add.CONFIG_MODEL_FAMILIES.items():
+        if runtime == source and mt in S.HF_FAMILIES:
+            return S._FAMILY_OF.get(S.HF_FAMILIES[mt])
+    return None
+
+
+def register_explicit_alias(source: str, targets: list[str], dry: bool) -> dict[str, Any]:
+    """Register `--target` names as name-only aliases of `--source`.
+
+    The explicit half of the name-only difference: the auto-detection reads the
+    repo's arch; this registers names the dev names outright (a model_type that
+    spec.py knows but the runtime tables missed, e.g. `qwen3_5_moe`).
+    """
+    family = resolve_source_family(source)
+    if not family:
+        raise StageError(f"--source {source!r} is not a known family, arch or model_type")
+    model_types: list[str] = []
+    arches: list[str] = []
+    for t in targets:
+        (model_types if alias_kind(t) == "model_type" else arches).append(t)
+    reg = load_register_alias()
+    result = reg.register(family, model_types=model_types, arches=arches, dry=dry)
+    verb = "would register" if dry else "registered"
+    print(f"-- name-only difference: {verb} {', '.join(targets)} as aliases of "
+          f"{family} ({result['builder']})", flush=True)
+    return result
 
 
 def tensor_suffixes(facts: GGUFFacts) -> list[str]:
@@ -1007,7 +1131,7 @@ def build_plan(args: argparse.Namespace, repo: str, quant: str, bases: list[str]
                derived: Derived, probe: dict[str, Any], add,
                facts: GGUFFacts | None = None, research: str = "",
                recipe: str = "", recipe_reasons: list[str] | None = None,
-               extending: bool = False) -> dict[str, Any]:
+               extending: bool = False, name_only: bool = False) -> dict[str, Any]:
     recipe_ok, recipe_reason = recipe_facts(derived.family)
     probe_bad = probe.get("status") in ("error", "unreadable", "not_found", "no_set")
     if (derived.status == "link" or derived.matched_spec) and not probe_bad:
@@ -1041,6 +1165,19 @@ def build_plan(args: argparse.Namespace, repo: str, quant: str, bases: list[str]
         reason = (f"architecture {arch or '(unknown)'} has no recipe of its own; "
                   f"extending the {named} recipe '{recipe or derived.family}'"
                   + (f" ({why})" if why else ""))
+    elif name_only:
+        # A name-only difference: the arch was registered as an alias of an
+        # existing family, so it resolves like that family now. It needs kernels
+        # only if its size is new.
+        arch = derived.arch or (facts.arch if facts else "")
+        if probe["status"] == "served":
+            status = "served"
+            reason = (f"name-only alias of '{recipe or derived.family}' registered; "
+                      f"{probe.get('detail', '')}")
+        else:
+            status = "would_build"
+            reason = (f"name-only alias of '{recipe or derived.family}' registered "
+                      f"(arch {arch}); its size still needs kernels")
     elif derived.status == "error" or not derived.family:
         # The caller builds a candidate from the GGUF under a nearest recipe before
         # this point; if it could not, say so plainly rather than call it a build.
@@ -1384,6 +1521,20 @@ def main() -> int:
     ap.add_argument("--family", default="", help="the recipe to build against. For an unknown "
                     "architecture this overrides the nearest recipe chosen by geometry; also "
                     "the conservative oflm add hint")
+    ap.add_argument("--family-name", default="",
+                    help="the NEW family's name for the emitted package "
+                         "(default: slugify(general.architecture)). Distinct from --family, "
+                         "which names the base recipe to delegate to")
+    ap.add_argument("--source", default="",
+                    help="the EXISTING family this architecture is a name-only alias of. "
+                         "Registers the arch/model_type as an alias of it (the mechanical "
+                         "rename case) and derives the spec through its real builder. "
+                         "Auto-detected when the nearest recipe's builder reads the arch's "
+                         "keys unchanged; this overrides that choice")
+    ap.add_argument("--target", action="append", default=[],
+                    help="a name to register as a name-only alias of --source (repeatable; "
+                         "arch vs model_type is auto-detected). e.g. "
+                         "--source qwen36moe --target qwen3_5_moe")
     ap.add_argument("--tensor-repo", default="", help="tensors/config repo override "
                     "(default: the repo's README base_model chain)")
     ap.add_argument("--spec-name", default="", help="the spec stem (default: family + size)")
@@ -1426,9 +1577,18 @@ def main() -> int:
             args.family = contrib_family
 
     repo = args.repo_opt or args.repo
-    if not repo and not args.gguf:
-        ap.error("provide a repo (user/repo) or --gguf <file>")
     add = load_oflm_add()
+    if args.target:
+        # The explicit name-only difference: register the named aliases up front.
+        # With a repo this also makes the re-derive below resolve the new names;
+        # without one it is a pure registration and the command is done.
+        if not args.source:
+            ap.error("--target requires --source <existing-family>")
+        register_explicit_alias(args.source, args.target, dry=args.dry_run)
+    if not repo and not args.gguf:
+        if args.target:
+            return 0
+        ap.error("provide a repo (user/repo) or --gguf <file>")
     repo, quant = split_repo(repo, add)
     bases = base_models_for(repo, add)
     install_target = args.gguf if (args.gguf and not repo) else (args.repo_opt or args.repo or args.gguf)
@@ -1449,6 +1609,7 @@ def main() -> int:
     research = ""
     recipe_name = ""
     recipe_reasons: list[str] = []
+    name_only = False
     recipe_ok, _recipe_reason = recipe_facts(derived.family)
     needs_family = (not recipe_ok) or (derived.status == "error" and not derived.family)
     if needs_family:
@@ -1473,35 +1634,107 @@ def main() -> int:
             recipe_name, recipe_reasons = (
                 (args.family, [f"--family {args.family} chosen explicitly"])
                 if args.family else nearest_recipe(data or {}, facts))
-            if data:
-                data["family"] = recipe_name
-                data.setdefault("extra", {})["nearest_recipe"] = recipe_name
-                data.setdefault("extra", {})["model"] = (
-                    args.model_name or (repo.rstrip("/").split("/")[-1] + "-NPU2"))
+            # A name-only difference: the nearest recipe's builder reads this
+            # arch's keys unchanged (a rename -- qwen35x for qwen35). Register the
+            # arch as an alias and derive the REAL spec through that builder
+            # instead of the incomplete `from_gguf_candidate` candidate.
+            proper = name_only_source(facts.kv, args.source or recipe_name)
+            if proper is not None:
+                reg = load_register_alias()
+                model_types = [m for m in facts.model_types
+                               if m not in (facts.arch, f"{facts.arch}_text")]
+                print(f"   name-only difference: {facts.arch} is {recipe_name}'s "
+                      f"geometry under a new name; registering the alias", flush=True)
+                try:
+                    reg.register(args.source or recipe_name,
+                                 model_types=model_types,
+                                 arches=[facts.arch] if facts.arch else [],
+                                 prefixes=list(facts.name_prefixes),
+                                 dry=args.dry_run)
+                except SystemExit as exc:
+                    # The family has no HF builder (e.g. a NOT_IMPLEMENTED one):
+                    # fall back to the candidate + research path rather than die.
+                    print(f"   alias registration failed: {exc}; "
+                          f"falling back to the nearest-recipe study", file=sys.stderr)
+                    proper = None
+            if proper is not None:
+                # The registered alias now names the real spec; the candidate, the
+                # research brief and the package are all for a genuinely NEW
+                # family, not this rename.
+                name_only = True
+                proper.setdefault("extra", {})["model"] = model_label(args, repo, facts)
                 p = tmp / "candidate-spec.json"
-                p.write_text(json.dumps(data, indent=2), encoding="utf-8")
-                derived = Derived(status="ok", path=p, data=data,
+                p.write_text(json.dumps(proper, indent=2), encoding="utf-8")
+                derived = Derived(status="ok", path=p, data=proper,
                                   family=recipe_name, arch=facts.arch,
                                   output=derived.output)
-                print(f"   nearest recipe {recipe_name!r}: "
-                      f"{'; '.join(recipe_reasons[:2]) or 'no geometry reason'}", flush=True)
-                print(f"   candidate spec {display(p)} (from the GGUF's standard keys)",
+                print(f"   spec {display(p)} (from {recipe_name}'s builder)",
                       flush=True)
-            base = facts.base_model or (bases[0] if bases else "")
-            research = str(write_research(tmp, facts, derived, base, install_target,
-                                          recipe=recipe_name,
-                                          recipe_reasons=recipe_reasons,
-                                          built=not args.dry_run))
-            print(f"   build report {display(Path(research))}", flush=True)
-        probe = {"status": "skipped",
-                 "detail": "not run: the architecture has no recipe; extending the nearest one"}
+            else:
+                if data:
+                    data["family"] = recipe_name
+                    data.setdefault("extra", {})["nearest_recipe"] = recipe_name
+                    data.setdefault("extra", {})["model"] = model_label(args, repo, facts)
+                    p = tmp / "candidate-spec.json"
+                    p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                    derived = Derived(status="ok", path=p, data=data,
+                                      family=recipe_name, arch=facts.arch,
+                                      output=derived.output)
+                    print(f"   nearest recipe {recipe_name!r}: "
+                          f"{'; '.join(recipe_reasons[:2]) or 'no geometry reason'}",
+                          flush=True)
+                    print(f"   candidate spec {display(p)} (from the GGUF's standard keys)",
+                          flush=True)
+                base = facts.base_model or (bases[0] if bases else "")
+                research = str(write_research(tmp, facts, derived, base, install_target,
+                                              recipe=recipe_name,
+                                              recipe_reasons=recipe_reasons,
+                                              built=not args.dry_run))
+                print(f"   build report {display(Path(research))}", flush=True)
+                family_name = (args.family_name
+                               or slugify(facts.arch or derived.arch or "model"))
+                if family_name and family_name != recipe_name:
+                    pkg = load_family_package()
+                    # The HF config model_type, not the arch fallback gguf_facts()
+                    # invents when no config exists.
+                    model_type = ""
+                    if facts.model_types:
+                        head = facts.model_types[0]
+                        if head not in (facts.arch, f"{facts.arch}_text"):
+                            model_type = head
+                    manifest = pkg.from_parts(
+                        family=family_name,
+                        architecture=facts.arch or derived.arch or "",
+                        base=recipe_name,
+                        geometry=derived.data or {},
+                        gguf_keys=facts.trimmed_kv(),
+                        tensors=facts.tensors,
+                        base_reasons=recipe_reasons,
+                        model_type=model_type,
+                        name_prefixes=list(facts.name_prefixes))
+                    pkg_path = pkg.save(manifest, tmp / f"{family_name}.json")
+                    print(f"   family package {display(pkg_path)} "
+                          f"(the contribution artifact; fill `delta` for any arithmetic "
+                          f"the base recipe does not explain)", flush=True)
+        if name_only and not args.dry_run:
+            print("-- probe: what oflm add would do (the alias now resolves)", flush=True)
+            probe = probe_install(args, install_target)
+        elif name_only:
+            probe = {"status": "skipped",
+                     "detail": f"dry-run: {facts.arch} -> {recipe_name} would be registered; "
+                               f"oflm add then resolves it"}
+        else:
+            probe = {"status": "skipped",
+                     "detail": "not run: the architecture has no recipe; extending the nearest one"}
     else:
         print("-- probe: what oflm add would do", flush=True)
         probe = probe_install(args, install_target)
 
     plan = build_plan(args, repo, quant, bases, derived, probe, add,
                       facts=facts, research=research, recipe=recipe_name,
-                      recipe_reasons=recipe_reasons, extending=bool(facts))
+                      recipe_reasons=recipe_reasons,
+                      extending=bool(facts) and not name_only,
+                      name_only=name_only)
     print_report(plan)
     persist_plan(plan, args, tmp, derived)
 
