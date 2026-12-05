@@ -221,7 +221,7 @@ void print_help() {
         << "Aliases accepted: --build-new-family, --build-new-spec, --probe-sizes,\n"
         << "                  --export-kernels, --register-alias, --derive-recipe,\n"
         << "                  --gen-family-recipe, --import-pieces, --op-gate, --clean-specs,\n"
-        << "                  --env-check, new-spec, run-kernel, harness, run_kernel.\n\n"
+        << "                  --clean-kernels, --env-check, new-spec, run-kernel, harness, run_kernel.\n\n"
         << "Notes:\n"
         << "  - Geometry is the identity: new sizes of supported families are specs + builds,\n"
         << "    not new kernel code. `build-new-spec` runs SPEC->BUILD->GATE->CATALOGUE->REBUILD->REGISTER.\n"
@@ -449,6 +449,9 @@ int run(int argc, char* argv[]) {
             }
         }
         return clean_specs(repo, dry_run);
+    }
+    if (cmd == "clean-kernels") {
+        return run_script(repo, "utilities/clean-kernels.py", argc - 1, argv + 1, false);
     }
 
     std::cerr << "Unknown dev command: " << argv[0] << "\n\n";

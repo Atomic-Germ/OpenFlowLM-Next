@@ -1,274 +1,279 @@
 # Developer Workflow (`oflm dev`)
 
-This document describes the practical, shape-first workflow for developing and extending OpenFlowLM's open NPU kernel support: probing model geometries, filling missing sizes, validating catalogue points, and exporting kernel sets.
+`oflm dev` is the canonical development entry point for OpenFlowLM. It is the
+**only** intended way to run the kernel tooling: running the `utilities/*.py`
+scripts directly is not a supported path, because the compiled `oflm dev`
+front door resolves the Python, the repo root and the toolchain for you, and the
+one-command workflows (below) are load-bearing.
 
-**Read first:** [Kernel contributions](kernel-contributions.md), the [open-kernel pipeline](../../.agents/skills/open-kernel-pipeline/SKILL.md), and [open-kernel families](../../.agents/skills/open-kernel-families/SKILL.md). This guide focuses on day-to-day tooling and the `oflm dev` commands that wrap it.
+This page is the working manual. The per-family reference is
+`.agents/skills/open-kernel-families/SKILL.md`; the one-command pipeline summary
+is `.agents/skills/open-kernel-pipeline/SKILL.md`.
 
----
+## The four principles
 
-## Core idea: geometry is the identity
+Everything in `oflm dev` follows four principles. Read them before any command.
 
-A model is the numbers in its weights (hidden size, layers, heads, head_dim, rotary, vocab, FFN/layout), not its repo name, fine-tune label, or quant suffix.
+1. **Generalization** — anything a human or model would do more than once
+   belongs in the generator, not in a guide or a hand-edited table. A new size
+   is a spec, not code; a new *name* for an existing geometry is an alias, not
+   code; a new *arithmetic* is the only thing that needs kernel code.
+2. **Geometry-first** — a model is the numbers in its weights (hidden, layers,
+   heads, head_dim, rotary, vocab, FFN, layer kinds), never its repo name, its
+   fine-tune label, its quant suffix, or a `model_list.json` entry. Geometry
+   decides; scripts derive.
+3. **GGUF-first** — the GGUF header is the geometry authority. `config.json` is
+   a hint for what the GGUF does not carry (tokenizer, chat template, vision
+   tower), never the source of the numbers. q4nx is deprecated; new models load
+   from GGUF.
+4. **Re-usability** — a shape-identical model (a rename, a fine-tune, a quant
+   variant) reuses the base model's kernel set. "Able to run" is the bar, not
+   "perfect": a model with partial support runs, and we work on bugs after
+   basic functionality exists.
 
-- `oflm add` reads the weights (GGUF header is authoritative; config/container for other sources), derives `family + geometry spec`, and resolves a kernel set by **spec/manifest geometry** (including the `gguf` manifest view for GGUF-direct).
-- **Same shape ⇒ same kernels.** Fine-tunes, renames, and many quant variants relink/reuse an existing set. Depth can be immaterial when the kernelized width/layout matches.
-- **New size of a supported family** is usually spec + build + gate + export work, not new kernel code.
-- **New architecture** is recipe/design work.
-- “Runs/links” is not the same as “fully supported/recommended”. The project aims to allow compatible shapes to run, but production support requires validation and measurement.
+## The entry point
 
----
-
-## Prerequisites
-
-Kernel development requires:
-
-- **XRT** and the AMD XDNA/NPU driver (`/dev/accel/accel0` on Linux)
-- **mlir-aie + Peano** (IRON toolchain), typically via `ironvenv`
-- **NPU hardware** for GATE/validation steps (compilation can run without it; validation cannot)
-- **Source/build environment** for `oflm dev` wrappers that invoke `utilities/` and `open_kernels/` scripts
-
-### In a source tree
-
-```bash
-# Full toolchain + build workflow (load-bearing)
-cmake --workflow --preset linux-default
-
-# Or load environment for dev scripts/utilities
-source utilities/env.sh
-# utilities/env.sh --check
+```
+oflm dev <command> [args...]
 ```
 
-`cmake --workflow --preset linux-default` (and related presets) handles toolchain setup, XRT discovery, and kernel export wiring. For fast engine-only iteration, use debug presets with kernels off as documented in [BUILD.md](../BUILD.md).
+`oflm dev` is a thin C++ dispatcher (`src/pull/dev_command.cpp`). It:
 
-### From packages
+1. resolves the repo root (`OFLM_REPO_ROOT`, else walking up from the cwd/executable
+   for `utilities/build-new-spec.py` or `open_kernels/recipes/spec.py`);
+2. resolves Python (`OFLM_PYTHON`, else `VIRTUAL_ENV`, else `ironvenv/bin/python3`);
+3. runs `<repo>/utilities/<script>.py` with the remaining args;
+4. for build/gate/export commands, prints a toolchain hint (XRT / mlir-aie /
+   Peano / NPU device) when a component is missing.
 
-Install the development package for your distro (e.g. `openflowlm-devel` / `openflowlm-dev`) to get the kernel toolchain and developer utilities. `oflm dev` warns when required toolchain components are missing and points to this path.
+`--foo` and `foo` are accepted for every command; several aliases exist
+(`new-spec`, `run_kernel`/`harness`, `check-env`/`env`).
 
-Check status:
+## Command reference
 
-```bash
-oflm dev env-check
-```
-
----
-
-## `oflm dev` commands
-
-`oflm dev` wraps common source-tree developer workflows (auto-detects repo root; override with `OFLM_REPO_ROOT`):
-
-| Command | Purpose | Wraps / notes |
+| command | wraps | what it does |
 |---|---|---|
-| `oflm dev build-new-family <repo> [args...]` | Derive geometry from a repo, classify served/would-build/would-extend, run the scriptable stages, install, and (for an unknown architecture) extend the nearest recipe and write a build report | `utilities/build-new-family.py` |
-| `oflm dev build-new-spec [args...]` | Derive/build/gate/catalogue/register a new geometry | `utilities/build-new-spec.py` |
-| `oflm dev probe-sizes [args...]` | Probe GGUF repos for `served/would_build/unreadable/...` | `utilities/probe-family-sizes.py` |
-| `oflm dev export-kernels [args...]` | Export/build open kernel xclbin sets | `utilities/export-kernels.py` |
-| `oflm dev op-gate [args...]` | Run fixtures to validate missing catalogue points | `utilities/op-gate.py` |
-| `oflm dev run-kernel <cfg> [args...]` | Run a `.cfg` fixture on NPU via `open_kernels/harness/run_kernel` (builds harness if needed; `OFLM_RUN_KERNEL` overrides) | `open_kernels/harness` |
-| `oflm dev clean-specs [--dry-run]` | Remove failed/candidate specs in `open_kernels/recipes/candidates/` | built-in |
-| `oflm dev clean-kernels [--sets]` | Remove kernel export scratch (and optionally `src/xclbins/*`) | `utilities/clean-kernels.py` |
-| `oflm dev env-check` | Show toolchain/environment status | built-in |
-
-Aliases like `--build-new-family`, `--build-new-spec`, `--probe-sizes`, `--export-kernels`, `--op-gate`, `--clean-specs`, `--env-check`, `new-spec`, `run-kernel`/`harness`/`run_kernel` are accepted.
-
-**Not yet wrapped (use directly as needed):** `utilities/gen-kernel-spec.py`, `utilities/register-spec.py`, `utilities/catalogue-add-point.py`, `utilities/audit-kernel-export.py`, `utilities/clean-kernels.py` options beyond basics, and specialized exports in `open_kernels/` (e.g. `export_whisper_kernels.py`, `export_dit_kernels.py`, `compose_elf.py`) and `open_embedding/` tooling. Wiring more of these into `oflm dev` is incremental as the workflow stabilizes.
+| `build-new-family <repo>` | `utilities/build-new-family.py` | the front door: derive geometry, classify, build/install/validate, and emit a family package |
+| `build-new-spec [args]` | `utilities/build-new-spec.py` | add a **size** to a family that has kernels: SPEC → BUILD → GATE → CATALOGUE → REBUILD → REGISTER |
+| `export-kernels [args]` | `utilities/export-kernels.py` | build/export open-kernel xclbin sets |
+| `op-gate [args]` | `utilities/op-gate.py` | run per-geometry fixtures to validate missing catalogue points |
+| `probe-sizes [args]` | `utilities/probe-family-sizes.py` | probe GGUF repos for served / would-build / unreadable geometries |
+| `register-alias [args]` | `utilities/register-family-alias.py` | register new config/GGUF/name keys for an EXISTING recipe (mechanical) |
+| `derive-recipe [args]` | `utilities/derive-recipe.py` | derive every spec-computable recipe constant + template |
+| `gen-family-recipe [args]` | `utilities/gen-family-recipe.py` | generate a thin delegating recipe module |
+| `import-pieces <url> <ref>` | `utilities/import-pieces.py` | import recipe/design pieces from another fork into a staging tree |
+| `run-kernel <cfg>` | built-in | run `open_kernels/harness/run_kernel` on a `.cfg` fixture (builds it if missing) |
+| `env-check` | built-in | show toolchain/environment status |
+| `clean-specs [--dry-run]` | built-in | remove parked specs from `open_kernels/recipes/candidates/` |
+| `clean-kernels [--sets]` | `utilities/clean-kernels.py` | remove kernel export scratch (and optionally exported sets) |
+| `help` | built-in | this list |
 
 ---
 
-## Typical workflow: onboard a repo
+### `oflm dev build-new-family <repo>` — the front door
 
-`build-new-family` is the front door, but it is **not** a sibling of
-`build-new-spec`: `build-new-spec` finishes a size for a known recipe, while
-`build-new-family` begins a port effort. It reads the weights' geometry (GGUF
-header first; the README `base_model` chain supplies config/tokenizer when a
-repo has none), then classifies the result:
-
-- **served** — a checked-in spec or installed set already covers this kernel
-  geometry **and** the install probe found a loadable GGUF. No new kernels;
-  `oflm add` links the existing set. A geometry hash match alone is not enough:
-  an unloadable quant is reported as `weights_blocked`, not `served`.
-- **would_build** — a known family at a new size. The derived spec is promoted
-  and `build-new-spec.py` runs the full SPEC -> BUILD -> GATE -> CATALOGUE ->
-  REBUILD -> REGISTER pipeline, then `oflm add` installs it.
-- **would_extend** — an architecture no recipe owns. The command reads the
-  model's own GGUF header and tensor table, writes a candidate spec from the
-  standard GGUF keys, scores the checked-in recipes by **recipe capability**
-  (expert / gate / conv — from the recipe family, not from a spec file that
-  might be mislabelled), and tries the nearest one through the same
-  BUILD/INSTALL path as a known size. A clean build usually means it was never
-  a new family — Bonsai/Q2_0 needed only a GGUF reader, not a recipe — while a
-  wall is the port boundary, not a failed install.
-  `build/new-family/<repo>/RESEARCH.md` records the chosen recipe and the
-  tensors/metadata keys it does not explain, so the numeric gates can be
-  trusted. If the recipe cannot build the shape, the spec is parked in
-  `open_kernels/recipes/candidates/` with the reason and the command reports
-  that path instead of failing. `--family` picks a different recipe. Auxiliary
-  GGUFs (`mmproj-*`, `dspark-*`, `draft-*`, `mtp-*`) are excluded from model
-  selection, so a draft head cannot name the family.
-
-```bash
-# No repo changes: derive, classify, print the exact commands.
+```
 oflm dev build-new-family Qwen/Qwen3-0.6B --dry-run
-
-# Reproduce an existing family end to end (known size => served, no build needed).
-oflm dev build-new-family unsloth/Qwen3.8-27B-GGUF --dry-run
-
-# Onboard a new size and install it.
 oflm dev build-new-family mradermacher/Qwen2.5-7B-Instruct-i1-GGUF
 ```
 
-Useful overrides: `--gguf <file>` for a gated/private repo, `--tensor-repo` when
-the base-model guess is wrong, `--spec-name`/`--family` for explicit naming, and
-`--skip-build`/`--skip-install` to stop after a stage. A quant can be named as
-`user/repo:Q4_1`. The command uses `oflm add` (not the deprecated q4nx `oflm
-pack`) for install/link and registration.
+Reads the weights (GGUF header first; the README `base_model` chain supplies
+config/tokenizer when a repo has none), then **classifies** the repo:
 
-Numeric acceptance is not claimed by a successful build. Supply `--cli`,
-`--ref-model` and `--install-dir` to run the layer dump comparison and decode
-gates here; otherwise the required commands are printed as next steps. The
-production bar in `AGENTS.md` still applies.
+- **served** — a checked-in spec or installed set already covers the geometry
+  and the install probe found a loadable GGUF. No build; `oflm add` links.
+- **name-only difference** — the arch's keys are an existing family's under a
+  new name (`qwen35x` for `qwen35`, `qwen3-next` for `qwen36moe`). It registers
+  the arch as an alias, derives the real spec through that family's builder, and
+  proceeds as a known size. `--source <family> --target <name>` declares it
+  explicitly when auto-detection cannot.
+- **would_build** — a known family at a new size. The spec is promoted and
+  `build-new-spec.py` runs, then `oflm add` installs.
+- **would_extend** — an architecture no recipe owns. It builds a candidate spec
+  from the GGUF's standard keys, scores the recipes by **capability** (expert /
+  gate / conv, from the recipe family), and extends the nearest one through the
+  normal build/install path. `build/new-family/<repo>/RESEARCH.md` records what
+  the nearest recipe does not explain.
+- **weights_blocked** — the geometry matches a checked-in spec, but the
+  installer refused every GGUF (unsupported quant / unknown tensor type). A
+  geometry match does not make a weight file loadable.
 
----
+`--dry-run` writes only temporary artifacts and prints the plan. Other flags:
+`--gguf` (derive from a local file, for gated repos), `--family` (override the
+nearest recipe), `--family-name` (the new family's name for the emitted package),
+`--design-contrib <dir>` / `--design-ref <ref>` (install a dev-supplied recipe +
+designs), `--tensor-repo`, `--spec-name`, `--skip-build` / `--skip-install` /
+`--skip-validate`, `--force`, `--verbose`, `--work`, `--json`, and the numeric
+validation flags `--cli` / `--ref-model` / `--install-dir` / `--ids` /
+`--base-set`.
 
-## Typical workflow: fill a missing size (supported family)
+**The family package.** For a `would_extend` architecture, the command emits a
+single `oflm-family/1` manifest (`<family>.json`) — identity + derived geometry +
+keys + tensors + a `delta` section that is the only part a human must fill. See
+`specs/open-engine/plans/new-family-package.md`.
 
-### 1. Probe for geometry gaps
+### `oflm dev build-new-spec` — add a size
 
-Prefer `mradermacher/*-i1-GGUF` (often `Q4_1`) and fall back to `unsloth/*-GGUF`.
-
-```bash
-# Built-in sweep
-oflm dev probe-sizes --builtin --jobs 4 --timeout 120 --json /tmp/oflm-size-probe.json
-
-# Specific candidates
-oflm dev probe-sizes --repo mradermacher/Qwen2.5-7B-Instruct-i1-GGUF \
-                     --repo unsloth/Qwen2.5-7B-Instruct-GGUF
 ```
-
-Interpretation:
-- **`served`**: a matching open-kernel set already serves this geometry (install/link/reuse).
-- **`would_build`**: supported family/recipe, different geometry — candidate to fill.
-- **`unreadable` / no recipe / geometry unreadable**: arch/recipe mapping or metadata issue; verify the actual model arch/family (similarly named models may differ, e.g. Granite 3.x vs 4.2, original `qwen3_moe` vs covered qwen3_next/qwen3.5-moe variants).
-- **design wall** (often surfaced during spec/build preflight): geometry cannot be built by the current recipe/design (tile/k-width constraints, split-FF limits, etc.). These belong in `open_kernels/recipes/candidates/` with reasons.
-
-Always trust derived geometry/spec/hash and `--dry-run` over model names.
-
-### 2. Dry-run the spec/build plan
-
-```bash
-oflm dev build-new-spec --dry-run --repo mradermacher/Qwen2.5-7B-Instruct-i1-GGUF
-# or, for local/GGUF-only cases:
-# python utilities/gen-kernel-spec.py --gguf model.gguf --out open_kernels/recipes/specs/<name>.json
-# oflm dev build-new-spec --dry-run --spec <name>
-```
-
-This reports recipe walls and missing catalogue points (attention tuple, op fixtures like `gemv_q4`, `ln`, `lm_head_q4`, etc.).
-
-### 3. Build, gate, and register (NPU required for GATE)
-
-```bash
 oflm dev build-new-spec --repo mradermacher/Qwen2.5-7B-Instruct-i1-GGUF
-# or: oflm dev build-new-spec --spec <name>
+oflm dev build-new-spec --spec qwen2.5-7b-instruct-i1-gguf
+oflm dev build-new-spec --dry-run --repo <hf-repo>
 ```
 
-`build-new-spec.py` stages:
-1. **SPEC** — derive/link geometry
-2. **BUILD** — compile with `OPEN_KERNELS_UNVALIDATED=1` to prove the design compiles
-3. **GATE** — run fixtures/oracles on NPU for missing points (only points that pass are added)
-4. **CATALOGUE** — record validated points
-5. **REBUILD** — rebuild through validated path
-6. **REGISTER** — update frozen spec/hash/name lists (mechanical)
+The scripted form of the size pipeline, and the model for every other command:
 
-Notes:
-- Nothing here needs the model’s weights, a converted container, or the engine.
-- Some geometries fail due to **design walls** or **fixture limitations** (not the same thing).
-- `op-gate.py` retries valid `per_call` divisors for `gemv_q4` gates when a fixture fails to fit/build at a given `per_call`.
+| stage | what runs | why |
+|---|---|---|
+| SPEC | `utilities/gen-kernel-spec.py` | geometry from the GGUF header (or `config.json`); a fine-tune whose base has a spec links to it |
+| BUILD | `export-kernels.py` with `OPEN_KERNELS_UNVALIDATED=1` | proves the design compiles at the new geometry |
+| GATE | `utilities/op-gate.py` + `designs/attn/` | runs each op's fixture (and the attention worker vs an fp64 oracle); a point is written to the catalogue only after it passes |
+| CATALOGUE | `utilities/catalogue-add-point.py` | records the validated point |
+| REBUILD | `export-kernels.py` without the override | ships a build the catalogue allows |
+| REGISTER | `utilities/register-spec.py` | adds the spec hash/name to the frozen test lists (mechanical) |
 
-### 4. Clean failed candidates / scratch (optional)
+The REBUILD runs whenever **any** gate just validated a point — the op gates
+(the router fixture, for a MoE whose attention tuple is already known) or the
+attention gate (for a dense family). Only GATE needs an NPU. Nothing needs the
+model's weights. `--dry-run` stops after SPEC and lists the recipe walls and the
+missing catalogue points.
 
-```bash
-oflm dev clean-specs --dry-run
-oflm dev clean-specs
+A geometry the recipe cannot build is parked in
+`open_kernels/recipes/candidates/` with the reason — never thrown away.
 
-oflm dev clean-kernels          # remove export scratch
-oflm dev clean-kernels --sets   # also remove exported sets in src/xclbins (full re-export)
+### `oflm dev export-kernels` — build the xclbins
+
 ```
-
-### 5. Install and validate
-
-```bash
-oflm add mradermacher/<model>-i1-GGUF
-oflm run <tag>
-# oflm check <tag> / utilities/oflm-test ... as applicable
-```
-
-For “fully supported” claims, follow the project’s production bar (correct registry/manifest behavior, measured prefill/decode vs context, NPU coverage, features exposed, etc.). For v0.1.0-open goals, prioritize filling geometries of supported families and making compatible shapes runnable by geometry.
-
----
-
-## Exporting kernels
-
-```bash
-# all families/sets (dense specs + BERT embedding sets + diffusion sets, as configured)
-oflm dev export-kernels
-
-# specific dense/open_kernels spec(s) only
-oflm dev export-kernels --specs qwen3-8b --skip-bert --skip-diffusion
-
-# skip known-bad specs in a broad run
-oflm dev export-kernels --skip-specs hy-mt1.5-1.8b-i1-gguf,qwen2.5-1.5b-instruct-i1-gguf
-
-# tune parallelism if toolchain/NPU contention causes flaky failures
+oflm dev export-kernels --specs qwen3-8b --skip-bert --skip-diffusion --skip-whisper
 oflm dev export-kernels -j 4
 ```
 
-Notes:
-- `--specs` filters **open_kernels/dense spec exports**; BERT and diffusion families still run unless `--skip-bert` / `--skip-diffusion` are set (use `--diffusion-only`, `--bert-only`, or `--whisper-only` for focused runs).
-- Whisper kernel export is separate: `oflm dev export-kernels --whisper` (or `--whisper-only`, `--whisper-no-fa`) wraps `open_kernels/export_whisper_kernels.py`.
-- Intermittent failures can happen under heavy parallel build/load; rerunning (or lowering `-j`) often isolates real breakage from contention/flakes.
-- See [BUILD.md](../BUILD.md) for preset-driven exports and packaging (`linux-default`, `linux-package`, etc.). `export-kernels.py` coordinates kernel families and toolchain/venv requirements.
+Builds every open-kernel spec (or `--specs a,b`) into `src/xclbins/<set>/open_kernels/`.
+Flags: `--specs`, `--skip-specs`, `--force`, `--skip-bert` / `--bert-only`,
+`--skip-diffusion` / `--diffusion-only` / `--diffusion-family`, `--whisper` /
+`--whisper-only` / `--skip-whisper` / `--whisper-no-fa`, `-j/--jobs`.
 
----
+The export is incremental by `build_key` (recipe + every kernel source + spec +
+quant). `--force` rebuilds. A set built *without* `OPEN_KERNELS_UNVALIDATED=1`
+fails on any point the catalogue has not validated — which is why
+`build-new-spec` must run (and gate) before a plain export.
 
-## Large-K / fixture validation gaps (current frontier)
+### `oflm dev op-gate` — validate a point
 
-Some geometries (e.g. large-K `gemv_q4` points such as K=13824 in Qwen2.5-14B, and similar 32B-class points) can pass recipe/shape checks but fail **standalone gate fixtures** due to AIE tile L1/layout constraints in the fixture design, even after exhausting valid `per_call` divisors.
+```
+oflm dev op-gate --spec qwen3-8b
+oflm dev op-gate --spec qwen3-8b --op ln
+oflm dev op-gate --spec qwen3-8b --dry-run
+```
 
-For `gemv_q4` fixtures, per compute-tile resident footprint is dominated by:
-- activation table `tab` (~2.25*K)
-- broadcast/input activation buffer `x` (~2*K)
-- double-buffered weight elements `w` (~2 * `per_call` * 5120 B for q4nx chunks)
-- stack/output buffers
+Runs the per-geometry fixture for each missing catalogue point and, on a PASS,
+writes the point into `recipes/catalogue.py`. The ops with a fixture today are
+`gemv_q4`, `short_conv`, `ln`, `lm_head_q4`, and `router`. Ops without one
+(`attn`, `moe`, `lm_head_q8`, `gemv_q8`, `gemv_q4_prep_f32`, `deltanet`) are
+reported as **BLOCKED**, never silently skipped. `build-new-spec` calls this
+automatically; run it standalone when a single off-grid width fails.
 
-At large K this can exceed a ~64 KB tile L1 budget in the current standalone fixture dataflow (e.g. K=13824, `per_call=1` still over budget), so the failure is a **fixture/standalone-design layout limit**, not host/system RAM and not automatically “model cannot run”.
+### `oflm dev probe-sizes` — probe geometry gaps
 
-**Next-move directions (empirical):**
-- **Large-K gate/fixture redesign:** stream or K-tile `x`/`tab` (and/or adjust buffering) so validation can fit while still exercising the target point; may require a dedicated gate path/variant in `open_kernels/designs/gemv_q4`.
-- **Design/layout exploration:** evaluate core count/placement, buffer lifetimes, and memory reuse in the fixture context; document what is fixture-only vs production-relevant.
-- **Alternate validation path for unfittable standalone fixtures:** where safe and explicit, validate kernel math/geometry through a different but equivalent harness or composed context, while keeping catalogue claims honest.
+```
+oflm dev probe-sizes --builtin --jobs 4 --timeout 120 --json /tmp/oflm-size-probe.json
+oflm dev probe-sizes --repo mradermacher/Qwen2.5-7B-Instruct-i1-GGUF
+```
 
-When this occurs, capture the point `(K, rs, rows_per_core, per_call)`, the memory map/error, and the attempted divisors; treat as a validation gap to close rather than a silent skip.
+Probes GGUF repos and classifies each as `served` / `would_build` / `unreadable`
+/ a design wall. Always trust the derived geometry over the model name.
 
----
+### The family-port commands
 
-## Practical tips
+These are mechanical helpers that `build-new-family` composes. Only
+`build-new-family` adds a family; the pieces below are what it is built from.
 
-- **Use `--dry-run` early and often** (`oflm add --dry-run`, `build-new-spec --dry-run`, `probe-sizes`).
-- **Do not guess mappings:** original `qwen3_moe` vs `qwen3_next`/qwen3.5-moe, Granite 3.x vs 4.2, Gemma4 unified vs unsupported sub-variants, etc. are different contracts.
-- **Shape reuse is the feature:** many derivatives/distills/size-label variants resolve to existing sets (e.g. phi4-mini/phi3 geometry cases, LFM2.5 on LFM2 geometry, qwen3.5/3.6-moe class reuse, depth-immaterial cases where kernelized geometry matches).
-- **Never `git add -A` / `git add .`** in this repo; stage specific paths and review `git diff --cached --stat`.
-- **`build-new-spec.py` register/spec updates are mechanical** (hash/name lists) — review and commit them with the corresponding spec/catalogue/set changes as appropriate.
+- `register-alias --family <existing> --model-type <m> --arch <a> --name-prefix <p>`
+  maps new *names* onto an existing recipe's spec builder (the mechanical half of
+  a shape-identical port). Reversible with `--remove`.
+- `derive-recipe --spec <name>` writes `derivation.json` + `RECIPE.md` — every
+  spec-computable constant, the template, and the catalogue points a new family
+  would need.
+- `gen-family-recipe --spec <name> --family <new> --base <closest> --design <dir>`
+  emits a thin delegating recipe module with named walls.
+- `import-pieces <url> <ref> --family <name>` fetches a contributor's recipe +
+  designs into a staging tree, ready for
+  `build-new-family <repo> --design-contrib <staging>`.
 
----
+### The built-ins
+
+- `run-kernel <run.cfg> [-- args]` runs the NPU harness on a fixture (builds it
+  if missing; `OFLM_RUN_KERNEL` overrides the binary).
+- `env-check` prints XRT / mlir-aie / Peano / NPU device status.
+- `clean-specs [--dry-run]` removes parked candidate specs.
+- `clean-kernels [--sets]` removes export scratch (and, with `--sets`, the
+  exported sets).
+
+## The artifacts
+
+| artifact | path | owner | changes when |
+|---|---|---|---|
+| geometry | the weights (GGUF header / config) | the model | never |
+| spec | `open_kernels/recipes/specs/*.json` | `gen-kernel-spec.py` / `oflm add` | a new size or corrected geometry |
+| recipe | `open_kernels/recipes/*.py` | kernel author | a new family or layout rule |
+| design | `open_kernels/designs/<op>/` | kernel author | a new op or datapath |
+| catalogue | `open_kernels/recipes/catalogue.py` | `op-gate.py` | a validated hardware run |
+| manifest | `src/xclbins/<set>/open_kernels/manifest.json` | the recipe | every export |
+| kernel set | `src/xclbins/<set>/open_kernels/` | `export-kernels.py` | every build; never committed |
+| family package | `<family>.json` (+ optional `recipe.py`, `designs/`) | `build-new-family` | a would-extend run |
+
+The engine (`src/open_qwen36`) is an interpreter of `manifest.json`; no model
+constant lives in C++.
+
+## The catalogue: validated vs parametric
+
+A catalogue `Template` lists the parameters a kernel is **validated** at, and how:
+
+- **`values(...)`** — an enumerated set. A point outside it fails at generation
+  time. A `gemv_q4` K, an attention tuple, or a router `experts`/`topk` is
+  validated per value by its fixture.
+- **`multiple_of(m)` / `any_positive()`** — a parametric rule. Used where the
+  arithmetic is the same for any count (the `moe` slot loop and pool layout scale
+  with `experts`/`topk`), so a new count is not an artificial wall.
+
+`op-gate` writes only the `values(...)` points it actually ran; a parametric rule
+is trusted by construction. The whole-layer numeric acceptance (`cmp_layers` vs
+llama.cpp) is still the final correctness check for the ops that have no
+per-geometry fixture.
+
+## Failure map
+
+| message | what it means | what to do |
+|---|---|---|
+| `no open kernel set can run this model` | no installed set serves the geometry | run with a checkout so `oflm add` builds it; or install the set the release ships |
+| `this build of the set predates GGUF-direct` | the set has no `gguf` manifest section | re-export |
+| `the recipe cannot build this shape` | a design wall (width, k-tile, split FF, head count) | the spec is parked in `recipes/candidates/`; the shape needs a design change |
+| `the catalogue has not validated N point(s)` | a gate has not run at this geometry | `build-new-spec` runs them; do not ship with `OPEN_KERNELS_UNVALIDATED=1` |
+| `no recipe for family` / `not implemented` | the architecture has no recipe | the family work; do not route it to the nearest recipe |
+| `status: would_extend` | the GGUF/config names an architecture no recipe owns | read `build/new-family/<repo>/RESEARCH.md`; a clean build means it was only a new size |
+| `status: weights_blocked` | geometry matched, but no GGUF is loadable | convert the weights to a supported quant |
+| `no open kernels found` at load | no `open_kernels` link and no set matches | re-run `oflm add`, or check `OFLM_OPEN_KERNELS_DIR` |
+
+## Build environments
+
+- **Linux (canonical):** `source utilities/env.sh` assembles XRT, ROCm/HIP,
+  MLIR-AIE + Peano and the tree's paths. `cmake --workflow --preset linux-package`
+  configures, builds the engine, exports every kernel spec, runs the tests and
+  packages RPM + TGZ (`linux-package-deb` adds the DEB on Debian/Ubuntu).
+- **Never run two exports in one checkout at once.** Each regenerates
+  `designs/layer_x`'s kernel TUs for its own spec; use a `git worktree` for a
+  parallel baseline.
+- **Native Windows:** see `docs/BUILD.md` (mlir-aie checkout at v1.4.2).
 
 ## Where things live
 
-| Area | Path |
+| area | path |
 |---|---|
-| Specs (geometry) | `open_kernels/recipes/specs/*.json` |
-| Candidate/wall specs | `open_kernels/recipes/candidates/` |
-| Recipes/families | `open_kernels/recipes/` |
-| Designs (ops/kernels) | `open_kernels/designs/` |
-| Catalogue (validated points) | `open_kernels/recipes/catalogue.py` |
-| Exported kernel sets (build output) | `src/xclbins/<set>/open_kernels/` (not committed) |
-| Dev utilities | `utilities/` |
-| Pipeline/family skills | `.agents/skills/open-kernel-pipeline/`, `.agents/skills/open-kernel-families/` |
+| dispatcher | `src/pull/dev_command.cpp` |
+| specs | `open_kernels/recipes/specs/*.json` |
+| candidate/wall specs | `open_kernels/recipes/candidates/` |
+| recipes/families | `open_kernels/recipes/` |
+| designs | `open_kernels/designs/` |
+| catalogue | `open_kernels/recipes/catalogue.py` |
+| kernel sets | `src/xclbins/<set>/open_kernels/` (built, not committed) |
+| dev utilities | `utilities/` |
+| the family package | `specs/open-engine/plans/new-family-package.md` |
