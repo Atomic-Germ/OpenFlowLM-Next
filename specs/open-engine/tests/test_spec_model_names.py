@@ -149,6 +149,7 @@ EXPECTED = {
     "userlm-8b-i1-gguf": "UserLM-8b-i1-GGUF-NPU2",
     "qwen3-vl-8b-instruct-gguf": "Qwen3-VL-8B-Instruct-GGUF-NPU2",
     "pocket-35b-gguf": "POCKET-35B-GGUF-NPU2",
+    "deepthought-moe-8x3b-r1-llama-3.2-reasoning-18b-i1-gguf": "DeepThought-MOE-8X3B-R1-Llama-3.2-Reasoning-18B-i1-GGUF-NPU2",
 }
 
 

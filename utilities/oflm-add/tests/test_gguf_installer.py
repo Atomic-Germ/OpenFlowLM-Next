@@ -206,8 +206,12 @@ def test_choose_gguf_prefers_the_pools_own_format_then_the_most_precise_source()
     ])
     assert chosen == "M-Q6_K.gguf"
     assert oflm_add.choose_gguf_file(["M-Q4_1.gguf", "M-Q6_K.gguf"])[0] == "M-Q4_1.gguf"
-    # The impostor names its full suffix: it must never read as Q4_0.
-    assert refused["M-Q4_0_4_4.gguf"].startswith("quant Q4_0_4_4 not supported")
+    # The impostor names its full suffix: it must never read as Q4_0 (that is
+    # what gguf_quant_of returning None means). It is still a candidate now --
+    # the verifier reads its header and refuses the real Q4_0_4_4 type -- but it
+    # must never outrank a real preferred quant.
+    assert oflm_add.gguf_quant_of("M-Q4_0_4_4.gguf") is None
+    assert "M-Q4_0_4_4.gguf" not in refused
 
 
 def test_stock_repo_names_derive_known_families():
@@ -647,11 +651,11 @@ def test_verify_choice_matches_tensors_against_claim(tmp_path):
     q4k.write_bytes(_gguf_bytes(_llama_kv(), [("w", 12, [8, 8]), ("n", 0, [8])]))
     ok, note = oflm_add.verify_gguf_choice(str(q4k), "m.gguf", "Q4_K")
     assert ok, note
-    # Same bytes, wrong claim: refuse rather than pack the wrong layout. The
-    # name is a HINT, not a contract (llama.cpp mixes types by importance), so
-    # what must hold is that no tensor is of the claimed family.
+    # Same bytes, wrong name: the file's actual tensors are the authority. A
+    # mis-named file still packs correctly (the packer reads the types), so this
+    # is a note, not a refusal.
     ok, note = oflm_add.verify_gguf_choice(str(q4k), "m.gguf", "Q4_0")
-    assert not ok and "Q4_0" in note and "refusing" in note
+    assert ok and "Q4_0" in note and "not among" in note
     # A file that MIXES types (a Q4_1 body with a Q6_K output) is fine: the
     # claimed family is present.
     mixed = tmp_path / "mix.gguf"
@@ -670,6 +674,22 @@ def test_verify_choice_matches_tensors_against_claim(tmp_path):
     ok, note = oflm_add.verify_gguf_choice(str(ud), ud.name, "Q4_K")
     assert not ok and "blk" in note or "o" in note
     assert "dynamic mixes" in note and "Q6_K" in note
+
+
+def test_strange_name_reads_quant_from_the_header(tmp_path):
+    # `model-q4km.gguf` has no quant the name parser can read: no separators,
+    # lowercase. But the header names every tensor's type, so the quant is known.
+    gguf = tmp_path / "model-q4km.gguf"
+    gguf.write_bytes(_gguf_bytes(_llama_kv(), [("w", 12, [8, 8]), ("n", 0, [8])]))
+    assert oflm_add.gguf_quant_of("model-q4km.gguf") is None
+    assert oflm_add.gguf_quant_from_header(str(gguf)) == "Q4_K"
+    # It is still a candidate (last resort), not a name-level refusal.
+    chosen, refused = oflm_add.choose_gguf_file(["model-q4km.gguf"])
+    assert chosen == "model-q4km.gguf"
+    assert "model-q4km.gguf" not in refused
+    # And the verifier accepts it on the header's word, not the name's.
+    ok, note = oflm_add.verify_gguf_choice(str(gguf), "model-q4km.gguf", None)
+    assert ok and "Q4_K" in note
 
 
 def _split_names():

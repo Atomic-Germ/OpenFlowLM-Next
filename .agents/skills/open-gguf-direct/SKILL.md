@@ -31,9 +31,11 @@ What the installer does:
    the config first is what made `translategemma-4b-it` look like a different
    geometry: its config omits `rope_scaling`, while the GGUF says factor 8.0.
 2. **Picks the file `oflm add` would install.** `choose_gguf_file()` uses the
-   quant preference below, refuses multi-part files and unsupported quants
-   with a reason, and verifies the chosen file's tensor types against the
-   header. A local file is verified from disk (no network); a cached file is
+   quant preference below to *rank* files (Q4_1 first), but a name is only a
+   hint: a file whose name carries no recognized quant is still a candidate,
+   ranked last, and the verifier reads its header to decide by the tensor
+   types it actually holds. Only files the packers cannot ingest at all are
+   refused. A local file is verified from disk (no network); a cached file is
    verified from the HF cache.
 3. **Derives the family from the GGUF architecture**, then the base chain, then
    the kernel set. `--family` is a last-resort override.
@@ -81,16 +83,18 @@ quantization steps the weights take on the way in:
   measured cos 0.75 against 0.993 for Q4_1: still coherent, but two lossy
   steps where one would do.
 
+The header's tensor types are the authority, never the file name: a file named
+`model-q4km.gguf` still installs, because `verify_gguf_choice` reads the header
+and `gguf_quant_from_header` reports the dominant type. A name/type mismatch is
+a note, not a refusal -- the packer keys off the types it reads. What IS
+refused is a tensor type the NPU packers do not ingest (`Q2_K`, `Q3_K`, `Q5_0`,
+`*_4_4` layouts, an unknown ggml type), because there is no decode path for it.
+
 `oflm add` does NOT convert the weights: it keeps the chosen GGUF as
 `model.gguf`. The re-quant to the q4_1 pool happens at **load time**, when
 `oflm run` / `oflm serve` builds the engine. Q4_1 is near-instant; the further
 the source is from it, the longer every load takes. So the preference order is
 also a load-time ranking, not just an accuracy one.
-
-Anything else (F16, BF16, Q2_K, Q3_K, Q5_0, `*_4_4` layouts, …) is refused at
-install with the quant named. `:QUANT` on the repo argument pins one file; the
-quant must run to the end of the stem, because `Q4_0_4_4` is a different
-tensor layout, not Q4_0.
 
 ### Q2_0 / ternary models (Bonsai)
 

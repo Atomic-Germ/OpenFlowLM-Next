@@ -439,7 +439,12 @@ def _gguf_candidates(names, pref):
 
     A split set is one candidate: its first shard. The other shards are noted
     in `refused` only so `--verbose` can say they were not separate downloads;
-    they are installed beside part 1, not thrown away."""
+    they are installed beside part 1, not thrown away.
+
+    The name is a ranking hint, not a gate: a file whose name carries no quant
+    the kernels prefer (or none at all) is still a candidate, ranked after the
+    preferred ones, so `verify_gguf_choice` can read its header and decide by
+    the tensor types it actually holds."""
     refused = {}
     cands = []
     for n in names:
@@ -455,13 +460,16 @@ def _gguf_candidates(names, pref):
             continue
         suffix = gguf_quant_suffix(n)
         q = gguf_quant_family(suffix, pref)
-        if q not in pref:
-            refused[n] = ("quant " + (suffix or "unmarked") + " not supported by the open kernels (have "
-                          + "/".join(pref) + ")")
-            continue
-        cands.append((pref.index(q), q, suffix, n))
+        if q in pref:
+            rank = pref.index(q)
+        else:
+            # Unknown or absent quant: keep it as a candidate, after every
+            # preferred one. The verifier reads the header to decide.
+            rank = len(pref)
+            q = None
+        cands.append((rank, q, suffix, n))
     # A single-file export wins a tie with the same quant split across shards.
-    cands.sort(key=lambda c: (c[0], 1 if gguf_shard_info(c[3]) else 0, c[2], c[3]))
+    cands.sort(key=lambda c: (c[0], 1 if gguf_shard_info(c[3]) else 0, c[2] or "", c[3]))
     return cands, refused
 
 
@@ -469,13 +477,13 @@ def _choose_from_candidates(cands, want, pref, refused):
     if not cands:
         return None, refused
     if want:
-        exact = [c for c in cands if c[2].upper() == str(want).upper()]
+        exact = [c for c in cands if (c[2] or "").upper() == str(want).upper()]
         if exact:
             return exact[0][3], refused
         fam = gguf_quant_family(want, pref)
         same = [c for c in cands if c[1] == fam]
         if not same:
-            have = ", ".join(sorted({c[2] for c in cands})) or "none"
+            have = ", ".join(sorted({c[2] for c in cands if c[2]})) or "none"
             for c in cands:
                 refused[c[3]] = f"the repo has no {want} GGUF (it has: {have})"
             return None, refused
@@ -489,9 +497,11 @@ def choose_gguf_file(names, want=None, preference=None):
     `want` names the quant the user asked for ("IQ4_NL", "UD-Q4_K_XL"): the
     files whose quant SUFFIX matches it exactly win, and the ones whose FAMILY
     matches are the fallback. Without it the preference order decides (Q4_1
-    first -- the one the pool takes byte-exactly). `preference` replaces that
-    order for an NpuEmbeddings GGUF, whose packer dequantizes everything.
-    Multi-part sets are candidates; part 1 stands for the whole set."""
+    first -- the one the pool takes byte-exactly), and a file whose name has no
+    preferred quant is still returned last (the header decides its real types).
+    `preference` replaces that order for an NpuEmbeddings GGUF, whose packer
+    dequantizes everything. Multi-part sets are candidates; part 1 stands for
+    the whole set."""
     pref = preference or GGUF_QUANT_PREFERENCE
     cands, refused = _gguf_candidates(names, pref)
     chosen, refused = _choose_from_candidates(cands, want, pref, refused)
@@ -515,14 +525,14 @@ def choose_gguf_candidates(names, want=None, preference=None):
     cands, refused = _gguf_candidates(names, pref)
     if not want:
         return cands, refused
-    exact = [c for c in cands if c[2].upper() == str(want).upper()]
+    exact = [c for c in cands if (c[2] or "").upper() == str(want).upper()]
     if exact:
         return exact, refused
     fam = gguf_quant_family(want, pref)
     same = [c for c in cands if c[1] == fam]
     if same:
         return same, refused
-    have = ", ".join(sorted({c[2] for c in cands})) or "none"
+    have = ", ".join(sorted({c[2] for c in cands if c[2]})) or "none"
     for c in cands:
         refused[c[3]] = f"the repo has no {want} GGUF (it has: {have})"
     return [], refused
@@ -4013,9 +4023,10 @@ def family_from_config_dict(cfg):
 
 
 def verify_gguf_choice(source, gguf_name, claimed_family):
-    """The chosen file really holds what its name claims, in types the
-    engine packs. Returns (ok, note): unreachable metadata warns and keeps
-    the filename claim; a type mismatch refuses loudly."""
+    """The chosen file holds types the engine can pack. Returns (ok, note):
+    unreachable metadata warns and keeps the filename claim; a tensor type the
+    packers cannot ingest refuses loudly. A name/type mismatch is a note, not a
+    refusal -- the packer keys off the types it reads, not the name."""
     inv = read_gguf_inventory(source)
     if inv is None:
         return True, "metadata unreachable; installing on the filename claim"
@@ -4043,16 +4054,46 @@ def verify_gguf_choice(source, gguf_name, claimed_family):
     # llama.cpp's quantizers MIX types by importance: the body at the named quant,
     # the output projection and the attention V at a finer one (a Q4_1 file holds
     # Q6_K beside its Q4_1; an IQ4_XS file holds Q5_K). So the name is a hint, not
-    # a contract: what must hold is that SOME tensor is of the claimed family --
-    # otherwise the name is a lie and the file is not what was asked for.
+    # a contract. When no tensor is of the claimed family, the name was wrong --
+    # but the packer keys off the tensor types it reads, so a mis-named file still
+    # packs correctly. Note it and go; the goal is to learn what works, not to
+    # refuse a file whose contents are fine.
     quants = {GGML_TYPE_NAMES[t] for _, t, _ in tensors
                if GGML_TYPE_NAMES[t] not in ("F32", "F16", "BF16")}
     fams = {gguf_quant_family(q) for q in quants}
-    if claimed_family and claimed_family not in fams:
-        return False, (f"the file's tensors are {'/'.join(sorted(quants))} -- none of them is the "
-                       f"{claimed_family} its name claims; refusing rather than packing the wrong layout")
     arch = kv.get("general.architecture", "?")
-    return True, f"{len(tensors)} tensors ({arch}), quant {sorted(quants)}"
+    note = f"{len(tensors)} tensors ({arch}), quant {sorted(quants)}"
+    if claimed_family and claimed_family not in fams:
+        note = (f"{note} -- the name claims {claimed_family}, which is not among the "
+                f"file's quant types; packing by the file's actual types")
+    return True, note
+
+
+def gguf_quant_from_header(source):
+    """The dominant quant family of a GGUF's actual tensor types, or None.
+
+    The name is a hint at best -- people name files `model-q4km.gguf` and expect
+    them to work -- while the header names every tensor's ggml type, so this is
+    the truth the packers will act on. The dominant family is the one with the
+    most parameters (float rows are small weights, not the body quant); a
+    float-only file names its float type."""
+    inv = read_gguf_inventory(source)
+    if not inv:
+        return None
+    _kv, tensors = inv
+    weight = {}
+    for _name, ty, dims in tensors:
+        if ty not in GGML_TYPE_NAMES or GGML_TYPE_NAMES[ty] in ("F32", "F16", "BF16"):
+            continue
+        n = 1
+        for d in dims:
+            n *= int(d)
+        weight[GGML_TYPE_NAMES[ty]] = weight.get(GGML_TYPE_NAMES[ty], 0) + n
+    if not weight:
+        flts = {GGML_TYPE_NAMES[ty] for _n, ty, _d in tensors if ty in GGML_TYPE_NAMES}
+        return next((f for f in ("F32", "F16", "BF16") if f in flts), None)
+    dominant = max(weight, key=weight.get)
+    return gguf_quant_family(dominant) or dominant
 
 
 def _bytes_to_unicode():
@@ -4997,11 +5038,12 @@ def main():
             f"  .gguf files in repo: {files}")
     gguf_mode = gguf_name is not None and not have_q4nx
     if gguf_mode:
-        # The tensors must be what the name claims, in types the NPU packers
-        # ingest. Try every compatible candidate: each repo's best-named file can
-        # still hide one stray tensor of a rejected type (a Q4_1 with a Q5_0
-        # embedding row). Remote metadata is best-effort (Range); a local file is
-        # on disk, so a failed parse there refuses the file outright.
+        # The tensor types the NPU packers ingest are what matters; the name is
+        # only a ranking hint. Try every candidate (preferred quants first, then
+        # the oddballs): each repo's best-named file can still hide one stray
+        # tensor of a rejected type (a Q4_1 with a Q5_0 embedding row). Remote
+        # metadata is best-effort (Range); a local file is on disk, so a failed
+        # parse there refuses the file outright.
         def _source_for(name):
             if local_dir:
                 return str(local_dir / name)
@@ -5013,6 +5055,7 @@ def main():
             return f"https://huggingface.co/{repo}/resolve/main/{name}"
 
         gguf_source = None
+        gguf_quant = None
         for _, _q, _suffix, name in ([(0, "", "", gguf_name)] if gguf_name == "model.gguf"
                                      else cands):
             ok, note = verify_gguf_choice(_source_for(name), name,
@@ -5023,6 +5066,9 @@ def main():
                 else:
                     log(f"[INFO] {name}: {note}")
                 gguf_name, gguf_source = name, _source_for(name)
+                # The header names the real quant; the name is a hint. Only read
+                # the header a second time when the name gave nothing to go on.
+                gguf_quant = gguf_quant_of(name, gguf_pref) or gguf_quant_from_header(gguf_source)
                 break
             gguf_refused[name] = note
             log(f"[INFO] {name}: refused ({note}); trying the next compatible quant")
@@ -5215,7 +5261,7 @@ def main():
                                              (local_dir, cache), tree),
                 gguf_bytes=(gguf_byte_size(repo, modelscope, local_dir, cache,
                                            gguf_name, tree) if gguf_mode else None),
-                quant=gguf_quant_of(gguf_name) if gguf_mode else None,
+                quant=gguf_quant if gguf_mode else None,
                 set_name=geom_set)
             if size_guess is None:
                 raise
@@ -5338,7 +5384,7 @@ def main():
                 print(f"weights        : {gguf_name} -> model.gguf{shards} (GGUF-direct, host dequant)")
             else:
                 print(f"weights        : {gguf_name} -> model.gguf{shards} (GGUF-direct, q4_1 pools)")
-            print(f"quant family   : {gguf_quant_of(gguf_name)} (tensor types verified against the GGUF header)")
+            print(f"quant family   : {gguf_quant} (tensor types verified against the GGUF header)")
             # The geometry decision, in the dry run: which set serves this file,
             # or why none does. This is what makes `oflm add --dry-run <repo>` the
             # scripted answer to "will this install?".

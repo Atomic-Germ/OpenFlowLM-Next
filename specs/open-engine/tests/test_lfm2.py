@@ -314,6 +314,7 @@ def test_no_shipped_models_hash_moved():
         "userlm-8b-i1-gguf.json": "sha256:33785be88a57efcd09b3dc07ad608ab9c084c2eb065383cba3ff1d03a25bc878",
         "qwen3-vl-8b-instruct-gguf.json": "sha256:f34322ee88f75e951520353931ab64a5f119a5af2a632654aef4ad3e2926e66f",
         "pocket-35b-gguf.json": "sha256:068409dafed96a010f62670653eb87941a89498cf421a755e21797636cd21f7a",
+        "deepthought-moe-8x3b-r1-llama-3.2-reasoning-18b-i1-gguf.json": "sha256:ad241778ac39247a1ec5a8baeb9fef2a3b1f3b2c153aafed78b95d6de385a06a",
     }
     specs = pathlib.Path(__file__).resolve().parents[3] / "open_kernels" / "recipes" / "specs"
     assert {p.name for p in specs.glob("*.json")} == set(frozen), "a new shipped spec wants a hash here"
