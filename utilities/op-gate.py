@@ -80,6 +80,13 @@ GATES = {
         "design": "designs/lm_head_q4/lm_head_q4.py",
         "compare": [],
     },
+    # MoE router: softmax + top-k over the expert logits. A new expert count / top-k
+    # is a new router.h compilation; the fixture synthesizes W and validates it.
+    "router": {
+        "dir": "router",
+        "design": "designs/router/router.py",
+        "compare": [],
+    },
 }
 
 # Ops with no runnable fixture in this tree. Naming what is missing is the
@@ -95,7 +102,6 @@ NOT_AUTOMATED = {
     "deltanet": "designs/deltanet/make_test.py reads a captured state, not a geometry: no per-shape run",
     # short_conv is gated: designs/short_conv/sc_test.py + make_test.py run sc.h
     # at any width (the old (3, 2048) point came from an oflm serve run).
-    "router": "no per-geometry fixture (validated through the whole-layer MoE block)",
     "moe": "no per-geometry fixture (validated through the whole-layer MoE block only)",
 }
 
@@ -297,6 +303,35 @@ def gate_gemv_q4(spec, kw: dict, py, env, harness, note: str, dry: bool) -> None
     raise GateError(detail)
 
 
+def gate_router(spec, kw: dict, py, env, harness, note: str, dry: bool) -> None:
+    """Run designs/router at this expert count / top-k and add the points.
+
+    The router is softmax + top-k over the expert logits; make_test.py now uses
+    SYNTHETIC weights, so any E / top-k is validated without a captured blob.
+    """
+    e_count = int(kw["experts"])
+    topk = int(kw["topk"])
+    tag = f"e{e_count}_t{topk}"
+    d = DESIGNS / "router"
+    cc_before = set(d.glob("*.cc"))
+    e = dict(env, ROUTER_E=str(e_count), ROUTER_TOPK=str(topk))
+    if dry:
+        print(f"   would run: {d / 'make_test.py'} --E {e_count} --topk {topk}")
+        print(f"   would build: {d / 'router.py'} (ROUTER_E={e_count} ROUTER_TOPK={topk})")
+        print(f"   would add:  router experts={e_count} topk={topk}")
+        return
+    _run([py, d / "make_test.py", "--E", e_count, "--topk", topk], env=e, cwd=d)
+    _run([py, ROOT / "open_kernels" / "build_design.py", d / "router.py", d / f"build_{tag}"], env=e)
+    _run([harness, d / "run.cfg"], env=e, cwd=d, quiet=True)
+    _run([py, d / "compare.py"], env=e, cwd=d)
+    for param in _values_params("router", kw):
+        _add_param("router", param, kw[param], note)
+    for f in ("xm.bin", "w.bin", "ref_out.bin", "y_out.bin", "run.cfg"):
+        (d / f).unlink(missing_ok=True)
+    _cleanup(d, tag, cc_before, keep=dry)
+    print(f"   PASS router experts={e_count} topk={topk}")
+
+
 def gate_ln(spec, kw: dict, py, env, harness, note: str, dry: bool) -> None:
     """Run designs/ln at this width / group count and add the point."""
     width = int(kw["width"])
@@ -392,7 +427,7 @@ def gate_short_conv(spec, kw: dict, py, env, harness, note: str, dry: bool) -> N
 
 
 GATE_FN = {"gemv_q4": gate_gemv_q4, "ln": gate_ln, "lm_head_q4": gate_lm_head_q4,
-           "short_conv": gate_short_conv}
+           "short_conv": gate_short_conv, "router": gate_router}
 
 
 def gate_points(spec, spec_path: Path, py, env, harness, *, dry: bool = False,

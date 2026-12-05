@@ -384,6 +384,7 @@ def main() -> int:
     # 3a. every op EXCEPT attention: run its own fixture and write the point.
     # Attention is 3b, because its gate builds the model's worker, not a fixture.
     blocked: list[tuple[str, dict, str]] = []
+    gated: list[tuple[str, dict]] = []
     if missing:
         print("-- op gates: run each missing point's fixture before the build", flush=True)
         sys.path.insert(0, str(ROOT / "open_kernels"))
@@ -441,6 +442,7 @@ def main() -> int:
             return rc
 
     # 3. the attention gate
+    attn_gated = False
     if not a.skip_gate and attn_validated:
         # the tuple is already in the catalogue: nothing to run and nothing to add
         print("-- attention gate: this tuple is already validated in the catalogue; skipping",
@@ -464,14 +466,20 @@ def main() -> int:
                  env=env, check=False)
         if rc != 0:
             return rc
+        attn_gated = True
 
-        # 5. the build through the validated path
-        if not a.skip_export:
-            print("-- rebuild through the validated path", flush=True)
-            rc = run([py, EXPORT, "--specs", name, "--skip-bert", "--skip-diffusion"], env=env, check=False)
-            if rc != 0:
-                print("build-new-spec: the validated rebuild failed", file=sys.stderr)
-                return rc
+    # 5. the build through the validated path, whenever a gate JUST validated a point.
+    # A MoE spec's attention tuple is usually already in the catalogue, so its
+    # validated rebuild is driven by the op gates (the router fixture), not the
+    # attention gate -- previously the rebuild lived inside the attention-gate
+    # branch and a MoE spec never ran it, leaving the set built only with
+    # OPEN_KERNELS_UNVALIDATED=1 and `oflm dev export-kernels` hitting the wall.
+    if (gated or attn_gated) and not a.skip_export:
+        print("-- rebuild through the validated path", flush=True)
+        rc = run([py, EXPORT, "--specs", name, "--skip-bert", "--skip-diffusion"], env=env, check=False)
+        if rc != 0:
+            print("build-new-spec: the validated rebuild failed", file=sys.stderr)
+            return rc
 
     # 6. register the spec in the frozen test lists
     print("-- register the spec (utilities/register-spec.py)", flush=True)

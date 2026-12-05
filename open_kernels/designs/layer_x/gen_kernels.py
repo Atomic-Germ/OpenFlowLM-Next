@@ -315,7 +315,7 @@ void gemv_q4_prep_h(const float *__restrict hf, uint8_t *__restrict tab) {{
 ''',
         # ---- MoE
         "moe_hdr2.cc": f'''// The MoE header, three 10 KB w-stream elements per core (mode 0, 1, 2):
-//   0: [router output f32[{Q.ELEM // 4}] | junk]  -> rw = floats {Q.ROUT_IDX_OFF // 4}..{Q.ROUT_IDX_OFF // 4 + 31} (w[e] at 8 + e)
+//   0: [router output f32[{Q.ELEM // 4}] | junk]  -> rw = floats {C.E}..{C.E + 31} (w[e] at {ne} + e)
 //   1: [sgw bf16[{hid}] | junk]           -> rw[0] = sigmoid(xm . sgw), xm = the act element
 //   2: [xres slice f32[{C.ROWS_PC}] | junk]      -> xr (this core's {C.ROWS_PC} residual rows)
 #include "vecmath.h"
@@ -326,7 +326,7 @@ void moe_hdr2(const uint8_t *__restrict e, const bfloat16 *__restrict xm, float 
   float *__restrict rw = ms;
   float *__restrict xr = ms + {C.MS_XR};
   if (mode == 0) {{
-    aie::store_v(rw, aie::load_v<32>((const float *)(e + {Q.ROUT_IDX_OFF})));
+    aie::store_v(rw, aie::load_v<32>((const float *)(e + {C.E * 4})));
   }} else if (mode == 1) {{
     const bfloat16 *__restrict sgw = (const bfloat16 *)e;
     accf32 d = aie::zeros<accfloat, 32>();
@@ -360,7 +360,7 @@ void moe_silu32(const float *__restrict ms, float *__restrict h) {{
 }}
 }}
 ''',
-        "moe_accfin.cc": f'''// slot < {ne}:  acc = (slot == 0 ? 0 : acc) + w[slot] * yd     (the routed weight, rw[8 + slot])
+        "moe_accfin.cc": f'''// slot < {ne}:  acc = (slot == 0 ? 0 : acc) + w[slot] * yd     (the routed weight, rw[{ne} + slot])
 // slot == {ne}: acc = xres + acc + sigmoid(xm . sgw) * yd        (the shared expert, rw[0]) = the block output
 // slot < 0:  acc = xres + acc                                    (the same close for a stream whose
 //            shared expert ran on the host and is already in xres -- mx.py)
@@ -377,7 +377,7 @@ void moe_accfin(float *__restrict ms, int32_t slot) {{
   const bool close = slot < 0;
   const bool shared = slot >= {ne};
   v32b wh, wl;
-  split32(aie::broadcast<float, 32>(shared ? rw[0] : (close ? 0.f : rw[8 + slot])), wh, wl);
+  split32(aie::broadcast<float, 32>(shared ? rw[0] : (close ? 0.f : rw[{ne} + slot])), wh, wl);
 #pragma clang loop unroll(disable)
   for (unsigned j = 0; j < {C.ROWS_PC}; j += 32) {{
     accf32 a;

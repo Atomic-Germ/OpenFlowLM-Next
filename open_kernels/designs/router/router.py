@@ -8,6 +8,7 @@ Streams: in = 4 KB elements [xm][W as 256 elements of 8 rows] (two fills), out =
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 from pathlib import Path
 
@@ -25,22 +26,30 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE.parent.parent))
 from ironutil import Pipeline, include_dirs  # noqa: E402
 
-HID, E = 2048, 256
+HID = 2048
+E = int(os.environ.get("ROUTER_E", 256))
+TOPK = int(os.environ.get("ROUTER_TOPK", 8))
 ELEM = 4096
-W_ELEMS = HID * E * 2 // ELEM      # 256
+W_ELEMS = HID * E * 2 // ELEM      # one element = kRowsPerElem rows x E experts
+
+# router.h's kE / kTopK are compile-time; the 27B's 256 / 8 are the defaults, so the
+# fixture compiles byte-identically for them and passes the flags for any other shape.
+ROUTER_FLAGS = ([] if (E, TOPK) == (256, 8)
+                else [f"-DROUTER_E={E}", f"-DROUTER_TOPK={TOPK}"])
 
 
 @iron.jit(aiecc_flags=["--alloc-scheme=basic-sequential"])
-def router(xm: In, w: In, out: Out, *, srchash: CompileTime[int] = 0):
+def router(xm: In, w: In, out: Out, *, e: CompileTime[int], topk: CompileTime[int],
+           srchash: CompileTime[int] = 0):
     u8 = np.ndarray[(ELEM,), np.dtype[np.uint8]]
     xb = np.ndarray[(HID,), np.dtype[bfloat16]]
     acc_ty = np.ndarray[(E,), np.dtype[np.float32]]
     w_ty = np.ndarray[(HID * E,), np.dtype[bfloat16]]
     out_ty = np.ndarray[(1024,), np.dtype[np.float32]]
     inc = include_dirs()
-    f_copy = ExternalFunction("router_copy_x", source_file=str(HERE / "router_copy.cc"), arg_types=[u8, xb], include_dirs=inc)
-    f_acc = ExternalFunction("router_acc", source_file=str(HERE / "router.cc"), arg_types=[u8, xb, acc_ty, np.int32], include_dirs=inc)
-    f_fin = ExternalFunction("router_fin", source_file=str(HERE / "router_fin.cc"), arg_types=[acc_ty, u8], include_dirs=inc)
+    f_copy = ExternalFunction("router_copy_x", source_file=str(HERE / "router_copy.cc"), arg_types=[u8, xb], include_dirs=inc, compile_flags=ROUTER_FLAGS)
+    f_acc = ExternalFunction("router_acc", source_file=str(HERE / "router.cc"), arg_types=[u8, xb, acc_ty, np.int32], include_dirs=inc, compile_flags=ROUTER_FLAGS)
+    f_fin = ExternalFunction("router_fin", source_file=str(HERE / "router_fin.cc"), arg_types=[acc_ty, u8], include_dirs=inc, compile_flags=ROUTER_FLAGS)
     of_in = ObjectFifo(u8, name="in", depth=2)
     of_out = ObjectFifo(u8, name="out", depth=1)
     xs = Buffer(xb, name="xs")
@@ -74,4 +83,5 @@ def router(xm: In, w: In, out: Out, *, srchash: CompileTime[int] = 0):
 
 DESIGN = router
 _src = b"".join(sorted(f.read_bytes() for f in HERE.glob("*.cc")) + sorted(f.read_bytes() for f in HERE.glob("*.h")) + [(HERE.parent.parent / "include" / "vecmath.h").read_bytes()])
-SPECIALIZE = {"srchash": int(hashlib.sha1(_src).hexdigest()[:8], 16)}
+SPECIALIZE = {"e": E, "topk": TOPK,
+              "srchash": int(hashlib.sha1(_src).hexdigest()[:8], 16)}

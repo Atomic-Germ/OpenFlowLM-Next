@@ -1,9 +1,15 @@
-"""Test vectors for router: xm = the layer-chain's MoE input if present (ref_xm.bin,
-rounded to bf16) else random; W = real moe_router from the captured L0 pack
-($OPEN_KERNELS_CAPS/m0d/000118.bo @12288, bf16 [2048][256]); fp64 reference.
-Paths in run.cfg are relative to this directory."""
+"""Test vectors for router: y = softmax(xm @ W) then top-k with renormalised weights.
+
+    python make_test.py --E 256 --topk 8
+
+Synthetic by default: W bf16[HID][E] and xm bf16[HID] are random, so a router at
+ANY expert count / top-k is validated without a captured blob. The fp64 reference
+matches router.h's softmax + top-k (RNE, bf16 hi/lo splits). Paths in run.cfg are
+relative to this directory.
+"""
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -11,28 +17,33 @@ import numpy as np
 from ml_dtypes import bfloat16
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[1]))
-import fixture_paths as FX  # noqa: E402
 
-CHAIN_XM = HERE.parent / "layer_chain" / "ref_xm.bin"
-HID, E = 2048, 256
+HID = 2048
 
 
 def main() -> int:
-    W = np.fromfile(FX.caps("m0d/000118.bo"), np.uint8)[12288:12288 + HID * E * 2].view(bfloat16).reshape(HID, E)
-    if CHAIN_XM.is_file():
-        xm = np.fromfile(CHAIN_XM, np.float32).astype(bfloat16)
-    else:
-        xm = (np.random.default_rng(0).standard_normal(HID) * 0.5).astype(np.float32).astype(bfloat16)
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--E", type=int, default=256, help="expert count (router.h ROUTER_E)")
+    ap.add_argument("--topk", type=int, default=8, help="routed slots (router.h ROUTER_TOPK)")
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args()
+    E, topk = a.E, a.topk
+    rng = np.random.default_rng(a.seed)
+    W = rng.standard_normal((HID, E)).astype(np.float32).astype(bfloat16)
+    xm = (rng.standard_normal(HID) * 0.5).astype(np.float32).astype(bfloat16)
+
     lg = xm.astype(np.float64) @ W.astype(np.float64)
     p = np.exp(lg - lg.max())
     p /= p.sum()
-    top = np.argsort(-p, kind="stable")[:8]
-    w8 = p[top] / p[top].sum()
+    top = np.argsort(-p, kind="stable")[:topk]
+    w = p[top] / p[top].sum()
+
+    # One 4 KB output element: p[E] | idx[topk] | w[topk] | pad (router.h layout).
     ref = np.zeros(1024, np.float32)
     ref[:E] = p
-    ref[E:E + 8] = top.astype(np.int32).view(np.float32)
-    ref[E + 8:E + 16] = w8
+    ref[E:E + topk] = top.astype(np.int32).view(np.float32)
+    ref[E + topk:E + 2 * topk] = w
+
     (HERE / "xm.bin").write_bytes(xm.tobytes())
     (HERE / "w.bin").write_bytes(W.tobytes())
     (HERE / "ref_out.bin").write_bytes(ref.tobytes())
@@ -49,7 +60,7 @@ def main() -> int:
         "",
     ])
     (HERE / "run.cfg").write_text(cfg, newline="\n")
-    print(f"top8={top.tolist()} w8={np.round(w8, 4).tolist()} p.max={p.max():.4f}")
+    print(f"E={E} topk={topk} top={top.tolist()} w={np.round(w, 4).tolist()} p.max={p.max():.4f}")
     return 0
 
 

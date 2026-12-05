@@ -6,8 +6,20 @@
 // One entry point per .cc (IRON compiles the source once per ExternalFunction).
 #include "vecmath.h"
 
-static constexpr unsigned kE = 256;
-static constexpr unsigned kRowsPerElem = 8;
+// The expert count and top-k are compile-time: the kernel is specialised to them
+// (the output record is p[kE] | idx[topk] | w[topk], and the weight element is
+// kRowsPerElem rows x kE experts). The 27B's 256 / 8 are the default; a wider MoE
+// passes -DROUTER_E / -DROUTER_TOPK from the layer_x design. kRowsPerElem follows
+// from kE: one 4 KB element holds ELEM (2048 bf16) values = kRowsPerElem x kE.
+#ifndef ROUTER_E
+#define ROUTER_E 256
+#endif
+#ifndef ROUTER_TOPK
+#define ROUTER_TOPK 8
+#endif
+static constexpr unsigned kE = ROUTER_E;
+static constexpr unsigned kTopK = ROUTER_TOPK;
+static constexpr unsigned kRowsPerElem = 2048 / kE;
 static constexpr unsigned kV = 32;
 
 static inline void router_copy_x_impl(const bfloat16 *__restrict src, bfloat16 *__restrict dst) {
@@ -58,14 +70,14 @@ static inline void router_fin_impl(const float *__restrict acc, float *__restric
     p = mac_vs(p, aie::load_v<kV>(out + j), ih, il);
     aie::store_v(out + j, p.template to_vector<float>());
   }
-  // top-8: probabilities are positive, so their bit patterns order as uint32.
+  // top-k: probabilities are positive, so their bit patterns order as uint32.
   const uint32_t *pu = (const uint32_t *)out;
   int32_t *idx = (int32_t *)(out + kE);
-  float *w = out + kE + 8;
+  float *w = out + kE + kTopK;
   uint32_t taken[kE / 32];
   for (unsigned i = 0; i < kE / 32; ++i) taken[i] = 0;
   float wsum = 0.f;
-  for (unsigned k = 0; k < 8; ++k) {
+  for (unsigned k = 0; k < kTopK; ++k) {
     uint32_t best = 0;
     int bi = -1;
     for (unsigned e = 0; e < kE; ++e) {
@@ -78,5 +90,5 @@ static inline void router_fin_impl(const float *__restrict acc, float *__restric
     wsum += out[bi];
   }
   const float rn = 1.0f / wsum;
-  for (unsigned k = 0; k < 8; ++k) w[k] *= rn;
+  for (unsigned k = 0; k < kTopK; ++k) w[k] *= rn;
 }

@@ -373,6 +373,7 @@ class Common:
     W_ELEMS: int
     DN_ROWS: int; DN_SLICES: int; DN_HEADS_PC: int; DN_DIM: int
     DN_PAD: int = 0                      # DN_SLICES * DN_ROWS: the padded S row count (dnx.h's kPad)
+    E: int = 0                           # routed experts (0 for the dense composition, which has no router)
 
 
 @dataclass(frozen=True)
@@ -704,7 +705,7 @@ def common(spec: ModelSpec, ffn: str = "moe") -> Common:
     dn_rows = (PER_CALL * chunk) // (dn_dim * 4) if dn_dim else 0   # S rows per streamed element
     dn_slices = roundup(dn_dim, dn_rows) // dn_rows if dn_dim else 0
     return Common(
-        N_CORES=n, HID=hid, FF=ff, NE=ne, NX=ne + 1,
+        N_CORES=n, HID=hid, FF=ff, NE=ne, NX=ne + 1, E=spec.num_experts,
         TILE=chunk, PER_CALL=PER_CALL, CALL_BYTES=PER_CALL * chunk,
         STRIPE=stripe, HALF=half, PAIR=2 * chunk, DOWN_BAND=down_band, UP_BYTES=up_bytes,
         DOWN_PER_CORE=rows_pc // 128,
@@ -1645,7 +1646,7 @@ def manifest_layout(spec: ModelSpec, max_ctx: int) -> dict:
         "lmhead_pool_bytes": L.LMHEAD_POOL_BYTES, "lmhead_chunk_bytes": Q8_CHUNK,
         "kv_row": L.KV_ROW, "ptab_row": L.PTAB_ROW, "rotary_dim": spec.rotary_dim, "rope_theta": spec.rope_theta,
         "rope_inv_freq": spec.rope_inv_freq(),
-        "rout_idx_off": ROUT_IDX_OFF,
+        "rout_idx_off": spec.num_experts * 4,
         "moe": {"experts": spec.num_experts, "topk": spec.experts_per_tok,
                 "stripe": C.STRIPE, "up_bytes": C.UP_BYTES, "down_core": C.DOWN_PER_CORE * C.DOWN_BAND,
                 "pool_down": L.POOL_DOWN, "share_up": L.POOL_SHARE_UP, "share_gate": L.POOL_SHARE_GATE,

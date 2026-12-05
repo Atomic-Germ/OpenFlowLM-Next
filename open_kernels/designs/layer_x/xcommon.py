@@ -637,6 +637,12 @@ W_ELEMS = C.W_ELEMS                   # router W as elements of 4 KB
 LN_FLAGS = ([] if (HID, SPEC.norm_eps) == (2048, 1e-6)
             else [f"-DLN_N={HID}", f"-DLN_EPS={SPEC.norm_eps:g}f"])
 
+# The router's expert count and top-k are compile-time (router.h's kE / kTopK). The 27B's
+# 256 / 8 are the header's defaults, so the MoE path compiles byte-identically for them; a
+# wider MoE (the 80B's 512 / 10) passes the flags.
+ROUTER_FLAGS = ([] if (SPEC.num_experts, SPEC.experts_per_tok) == (256, 8)
+                else [f"-DROUTER_E={SPEC.num_experts}", f"-DROUTER_TOPK={SPEC.experts_per_tok}"])
+
 
 def ln_types():
     """The norm helper's element. The MoE designs hold five inputs and three outputs of it
@@ -679,9 +685,9 @@ def ln_kernels(inc, t):
     k = {}
     k["ln_nr"] = ExternalFunction("ln_nr", source_file=str(LINL / "ln_nr.cc"), arg_types=[u] * 4, include_dirs=inc)
     k["ln"] = ExternalFunction("ln_fn", source_file=str(LN / "ln.cc"), arg_types=[u] * 8, include_dirs=inc)
-    k["rcopy"] = ExternalFunction("router_copy_x", source_file=str(RT / "router_copy.cc"), arg_types=[u, t["xb"]], include_dirs=inc)
-    k["racc"] = ExternalFunction("router_acc", source_file=str(RT / "router.cc"), arg_types=[u, t["xb"], t["racc"], np.int32], include_dirs=inc)
-    k["rfin"] = ExternalFunction("router_fin", source_file=str(RT / "router_fin.cc"), arg_types=[t["racc"], u], include_dirs=inc)
+    k["rcopy"] = ExternalFunction("router_copy_x", source_file=str(RT / "router_copy.cc"), arg_types=[u, t["xb"]], include_dirs=inc, compile_flags=ROUTER_FLAGS)
+    k["racc"] = ExternalFunction("router_acc", source_file=str(RT / "router.cc"), arg_types=[u, t["xb"], t["racc"], np.int32], include_dirs=inc, compile_flags=ROUTER_FLAGS)
+    k["rfin"] = ExternalFunction("router_fin", source_file=str(RT / "router_fin.cc"), arg_types=[t["racc"], u], include_dirs=inc, compile_flags=ROUTER_FLAGS)
     return k
 
 

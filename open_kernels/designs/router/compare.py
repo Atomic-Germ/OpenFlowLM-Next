@@ -1,4 +1,7 @@
-"""Compare router output: probabilities (fp32), top-8 indices (exact set + order) and weights."""
+"""Compare router output: probabilities (fp32), top-k indices (exact set + order) and weights.
+
+E / topk come from the same ROUTER_E / ROUTER_TOPK env the build and fixture read."""
+import os
 import sys
 from pathlib import Path
 
@@ -7,11 +10,12 @@ import numpy as np
 HERE = Path(__file__).parent
 g = np.fromfile(HERE / "y_out.bin", np.float32)
 r = np.fromfile(HERE / "ref_out.bin", np.float32)
-E = 256
+E = int(os.environ.get("ROUTER_E", 256))
+TOPK = int(os.environ.get("ROUTER_TOPK", 8))
 gp, rp = g[:E].astype(np.float64), r[:E].astype(np.float64)
 rel = np.abs(gp - rp).max() / (np.abs(rp).max() + 1e-30)
-gi, ri = g[E:E + 8].view(np.int32), r[E:E + 8].view(np.int32)
-gw, rw = g[E + 8:E + 16].astype(np.float64), r[E + 8:E + 16].astype(np.float64)
+gi, ri = g[E:E + TOPK].view(np.int32), r[E:E + TOPK].view(np.int32)
+gw, rw = g[E + TOPK:E + 2 * TOPK].astype(np.float64), r[E + TOPK:E + 2 * TOPK].astype(np.float64)
 same_set = set(gi.tolist()) == set(ri.tolist())
 same_order = gi.tolist() == ri.tolist()
 wrel = np.abs(gw - rw).max() / (np.abs(rw).max() + 1e-30)
