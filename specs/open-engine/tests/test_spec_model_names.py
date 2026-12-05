@@ -147,6 +147,7 @@ EXPECTED = {
     "yi-coder-9b-gguf": "Yi-Coder-9B-GGUF-NPU2",
     "userlm-2.0-gguf": "UserLM-2.0-GGUF-NPU2",
     "userlm-8b-i1-gguf": "UserLM-8b-i1-GGUF-NPU2",
+    "qwen3-vl-8b-instruct-gguf": "Qwen3-VL-8B-Instruct-GGUF-NPU2",
 }
 
 

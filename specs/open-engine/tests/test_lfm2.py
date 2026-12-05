@@ -312,6 +312,7 @@ def test_no_shipped_models_hash_moved():
         "yi-coder-9b-gguf.json": "sha256:eb2c470817d8c496c3c4c90d41b9d0fbfe61b6b800bce309322933654026a670",
         "userlm-2.0-gguf.json": "sha256:a491a7666199fd1dc58053e2d927ce41d70d6b392246cd98263f953cb2a4dc1b",
         "userlm-8b-i1-gguf.json": "sha256:33785be88a57efcd09b3dc07ad608ab9c084c2eb065383cba3ff1d03a25bc878",
+        "qwen3-vl-8b-instruct-gguf.json": "sha256:f34322ee88f75e951520353931ab64a5f119a5af2a632654aef4ad3e2926e66f",
     }
     specs = pathlib.Path(__file__).resolve().parents[3] / "open_kernels" / "recipes" / "specs"
     assert {p.name for p in specs.glob("*.json")} == set(frozen), "a new shipped spec wants a hash here"
