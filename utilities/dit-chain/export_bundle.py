@@ -140,7 +140,8 @@ def _pack_dit_from_gguf(cache: Path, get, jobs: int = 4) -> dict[str, tuple[Path
 def build(ckpt: Path, out: Path, resolutions: list[int], jobs: int = 4,
           pack_cache: Path | None = None, edits: list[int] = (),
           transformer_gguf: Path | None = None, reference_repo: str | None = None,
-          family: str | None = None) -> list[str]:
+          family: str | None = None, lora: Path | None = None,
+          lora_scale: float | None = None) -> list[str]:
     """Write the model directory; returns the files written. pack_cache: keep the per-weight
     packed files there (reused by the next build); default a temporary directory. edits: the
     resolutions that also get an edit configuration.
@@ -181,9 +182,28 @@ def build(ckpt: Path, out: Path, resolutions: list[int], jobs: int = 4,
     if pack_cache is None:
         tmp = tempfile.TemporaryDirectory(prefix="klein-pack-", dir=out)
         pack_cache = Path(tmp.name)
+    # A LoRA folds into the DiT's fp32 weights before the single quantization. The deltas
+    # are keyed by the same diffusers names dit_weight_specs reads, so nothing downstream
+    # changes. NOTE: the pack cache is stamped with the SOURCE's identity, so a merged build
+    # must use its own cache -- pass --pack-cache for a LoRA build or the base files get
+    # overwritten in place.
+    lora_deltas = {}
+    if lora is not None:
+        sys.path.insert(0, str(HERE))
+        from lora_merge import load_lora, merge_into, rs_lora_scale
+
+        # A diffusers-format LoRA (pytorch_lora_weights.safetensors) is pre-scaled:
+        # `pipe.load_lora_weights(...)` uses scale 1.0, and config.json's lora_alpha /
+        # lora_rank / use_rslora describe the TRAINING, not the inference scale. Measured
+        # with Limbicnation/pixel-art-lora: rs_lora_scale(128,64)=16 collapses the image.
+        scale = lora_scale if lora_scale is not None else 1.0
+        lora_deltas = load_lora(lora, scale)
+        print(f"lora: {len(lora_deltas)} deltas at scale {scale:g}", flush=True)
     if transformer_gguf is not None:
         # the DiT from the GGUF, the text encoder from the checkpoint (no GGUF of one exists)
         dit_get = _gguf_get(transformer_gguf, reference_repo)
+        if lora_deltas:
+            dit_get = merge_into(dit_get, lora_deltas)
         kp.validate_sources(dit_get, te.get)     # before the 7.5 GiB pack, not after
         packed = _pack_dit_from_gguf(pack_cache, dit_get)
         # its own subdirectory: ensure_packed stamps the cache with the CHECKPOINT's identity
@@ -193,6 +213,8 @@ def build(ckpt: Path, out: Path, resolutions: list[int], jobs: int = 4,
     else:
         dit = G.SafeTensors(ckpt / "transformer")
         dit_get = dit.get
+        if lora_deltas:
+            dit_get = merge_into(dit_get, lora_deltas)
         kp.validate_sources(dit_get, te.get)
         packed = G.ensure_packed(pack_cache, jobs, ckpt, family=fam)
     weights, off = {}, 0
@@ -342,6 +364,11 @@ def main() -> int:
     ap.add_argument("--checkpoint-cache", default=None,
                     help="where resolved checkpoints live (default $OFLM_DIT_CHECKPOINT_CACHE "
                          "or ~/.cache/oflm/dit-checkpoints)")
+    ap.add_argument("--lora", default=None,
+                    help="a diffusers LoRA (.safetensors or a directory of one) to fold into the "
+                         "DiT weights before quantization")
+    ap.add_argument("--lora-scale", type=float, default=None,
+                    help="merge scale (default 1.0: diffusers LoRAs are pre-scaled)")
     a = ap.parse_args()
     if not a.checkpoint:
         if not a.gguf_repo:
@@ -362,7 +389,8 @@ def main() -> int:
           Path(a.pack_cache) if a.pack_cache else None,
           [int(r) for r in a.edits.split(",") if r],
           Path(a.transformer_gguf) if a.transformer_gguf else None,
-          a.reference_repo, a.family)
+          a.reference_repo, a.family,
+          Path(a.lora) if a.lora else None, a.lora_scale)
     return 0
 
 

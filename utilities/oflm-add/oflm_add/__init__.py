@@ -93,6 +93,7 @@ import copy
 import hashlib
 import dataclasses
 import json
+import math
 import os
 import re
 import shutil
@@ -4292,7 +4293,313 @@ def dit_builder():
     return None
 
 
-def install_diffusion_gguf(args, repo, gguf_name, local_dir, dir_name):
+LORA_FILENAME = "pytorch_lora_weights.safetensors"
+
+
+def _read_lora_config(directory):
+    """A LoRA directory's config.json dict, or {} when it has none."""
+    cfg = Path(directory) / "config.json"
+    if cfg.is_file():
+        try:
+            return json.loads(cfg.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+    return {}
+
+
+def _lora_meta_key(meta, *keys, default=None):
+    for k in keys:
+        if k in meta and meta[k] is not None:
+            return meta[k]
+    return default
+
+
+def lora_base_model_size(meta):
+    """'4b'/'9b' from a LoRA config's base_model, or None."""
+    bm = _lora_meta_key(meta, "base_model", "_base_model")
+    if not bm:
+        return None
+    m = re.search(r"(\d+)[bB]", str(bm))
+    return m.group(1).lower() + "b" if m else None
+
+
+def lora_overdrive_scale(meta):
+    """The total scale at diffusers' default adapter_weight 1.0, or None.
+
+    rsLoRA: alpha/sqrt(rank); standard peft: alpha/rank. This is what `load_lora_weights`
+    applies at weight 1.0 -- the scale that overdrives a high-alpha LoRA. A LoRA whose config
+    carries no alpha/rank is pre-scaled, so there is no such threshold (scale 1.0 is intent).
+    """
+    rank = _lora_meta_key(meta, "lora_rank", "r", "rank", "network_dim")
+    alpha = _lora_meta_key(meta, "lora_alpha", "alpha", "network_alpha")
+    if rank is None or alpha is None:
+        return None
+    try:
+        r = float(rank)
+        a = float(alpha)
+    except (TypeError, ValueError):
+        return None
+    if not r:
+        return None
+    return a / math.sqrt(r) if meta.get("use_rslora") else a / r
+
+
+def _pick_lora_safetensors(paths):
+    """The LoRA's safetensors path from a repo's file paths, or None.
+
+    A diffusers LoRA is one safetensors file. Prefer the standard
+    `pytorch_lora_weights.safetensors`; otherwise the single `.safetensors` in the repo
+    (whatever it is named). Several non-standard safetensors is a strange repo -> None.
+    """
+    st = [p for p in paths if p.endswith(".safetensors") and not p.endswith(".index.json")]
+    if LORA_FILENAME in st:
+        return LORA_FILENAME
+    return st[0] if len(st) == 1 else None
+
+
+def resolve_lora(lora_spec, modelscope=False, force=False):
+    """A diffusers LoRA -> (safetensors path, config.json dict).
+
+    A diffusers LoRA (what `pipe.load_lora_weights` reads) is one safetensors file -- usually
+    `pytorch_lora_weights.safetensors`, but some repos name it otherwise, so the single
+    `.safetensors` in the repo is taken as the LoRA. The config.json beside it is {} when the
+    LoRA carries none (its keys then decide nothing about rank/alpha).
+    """
+    p = Path(lora_spec)
+    if p.is_dir():
+        st = sorted(f for f in p.glob("*.safetensors") if not f.name.endswith(".index.json"))
+        if any(f.name == LORA_FILENAME for f in st):
+            cand = p / LORA_FILENAME
+        elif len(st) == 1:
+            cand = st[0]
+        else:
+            cand = None
+        if cand is None:
+            raise SystemExit(
+                f"{lora_spec}: cannot tell which file is the LoRA ({len(st)} .safetensors). "
+                "A LoRA repo is one safetensors file.")
+        return cand, _read_lora_config(p)
+
+    try:
+        if modelscope:
+            _, tree = ms_file_tree(lora_spec)
+            paths = list(tree.keys())
+        else:
+            paths = [e.get("path", "") for e in hf_file_tree(lora_spec)]
+    except Exception as ex:
+        raise SystemExit(f"{lora_spec}: could not list files ({ex})") from None
+    name = _pick_lora_safetensors(paths)
+    if name is None:
+        st = sorted(p for p in paths if p.endswith(".safetensors") and not p.endswith(".index.json"))
+        raise SystemExit(
+            f"{lora_spec}: cannot tell which safetensors is the LoRA (several: "
+            f"{', '.join(st[:6]) or 'none'}). A LoRA repo is one safetensors file.")
+    dest = (Path.home() / ".cache" / "oflm" / "dit-lora"
+            / lora_spec.replace("/", "--") / Path(name).name)
+    got = fetch_from_repo(lora_spec, name, dest, modelscope=modelscope, force=force)
+    if not got:
+        raise SystemExit(f"{lora_spec}: could not fetch {name}")
+    cfg = {}
+    try:
+        cfg_dest = dest.with_name("config.json")
+        c = fetch_from_repo(lora_spec, "config.json", cfg_dest, modelscope=modelscope, force=force)
+        if c:
+            cfg = json.loads(c.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = {}
+    return got, cfg
+
+
+def _lora_slug(spec):
+    slug = (Path(spec).name if Path(spec).is_dir() else spec.split("/")[-1])
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", slug).strip("-")
+
+
+def _auto_tag(base_dir_name, slug):
+    """'<bucket>-<slug>:<size>' from the base bundle's directory name, or None."""
+    try:
+        bucket, _, size = derive_tag(base_dir_name).rpartition(":")
+        return f"{bucket}-{slug}:{size}" if bucket and size else None
+    except SystemExit:
+        return None
+
+
+def lora_bake_script():
+    """`lora_bake.py` (folds a LoRA into an installed bundle's weights), or None."""
+    d = dit_builder()
+    return d.parent / "lora_bake.py" if d is not None and (d.parent / "lora_bake.py").is_file() else None
+
+
+def find_installed_klein_bundle(args, size_token=None):
+    """An installed FLUX.2 [klein] bundle (a model dir with bundle.json), or None.
+
+    Scores each klein bundle: a plain base (no "-lora-" in the name) wins over a LoRA'd one,
+    and `size_token` (e.g. '4b' from the LoRA's base_model) breaks a tie between sizes.
+    """
+    root = models_root_dir(args.models_root)
+    try:
+        dirs = [d for d in root.iterdir() if d.is_dir() and (d / "bundle.json").is_file()]
+    except OSError:
+        return None
+    scored = []
+    for d in dirs:
+        try:
+            fam = json.loads((d / "bundle.json").read_text(encoding="utf-8")).get("family", "")
+        except (OSError, ValueError):
+            continue
+        if "klein" not in fam.lower():
+            continue
+        score = (10 if "lora" not in d.name.lower() else 0) \
+                + (1 if size_token and size_token in fam.lower() else 0)
+        scored.append((score, d))
+    return max(scored)[1] if scored else None
+
+
+def find_dit_gguf(bundle_dir):
+    """The cached FLUX DiT GGUF a bundle's DiT came from, or None.
+
+    A bundle does not record its GGUF source, so this reads a sidecar written by
+    install_diffusion_gguf, then falls back to scanning the dit-gguf cache for a file whose
+    name matches the bundle's family size.
+    """
+    bundle_dir = Path(bundle_dir)
+    sidecar = bundle_dir / "dit_gguf.json"
+    if sidecar.is_file():
+        try:
+            rec = json.loads(sidecar.read_text(encoding="utf-8"))
+            p = Path(rec.get("local", ""))
+            if p.is_file():
+                return p
+        except (OSError, ValueError, TypeError):
+            pass
+    size = None
+    try:
+        fam = json.loads((bundle_dir / "bundle.json").read_text(encoding="utf-8")).get("family", "")
+        m = re.search(r"(\d+)[bB]", fam)
+        if m:
+            size = m.group(1).lower() + "b"
+    except (OSError, ValueError):
+        pass
+    cache = Path.home() / ".cache" / "oflm" / "dit-gguf"
+    ggufs = sorted(cache.glob("*.gguf")) if cache.is_dir() else []
+    if size:
+        cands = [g for g in ggufs if size in g.name.lower()]
+        if cands:
+            return cands[0]
+    return ggufs[0] if ggufs else None
+
+
+def install_lora(args, repo, local_dir, dir_name, modelscope):
+    """`oflm add [<base>] --lora <lora>`: fold a LoRA into a FLUX.2 [klein] base at install.
+
+    The base is one of three things, in order: an explicit local bundle directory, an
+    explicit FLUX DiT GGUF repo (the normal diffusion path -- a full rebuild), or -- when
+    neither is given -- the already-installed klein bundle (the quick path: only the DiT
+    weights are repacked, everything else is reused). The merged model installs under a
+    distinct directory/tag, auto-named from the base + LoRA unless --tag/--name overrides it.
+    """
+    lora, meta = resolve_lora(args.lora, modelscope=modelscope, force=args.force)
+    scale = args.lora_scale
+    slug = _lora_slug(args.lora)
+    size_token = lora_base_model_size(meta)
+    # a LoRA whose config names alpha/rank has a diffusers-default scale (alpha/sqrt(rank) for
+    # rsLoRA) that overdrives at adapter_weight 1.0; a chosen scale at/above it is the collapse
+    # case, so say so rather than leave it to a broken image.
+    overdrive = lora_overdrive_scale(meta)
+    if overdrive and scale >= overdrive:
+        log(f"[WARN] --lora-scale {scale:g} is at/above this LoRA's diffusers default {overdrive:g} "
+            f"(alpha/sqrt(rank)); that overdrives -- lower it")
+
+    # an explicit local bundle dir: fold straight into it (the quick path)
+    if local_dir and (local_dir / "bundle.json").is_file():
+        return install_lora_into_bundle(args, local_dir, lora, slug, modelscope)
+
+    # no base given: fold into the installed klein bundle, if there is one
+    if repo is None:
+        base = find_installed_klein_bundle(args, size_token)
+        if base is None:
+            bm = _lora_meta_key(meta, "base_model", "_base_model")
+            hint = f" (its base_model is {bm})" if bm else ""
+            raise SystemExit(
+                f"no FLUX.2 [klein] bundle is installed to fold the LoRA into{hint}. "
+                "Give a base: oflm add <gguf-repo> --lora <lora>")
+        log(f"[INFO] LoRA {args.lora} (scale {scale:g}) folded into installed '{base.name}'")
+        return install_lora_into_bundle(args, base, lora, slug, modelscope)
+
+    # explicit base: a FLUX DiT GGUF repo -> the full rebuild path (export_bundle --lora)
+    merged_dir = f"{dir_name}-{slug}"
+    if not (args.tag or args.name):
+        args.tag = _auto_tag(dir_name, slug)
+    log(f"[INFO] LoRA {args.lora} (scale {scale:g}) folded into {repo} -> {merged_dir}")
+    try:
+        tree = ms_file_tree(repo)[1] if modelscope else hf_file_tree(repo)
+        names = gguf_file_names(tree)
+    except Exception as ex:
+        raise SystemExit(f"{repo}: could not list files to find the DiT GGUF ({ex})") from None
+    dit_name = _pick_dit_gguf(model_gguf_names(names))
+    if dit_name is None:
+        raise SystemExit(
+            f"{repo}: no FLUX.2 klein DiT GGUF to fold the LoRA into (of the quants "
+            f"{'/'.join(DIT_QUANTS)}; the repo carries: {', '.join(sorted(names)) or 'none'})")
+    return install_diffusion_gguf(args, repo, dit_name, None, merged_dir,
+                                  lora=lora, lora_scale=scale)
+
+
+def install_lora_into_bundle(args, base_dir, lora, slug, modelscope):
+    """Fold `lora` into an already-installed FLUX.2 [klein] bundle (the quick path).
+
+    Only the DiT weights are repacked (lora_bake.py reuses the cached DiT GGUF); the text
+    encoder, VAE, schedules and tokenizer are hard-linked from the base. Registers a new tag.
+    """
+    lora_bake = lora_bake_script()
+    if lora_bake is None:
+        raise SystemExit("this build has no lora_bake.py to fold a LoRA into an installed bundle")
+    gguf = find_dit_gguf(base_dir)
+    if gguf is None:
+        raise SystemExit(
+            f"{base_dir}: cannot find the DiT GGUF to repack. Give the GGUF repo instead: "
+            f"oflm add <gguf-repo> --lora {args.lora}")
+    base_dir = Path(base_dir)
+    models_root = models_root_dir(args.models_root)
+    merged_dir = f"{base_dir.name}-{slug}"
+    target = models_root / merged_dir
+    if not (args.tag or args.name):
+        args.tag = _auto_tag(base_dir.name, slug)
+    rebuild = args.force or args.refresh
+    if args.dry_run:
+        print(f"lora           : {args.lora} -> {target}")
+        print(f"base           : {base_dir} (DiT GGUF {gguf.name})")
+        print(f"scale          : {args.lora_scale:g}")
+        print(f"kernels        : the xclbins set whose layout matches")
+        return None
+    if target.is_symlink():
+        if not rebuild:
+            raise SystemExit(f"{target} is a link; --force replaces it")
+        target.unlink()
+    target.mkdir(parents=True, exist_ok=True)
+    log(f"[INFO] folding {args.lora} into '{base_dir.name}' (DiT GGUF {gguf.name})")
+    # hard-link every base file except the weights and the kernel link (install_bundle
+    # re-links the kernel set); lora_bake writes the merged weights.bin in their place.
+    for p in base_dir.iterdir():
+        if p.name in ("weights.bin", "open_kernels") or not p.is_file():
+            continue
+        dst = target / p.name
+        if dst.exists():
+            continue
+        try:
+            os.link(p, dst)
+        except OSError:
+            shutil.copy2(p, dst)
+    rc = subprocess.run([sys.executable, str(lora_bake),
+                         "--bundle", str(base_dir), "--gguf", str(gguf),
+                         "--lora", str(lora), "--scale", str(args.lora_scale),
+                         "--out", str(target / "weights.bin")]).returncode
+    if rc:
+        raise SystemExit(f"{args.lora}: the LoRA fold failed (exit {rc})")
+    return install_bundle(args, target, merged_dir, modelscope)
+
+
+def install_diffusion_gguf(args, repo, gguf_name, local_dir, dir_name, lora=None, lora_scale=1.0):
     """A FLUX.2 [klein] DiT GGUF -> a bundle -> an installed, runnable model.
 
     `oflm add <gguf-repo>` for a diffusion repo is the same promise as for a text one: repo
@@ -4300,6 +4607,9 @@ def install_diffusion_gguf(args, repo, gguf_name, local_dir, dir_name):
     VAE come from the checkpoint the repo's README names), so this builds the bundle with
     export_bundle.py and then installs it through install_bundle() -- one path for the
     registration, the tag and the kernel link.
+
+    `lora`: a diffusers LoRA safetensors to fold into the DiT weights at pack time (see
+    `oflm add --lora`). It is passed straight to export_bundle.py --lora.
     """
     builder = dit_builder()
     if builder is None:
@@ -4321,10 +4631,16 @@ def install_diffusion_gguf(args, repo, gguf_name, local_dir, dir_name):
     # the DiT file: a local one, or the repo's best quant (Q8_0 first)
     quant = gguf_name
     pack_cache = Path.home() / ".cache" / "oflm" / "dit-pack" / f"{repo.replace('/', '--')}--{Path(quant).stem}"
+    if lora is not None:
+        # the pack cache is stamped with the SOURCE's identity, so a LoRA build must use its
+        # own -- otherwise the merged packs overwrite the base's and poison the plain install
+        pack_cache = pack_cache.with_name(pack_cache.name + "-lora-" + Path(lora).stem)
     resolutions, edits = "512,1024", "512,1024"   # the shipped kernel set's pair
     if args.dry_run:
         print(f"diffusion      : {repo} ({quant}) -> {target}")
         print(f"bundle         : build with {builder}")
+        if lora is not None:
+            print(f"lora           : {lora} (scale {lora_scale:g})")
         print(f"resolutions    : {resolutions}   edits {edits}")
         print(f"pack cache     : {pack_cache}")
         print(f"kernels        : the xclbins set whose layout matches (export_dit_kernels.py --install)")
@@ -4340,13 +4656,23 @@ def install_diffusion_gguf(args, repo, gguf_name, local_dir, dir_name):
                 raise SystemExit(f"{repo}: could not fetch {quant}")
     target.parent.mkdir(parents=True, exist_ok=True)
     log(f"[INFO] converting {quant} into a diffusion bundle (this packs ~8 GiB; 5-15 minutes)")
-    rc = subprocess.run([sys.executable, str(builder),
-                         "--gguf-repo", repo, "--transformer-gguf", str(gguf),
-                         "--resolutions", resolutions, "--edits", edits,
-                         "--out", str(target), "--pack-cache", str(pack_cache),
-                         "--jobs", "4"]).returncode
+    cmd = [sys.executable, str(builder),
+           "--gguf-repo", repo, "--transformer-gguf", str(gguf),
+           "--resolutions", resolutions, "--edits", edits,
+           "--out", str(target), "--pack-cache", str(pack_cache),
+           "--jobs", "4"]
+    if lora is not None:
+        cmd += ["--lora", str(lora), "--lora-scale", str(lora_scale)]
+    rc = subprocess.run(cmd).returncode
     if rc:
         raise SystemExit(f"{repo}: the bundle build failed (exit {rc})")
+    # record the DiT GGUF source so a later `oflm add --lora` can fold into this bundle fast
+    # (install_lora_into_bundle's find_dit_gguf reads it before falling back to the cache)
+    try:
+        (target / "dit_gguf.json").write_text(
+            json.dumps({"repo": repo, "file": quant, "local": str(gguf)}), encoding="utf-8")
+    except OSError:
+        pass
     files = sorted(p.name for p in target.iterdir() if p.is_file())
     log(f"[INFO] bundle: {len(files)} files, layout {_bundle_layout(target)}")
     return install_bundle(args, target, dir_name, args.modelscope)
@@ -4473,7 +4799,9 @@ def main():
     ap = argparse.ArgumentParser(
         description="Install a pre-converted OFLM (Q4NX) model and register it with OpenFlowLM.",
     )
-    ap.add_argument("repo", help="Hugging Face repo id (Org/Name), ModelScope id (with --modelscope), URL, or local directory")
+    ap.add_argument("repo", nargs="?",
+                    help="Hugging Face repo id (Org/Name), ModelScope id (with --modelscope), URL, "
+                         "or local directory. Omitted with --lora: fold into the installed klein bundle.")
     ap.add_argument("--tag", help="Registry tag (default: derived from the repo name, e.g. qwen3.5-claude:9b)")
     ap.add_argument("--name", help="Install under a custom tag (e.g. my-finetune:3b). Overrides --tag.")
     ap.add_argument("--family", help="details.family for engine dispatch (default: from matching official entry)")
@@ -4503,6 +4831,13 @@ def main():
     ap.add_argument("--quiet", action="store_true", help="Less output")
     ap.add_argument("--verbose", action="store_true",
                     help="show which GGUF candidates were passed over, and why")
+    ap.add_argument("--lora", default=None,
+                    help="a diffusers LoRA (repo id or local directory) to fold into a FLUX.2 [klein] "
+                         "base at install time. The positional repo names the base (a DiT GGUF repo). "
+                         "Bakes the LoRA into the DiT weights before quantization and installs a new tag.")
+    ap.add_argument("--lora-scale", type=float, default=1.0,
+                    help="merge scale for --lora (default 1.0: diffusers LoRAs are pre-scaled; an "
+                         "rsLoRA LoRA needs adapter_weight * alpha/sqrt(rank), e.g. 0.05 * 16 = 0.8)")
     args = ap.parse_args()
     # --refresh is --force for every file EXCEPT the weights: rebuilt config,
     # tokenizer and links, existing weights left in place. Both flags together
@@ -4513,6 +4848,11 @@ def main():
     # Hugging Face is the default hub; --modelscope opts in explicitly and a
     # modelscope.ai/.cn URL implies it on its own.
     modelscope = args.modelscope
+    # `oflm add --lora <lora>` with no positional repo folds into the installed klein bundle
+    if args.lora and not args.repo:
+        return install_lora(args, None, None, None, modelscope)
+    if not args.repo:
+        raise SystemExit("a model repo id (Org/Name), URL or local directory is required (or pass --lora)")
     repo_arg = args.repo
     # `repo:QUANT` names the quant to take from a GGUF repo (mradermacher's
     # catalogues carry one file per quant). Without it the preference order
@@ -4528,6 +4868,12 @@ def main():
         dir_name = repo.split("/")[-1]
     if not dir_name:
         raise SystemExit("Could not determine a model directory name from the repo.")
+
+    # ---- a LoRA install: oflm add <base> --lora <lora>. Distinct from every path below --
+    # it builds a MERGED diffusion bundle (the base's DiT weights with the LoRA folded in)
+    # and installs that as a new tag, so it is resolved and dispatched before the scans.
+    if args.lora:
+        return install_lora(args, repo, local_dir, dir_name, modelscope)
 
     # ---- a diffusion bundle: `q4nx-build --open-diffusion` writes one, and `oflm image`
     # replays it. It has no q4nx container and no GGUF, so it takes its own path before
