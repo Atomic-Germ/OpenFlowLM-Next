@@ -12,6 +12,7 @@
 
 #include "gguf/gguf_file.hpp"
 #include "open_qwen36/bfp16.hpp"
+#include "open_qwen36/block_host.hpp"
 #include "open_qwen36/q4nx_file.hpp"
 
 namespace open_qwen36 {
@@ -232,7 +233,7 @@ const uint8_t* q4_source(const WeightFile& m, const std::string& name, size_t ch
 /// zeroed here, so a row or column block past the tensor stays zero (the pool's padding).
 void gguf_chunk(const GgufFile& g, const std::string& name, const GgufFile::TensorInfo& t,
                 size_t row0, size_t blk0, size_t rows, size_t in_dim, size_t ch, double fold,
-                std::vector<float>& rd, uint8_t* d) {
+                std::vector<float>& rd, uint8_t* d, const HadamardDesc* hd) {
     const bool kq = fold != 1.0 || t.type == GgufFile::Type::Q2_0 ||
                     t.type == GgufFile::Type::Q5_0 || t.type == GgufFile::Type::Q5_1 ||
                     t.type == GgufFile::Type::Q8_0 || t.type == GgufFile::Type::Q4_K ||
@@ -261,6 +262,14 @@ void gguf_chunk(const GgufFile& g, const std::string& name, const GgufFile::Tens
                                                     : g.kv_u64("granite.embedding_length") / g.kv_u64("granite.attention.head_count"))
         : 0;
     std::memset(d, 0, ch);
+    const std::string gg = GgufFile::gguf_name(name);
+    const bool unfold = hd && hd->is_folded(gg);
+    const bool gdn_tiled = unfold && hd->is_gdn_tiled(gg);
+    const std::vector<int8_t>* sign = (unfold && !hd->sign.empty()) ? hd->sign_for(in_dim) : nullptr;
+    if (unfold && !hd->sign.empty() && !sign)
+        fail(name + ": rotated basis has no sign vector for width " + std::to_string(in_dim));
+    const size_t gdn_hd = gdn_tiled ? in_dim / hd->n_v : 0;
+    const size_t gdn_rep = gdn_tiled ? hd->n_v / hd->n_k : 0;
     for (size_t r = 0; r < 32; ++r) {
         uint64_t row = row0 + r;
         if (row >= rows) break;                           // padded rows: zeroed scales/codes
@@ -270,6 +279,9 @@ void gguf_chunk(const GgufFile& g, const std::string& name, const GgufFile::Tens
         }
         const uint8_t rb = static_cast<uint8_t>(r / 16), rl = static_cast<uint8_t>(r % 16);
         if (kq) g.embed_row(name, row, in_dim, rd.data());   // exact f32 row, once
+        if (gdn_tiled) host::gdn_v_permute(rd.data(), gdn_hd, hd->n_k, gdn_rep, true);
+        if (unfold) host::hadamard_unfold(rd.data(), in_dim, hd->block_size, sign ? sign->data() : nullptr);
+        if (gdn_tiled) host::gdn_v_permute(rd.data(), gdn_hd, hd->n_k, gdn_rep, false);
         const uint8_t* srow = kq ? nullptr : src + row * nb * blk;
         for (size_t kb = 0; kb < 8; ++kb) {
             if (blk0 + kb >= nb) break;                  // padded columns stay zero
@@ -684,7 +696,8 @@ void transpose_bytes(const uint8_t* src, uint64_t rows, uint64_t cols, uint64_t 
             std::memcpy(dst + (c * dst_rows + r) * elem, src + (r * cols + c) * elem, elem);
 }
 
-void apply(const PackOp& op, const WeightFile& m, int layer, uint8_t* dst, size_t dst_bytes, size_t ch) {
+void apply(const PackOp& op, const WeightFile& m, int layer, uint8_t* dst, size_t dst_bytes, size_t ch,
+           const HadamardDesc* hd) {
     if (op.op == "std_perm") {
         const std::string name = with_layer(op.tensor, layer);
         if (op.nch == 0 || op.in_dim == 0) fail("std_perm " + name + " without nch / in_dim");
@@ -849,7 +862,7 @@ void apply(const PackOp& op, const WeightFile& m, int layer, uint8_t* dst, size_
                       (op.qgate_gate ? qgate_hpb : 0)) * ncol + kt;
             }
             gguf_chunk(g, name, t, 32 * (fc / ncol), (fc % ncol) * 8, rows, op.in_dim, ch, op.fold,
-                       rd, d);
+                       rd, d, hd);
         }
     } else if (op.op == "bf16_gemm") {
         // `nch` SOURCE chunks from `chunk0`: q8 read exactly unless `via` q4_1 asks for the q4 ops' reading
@@ -1015,8 +1028,8 @@ void apply(const PackOp& op, const WeightFile& m, int layer, uint8_t* dst, size_
                     const size_t fc = k * nchs + tp[c];
                     const size_t row0 = e * rows_per + 32 * (fc / ncol);
                     const size_t blk0 = (fc % ncol) * 8;
-                    gguf_chunk(g, un, tu, row0, blk0, rows, op.in_dim, ch, 1.0, rd, ud + c * ch);
-                    gguf_chunk(g, gn, tg, row0, blk0, rows, op.in_dim, ch, 1.0, rd, gd + c * ch);
+                    gguf_chunk(g, un, tu, row0, blk0, rows, op.in_dim, ch, 1.0, rd, ud + c * ch, hd);
+                    gguf_chunk(g, gn, tg, row0, blk0, rows, op.in_dim, ch, 1.0, rd, gd + c * ch, hd);
                 }
             }
         }
@@ -1054,7 +1067,7 @@ void apply(const PackOp& op, const WeightFile& m, int layer, uint8_t* dst, size_
                 const size_t fc = 2 * rt + cg;
                 const size_t row0 = e * rows_per + 32 * (fc / ncol);
                 const size_t blk0 = (fc % ncol) * 8;
-                gguf_chunk(g, name, t, row0, blk0, rows_per * E, in_dim, ch, 1.0, rd, dd + c * ch);
+                gguf_chunk(g, name, t, row0, blk0, rows_per * E, in_dim, ch, 1.0, rd, dd + c * ch, hd);
             }
         }
     } else if (op.op == "fl_q4") {
@@ -1101,7 +1114,7 @@ void apply(const PackOp& op, const WeightFile& m, int layer, uint8_t* dst, size_
                 for (size_t j = 0; j < 2 * ktiles; ++j) {      // std_perm within a band
                     const size_t row0 = op.row0 + e * op.n_total + 64 * b + 32 * (j % 2);
                     const size_t blk0 = (op.chunk0 + e * op.cols) / 32 + (j / 2) * 8;
-                    gguf_chunk(g, name, t, row0, blk0, total_rows, cols, ch, 1.0, rd, bd + j * ch);
+                    gguf_chunk(g, name, t, row0, blk0, total_rows, cols, ch, 1.0, rd, bd + j * ch, hd);
                 }
             }
         }
@@ -1179,6 +1192,10 @@ void apply(const PackOp& op, const WeightFile& m, int layer, uint8_t* dst, size_
             if (rows == 0 || ncol == 0) fail(name + " has no rows / ktiles");
             const bool q8_0 = (t.type == GgufFile::Type::Q8_0);
             std::vector<float> rowbuf(op.in_dim);
+            // The rotated-basis un-fold on the head (a folded output.weight or a tied
+            // token_embd in the inverse basis). The Q8_0 head is never folded.
+            const bool unfold_head = hd && !q8_0 && hd->is_folded(GgufFile::gguf_name(name));
+            const std::vector<int8_t>* hsign = (unfold_head && !hd->sign.empty()) ? hd->sign_for(op.in_dim) : nullptr;
             // Q8_0 raw block size: 2 B fp16 d + 32 B int8 codes = 34 B per 32 values.
             const size_t q8blk = 34, blocks_per_row = op.in_dim / 32;
             for (uint64_t row = 0; row < rows; ++row) {
@@ -1222,6 +1239,8 @@ void apply(const PackOp& op, const WeightFile& m, int layer, uint8_t* dst, size_
                     }
                 } else {
                     g.embed_row(name, row, op.in_dim, rowbuf.data());
+                    if (unfold_head)
+                        host::hadamard_unfold(rowbuf.data(), op.in_dim, hd->block_size, hsign ? hsign->data() : nullptr);
                     for (size_t kt = 0; kt < ncol; ++kt) {
                         // The POOL is in supertile raster, not the file's: the q4nx
                         // branch above maps pool chunk k to file chunk
@@ -1344,17 +1363,20 @@ void apply(const PackOp& op, const WeightFile& m, int layer, uint8_t* dst, size_
 
 void pack_pool(const Manifest& m, const LayerType& lt, const WeightFile& f, int layer, uint8_t* dst) {
     std::memset(dst, 0, m.pool_bytes);
-    for (const auto& op : lt.pool) apply(op, f, layer, dst, m.pool_bytes, m.chunk_bytes);
+    const HadamardDesc* hd = m.hadamard.present() ? &m.hadamard : nullptr;
+    for (const auto& op : lt.pool) apply(op, f, layer, dst, m.pool_bytes, m.chunk_bytes, hd);
 }
 
 void pack_consts(const Manifest& m, const LayerType& lt, const WeightFile& f, int layer, uint8_t* dst) {
     std::memset(dst, 0, lt.consts_bytes);
-    for (const auto& op : lt.consts) apply(op, f, layer, dst, lt.consts_bytes, m.chunk_bytes);
+    const HadamardDesc* hd = m.hadamard.present() ? &m.hadamard : nullptr;
+    for (const auto& op : lt.consts) apply(op, f, layer, dst, lt.consts_bytes, m.chunk_bytes, hd);
 }
 
 void pack_lmhead(const Manifest& m, const WeightFile& f, uint8_t* out) {
     std::memset(out, 0, m.lmhead_pool_bytes);
-    for (const auto& op : m.lmhead_ops) apply(op, f, 0, out, m.lmhead_pool_bytes, m.chunk_bytes);
+    const HadamardDesc* hd = m.hadamard.present() ? &m.hadamard : nullptr;
+    for (const auto& op : m.lmhead_ops) apply(op, f, 0, out, m.lmhead_pool_bytes, m.chunk_bytes, hd);
 }
 
 // Which of (t, h, w) rotary pair i takes. transformers' apply_interleaved_mrope: every pair

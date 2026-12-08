@@ -164,7 +164,7 @@ class Template:
 CATALOGUE: dict[str, Template] = {t.name: t for t in [
     Template("gemv_q4", "designs/gemv_q4/gemv_q4.h",
              {"K": values(1024, 2048, 3072, 3584, 3840, 4096, 2560, 5120, 6144, 8192, 9216, 9728, 10240,
-                          10752, 11264, 12288, 14336, 15360, 10496, 11008, 768, 12800, 4608, 1536, 6912, 7168, 11520, 8960, 5632, 2816, 13824, 13312),
+                          10752, 11264, 12288, 14336, 15360, 10496, 11008, 768, 12800, 4608, 1536, 6912, 7168, 11520, 8960, 5632, 2816, 13824, 13312, 5376),
                                                  # 2048 / 4096: the 27B layers; 2560 / 9728: Qwen3-4B;
                                                  # 14336: Llama 3.1 8B; 10240: Gemma 3 4B; 12288: Qwen3-8B;
                                                  # 6144: Qwen3-1.7B; 1024 / 3072: Qwen3-0.6B;
@@ -177,7 +177,7 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                                                  # FF 17408 runs as K 8192 + 9216, qwen36moe.down_split)
               "rs": values(2, 4),                # band row split: standard layout / expert stripes
               "rows_per_core": multiple_of(64),  # one y element per 64-row band
-              "per_call": values(2, 1)},         # chunks per w element (10 KB; 5 KB when the table is wide)  # Nanbeige4.1-3B (designs/gemv_q4 fixture, K=10496 PASS)  # qwen25-3b (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # amd-llama-350m-upgraded-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # granite-3.3-8b-base-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # lfm2-350m-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # lfm2-700m-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # lfm2-700m-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # llama3.1-elm-turbo-4b-instruct-i1-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # mistral-nemo-minitron-8b-base-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # qwen2-1.5b-instruct-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # tinyllama-2b-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # qwen1.5-0.5b-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # qwen2.5-14b-instruct-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # qwen2.5-32b-instruct-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)
+              "per_call": values(2, 1)},         # chunks per w element (10 KB; 5 KB when the table is wide)  # Nanbeige4.1-3B (designs/gemv_q4 fixture, K=10496 PASS)  # qwen25-3b (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # amd-llama-350m-upgraded-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # granite-3.3-8b-base-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # lfm2-350m-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # lfm2-700m-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # lfm2-700m-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # llama3.1-elm-turbo-4b-instruct-i1-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # mistral-nemo-minitron-8b-base-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # qwen2-1.5b-instruct-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # tinyllama-2b-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # qwen1.5-0.5b-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # qwen2.5-14b-instruct-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # qwen2.5-32b-instruct-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)  # gemma-3-27b-it-gguf (utilities/op-gate.py: the gemv_q4 fixture at this geometry)
              note="a new K needs gemv_q4/make_test.py + compare.py at that K first"),
     Template("gemv_q8", "designs/gemv_q4/gemv_q8.h",
              {"K": values(2048, 4096),           # 2048: the 35B's qkv / z / q / k / v / gate;
@@ -261,7 +261,7 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                   "the core holds taps - 1 state rows, so another tap count is a design change, "
                   "not a knob"),
     Template("ln", "designs/ln/ln.cc",
-             {"width": values(1024, 2048, 2560, 3072, 3840, 4096, 5120, 768, 1536)},  # amd-llama-350m-upgraded-gguf (utilities/op-gate.py: the ln fixture at this geometry)  # lfm2-700m-gguf (utilities/op-gate.py: the ln fixture at this geometry)
+             {"width": values(1024, 2048, 2560, 3072, 3840, 4096, 5120, 768, 1536, 5376)},  # amd-llama-350m-upgraded-gguf (utilities/op-gate.py: the ln fixture at this geometry)  # lfm2-700m-gguf (utilities/op-gate.py: the ln fixture at this geometry)  # gemma-3-27b-it-gguf (utilities/op-gate.py: the ln fixture at this geometry)
              combos=(combination(
                  # (width, groups); 1024 / 2048 take the fused single-core path (N <= 2048),
                  # 2560 / 3072 / 4096 the split-output one, 5120 the streamed residual (ln.py
@@ -275,6 +275,7 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                  (5120, 1),
                  (768, 1),  # amd-llama-350m-upgraded-gguf (utilities/op-gate.py: the ln fixture at this geometry)
                  (1536, 1), # lfm2-700m-gguf (utilities/op-gate.py: the ln fixture at this geometry)
+                 (5376, 1), # gemma-3-27b-it-gguf (utilities/op-gate.py: the ln fixture at this geometry)
                  keys=("width", "groups"),
                  defaults={"groups": 1}),),),
     Template("router", "designs/router/router.h",
@@ -294,7 +295,7 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                   "then 4096 (the 9B) and 1024 (the 0.8B) with the rest of that family, 5120 with "
                   "the 27B"),
     Template("lm_head_q4", "designs/lm_head_q4/lm_head_q4.py",
-             {"K": values(1024, 2048, 2560, 3072, 3840, 4096, 5120, 768, 1536), "vocab": multiple_of(64)},  # qwen3-14b (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # amd-llama-350m-upgraded-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # lfm2-700m-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)
+             {"K": values(1024, 2048, 2560, 3072, 3840, 4096, 5120, 768, 1536, 5376), "vocab": multiple_of(64)},  # qwen3-14b (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # amd-llama-350m-upgraded-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # lfm2-700m-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # gemma-3-27b-it-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)
              note="the q4 head is the gemv_q4 kernel with lm_head_q8's uneven band split; validated per K"),
 ]}
 

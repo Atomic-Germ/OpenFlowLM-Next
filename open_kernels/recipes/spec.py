@@ -341,9 +341,18 @@ class ModelSpec:
         return cls.from_dict(json.loads(s))
 
     def spec_hash(self) -> str:
-        """Stable hash of the hyperparameters (not of `extra`)."""
+        """Stable hash of the hyperparameters (not of the informational `extra`).
+
+        `hadamard` is the one `extra` field that changes the MANIFEST -- the engine un-folds
+        the weights at load time -- without changing the KERNELS, so it rides here (the
+        manifest's identity) but stays out of `kernel_hash()` below. A Bonsai file and a plain
+        qwen35 file of the same geometry share xclbins yet need different manifests, and this
+        is the field that tells them apart.
+        """
         d = self.to_dict()
-        d.pop("extra", None)
+        extra = d.pop("extra", None)
+        if extra and extra.get("hadamard"):
+            d["hadamard"] = extra["hadamard"]
         return "sha256:" + hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()
 
     # The spec fields that do NOT change the compiled kernels: the depth (the
@@ -744,6 +753,40 @@ def _qwen35_hf(cfg: Mapping[str, Any], real_vocab: int | None) -> ModelSpec:
     return spec
 
 
+def _hadamard_extra(md: Mapping[str, Any]) -> dict:
+    """The Prism/Bonsai rotated-basis activation transform, or {} when absent.
+
+    A GGUF whose weights are ternary in a blockwise Hadamard basis declares the
+    convention under `prism.hadamard.*` (version, transform, block_size, sign_mode,
+    the per-width sign vectors, and which weights are stored folded vs. inverse).
+    Everything the recipe and engine need to apply it lives here; the geometry
+    fields themselves are unchanged, so the KERNELS are the base family's and only
+    the engine/loader behaviour differs (which is why this stays in `extra`, outside
+    the kernel hash).
+    """
+    if not md.get("prism.hadamard.version"):
+        return {}
+    a = str(md.get("general.architecture") or "")
+    return {
+        "rotated_basis": str(md.get("prism.hadamard.transform") or ""),
+        "hadamard": {
+            "version": int(md.get("prism.hadamard.version") or 0),
+            "block_size": int(md.get("prism.hadamard.block_size") or 0),
+            "sign_mode": str(md.get("prism.hadamard.sign_mode") or "none"),
+            "sign_values": list(md.get("prism.hadamard.sign_values") or []),
+            "sign_widths": list(md.get("prism.hadamard.sign_widths") or []),
+            "weight_names": list(md.get("prism.hadamard.weight_names") or []),
+            "inverse_weight_names": list(md.get("prism.hadamard.inverse_weight_names") or []),
+            # The gated-delta ssm_out stores its value heads in tiled order [hd, nk, rep]
+            # while the fold used grouped [hd, rep, nk]; the loader permutes around the
+            # un-fold. n_v / n_k are the value / key head counts the permutation needs.
+            "gdn_v_grouped": bool(md.get("prism.hadamard.gdn_v_grouped")),
+            "n_v": int(md.get(f"{a}.ssm.time_step_rank") or 0),
+            "n_k": int(md.get(f"{a}.ssm.group_count") or 0),
+        },
+    }
+
+
 def _qwen35_gguf(md: Mapping[str, Any]) -> ModelSpec:
     """arch `qwen35` (the dense line; the MoE is `qwen35moe`). llama.cpp writes the same
     ssm.* / full_attention_interval keys as the MoE plus `feed_forward_length`, and no
@@ -760,6 +803,7 @@ def _qwen35_gguf(md: Mapping[str, Any]) -> ModelSpec:
                             f"{a}.expert_feed_forward_length": 0})
     d = base.to_dict()
     d.update(family="qwen35", intermediate=k("feed_forward_length"))
+    d["extra"] = {**(d.get("extra") or {}), **_hadamard_extra(md)}
     return ModelSpec.from_dict(d)
 
 
@@ -2317,7 +2361,9 @@ GGUF_FAMILIES = {"qwen35moe": _qwen36moe_gguf, "qwen3next": _qwen36moe_gguf, "qw
                  "gemma4": _gemma4_gguf,
                  # The LFM hybrids: one head_count_kv entry per layer (0 = short conv) is
                  # the layer law, and lfm3's sliding_window_pattern adds the third kind.
-                 "lfm2": _lfm2_gguf, "lfm2moe": _lfm2moe_gguf, "lfm3": _lfm3_gguf}
+                 "lfm2": _lfm2_gguf, "lfm2moe": _lfm2moe_gguf, "lfm3": _lfm3_gguf,
+    "nanbeige": "_llama3_gguf",  # oflm dev register-alias
+}
 _FAMILY_OF = {_qwen36moe_hf: "qwen36moe", _qwen36moe_gguf: "qwen36moe", _qwen35_hf: "qwen35",
               _qwen35_gguf: "qwen35",
               _qwen3_hf: "qwen3", _qwen3_gguf: "qwen3", _qwen3vl_hf: "qwen3", _qwen2_hf: "qwen2",

@@ -48,15 +48,19 @@ def resolve_ref(url: str, ref: str) -> str:
 
 
 def list_pieces(sha: str, family: str, cwd: Path | None = None) -> list[str]:
-    """The recipe + all design files a family could need, by path."""
+    """The recipe + the design files this tree lacks, by path.
+
+    The general rule is "what the contributor added that this tree does not have" --
+    the recipe's KERNEL_SOURCES names the dirs, and a new op is a new file under
+    `designs/`. No suffix list to keep in step with every new layer kind (a gx.py,
+    dxkit.py, ple_ln.cc list was exactly the thing that rotted when a new op landed).
+    """
     tree = _git(["ls-tree", "-r", "--name-only", sha], cwd=cwd).stdout.splitlines()
     pieces: list[str] = []
     for p in tree:
         if p == f"open_kernels/recipes/{family}.py":
             pieces.append(p)
-        elif p.startswith("open_kernels/designs/") and (
-                f"/{family}/" in p or p.endswith(("gx.py", "dxkit.py", "ple_ln.cc",
-                                                  "fa_wide.py", "fa_wide.cc"))):
+        elif p.startswith("open_kernels/designs/") and not (ROOT / p).exists():
             pieces.append(p)
         elif p.startswith("specs/open-engine/tests/") and family in p:
             pieces.append(p)

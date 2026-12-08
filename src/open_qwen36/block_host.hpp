@@ -26,6 +26,17 @@ void rmsnorm_rows(const float* x, size_t T, size_t d, const float* w, double eps
 /// y [N, T] row-major (the GEMM's own output order) -> out [T, N].
 void transpose(const float* y, size_t N, size_t T, float* out);
 
+/// The Prism/Bonsai rotated-basis un-fold over one weight row: w = D*(H*w) -- the blockwise
+/// normalized Sylvester Walsh-Hadamard, then the +/-1 sign flip (the transpose of the
+/// activation transform H*(D*x)). `block_size` divides `width`; `sign` is a width-long +/-1
+/// vector, or nullptr for no sign flip. The exact inverse of the fold W_f = W*D*H.
+void hadamard_unfold(float* w, size_t width, size_t block_size, const int8_t* sign);
+
+/// The gated-delta ssm_out value-head permutation: the GGUF stores the `hd*nk*rep` input in
+/// tiled head order [hd, nk, rep], the fold used grouped [hd, rep, nk]. `to_grouped` picks the
+/// direction; the row is permuted in place (one hd block's scratch). width == hd * nk * rep.
+void gdn_v_permute(float* w, size_t hd, size_t nk, size_t rep, bool to_grouped);
+
 /// One column range of a GEMM's output and where it goes: columns [off, off + width) of
 /// y [N, T] land in dst as [T, width].
 struct TransposePart {

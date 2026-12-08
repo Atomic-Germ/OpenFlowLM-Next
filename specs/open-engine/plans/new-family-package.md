@@ -94,6 +94,16 @@ key->field mapping (the automatable-but-arch-specific knowledge); `overrides`
 and `new_tensors` carry the genuinely-new arithmetic; `recipe`/`designs` are
 absent for a delta on an existing design and present only for a new op.
 
+`delta.extra` is the SAME-FAMILY arithmetic flag: a model-level `extra` dict
+(the rotated weight basis, a router scale, ...) merged into the derived spec's
+`extra`, for a model whose architecture the recipe already owns but whose
+arithmetic adds one piece (Bonsai: arch `qwen35`, extra `rotated_basis` +
+`hadamard`). In that case `family == architecture == base`, which is allowed
+only when the delta is non-empty (`base == family` with no delta is refused).
+The flag is outside the kernel hash but inside the spec hash, so the model
+shares xclbins with its base yet gets its own manifest. See
+specs/open-engine/plans/ternary-bonsai-hadamard.md.
+
 This replaces `RESEARCH.md` + `gguf-meta.json` + `tensors.tsv` +
 `candidate-spec.json` + `derivation.json` + `RECIPE.md`. A human-readable
 `RESEARCH.md` is *rendered* from the manifest, not kept as a second source of

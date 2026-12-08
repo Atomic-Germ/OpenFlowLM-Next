@@ -111,6 +111,13 @@ def manifest(spec: ModelSpec, max_ctx: int = 4096, key: str | None = None) -> di
     for lt, d in plan.pop("layer_types").items():
         m["layer_types"][lt]["pack"] = d
     m["pack"] = plan          # pool_bytes, chunk_bytes, lm_head {pool_bytes, ops}, embed, norm
+    hd = spec.extra.get("hadamard")
+    if hd:
+        # The Prism/Bonsai rotated-basis convention: the engine un-folds the weights at
+        # load time (fold the rotation into the packed weights) so both the fused decode
+        # kernel and the block-prefill GEMMs compute the plain W @ x with no activation
+        # transform. The config is what `_qwen35_gguf` read off prism.hadamard.*.
+        m["hadamard"] = hd
     if gguf:
         # A COMPLETE manifest for a GGUF-direct weight file: the engine parses it with
         # the same code and swaps the whole view at load. The recipe names the quant it

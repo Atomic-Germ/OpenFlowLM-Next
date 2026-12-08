@@ -266,6 +266,9 @@ def main() -> int:
     ap.add_argument("--work", default="", help="where the build artifacts go (default: build/attn-gate/<spec>)")
     ap.add_argument("--skip-export", action="store_true", help="do not build the family's kernel set")
     ap.add_argument("--skip-gate", action="store_true", help="do not run the attention gate")
+    ap.add_argument("--force", action="store_true",
+                    help="rebuild the kernel set even when the build cache is current "
+                         "(forwarded to export-kernels)")
     ap.add_argument("--dry-run", action="store_true", help="stop after the spec")
     a = ap.parse_args()
 
@@ -436,7 +439,8 @@ def main() -> int:
         print("-- build the kernel set (the catalogue's override is on: the geometry is not validated yet)",
               flush=True)
         e = dict(env, OPEN_KERNELS_UNVALIDATED="1")
-        rc = run([py, EXPORT, "--specs", name, "--skip-bert", "--skip-diffusion"], env=e, check=False)
+        rc = run([py, EXPORT, "--specs", name, "--skip-bert", "--skip-diffusion",
+                  *(["--force"] if a.force else [])], env=e, check=False)
         if rc != 0:
             print("build-new-spec: the kernel set did not build at this geometry", file=sys.stderr)
             return rc
@@ -476,7 +480,8 @@ def main() -> int:
     # OPEN_KERNELS_UNVALIDATED=1 and `oflm dev export-kernels` hitting the wall.
     if (gated or attn_gated) and not a.skip_export:
         print("-- rebuild through the validated path", flush=True)
-        rc = run([py, EXPORT, "--specs", name, "--skip-bert", "--skip-diffusion"], env=env, check=False)
+        rc = run([py, EXPORT, "--specs", name, "--skip-bert", "--skip-diffusion",
+                  *(["--force"] if a.force else [])], env=env, check=False)
         if rc != 0:
             print("build-new-spec: the validated rebuild failed", file=sys.stderr)
             return rc

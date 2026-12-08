@@ -26,6 +26,99 @@ mk = importlib.util.module_from_spec(_mspec)
 sys.modules[_mspec.name] = mk
 _mspec.loader.exec_module(mk)
 
+SAMPLE = ROOT / "examples" / "family-packages" / "qwen35x.json"
+BONSAI = ROOT / "examples" / "family-packages" / "ternary-bonsai-2.5-27b.json"
+
+
+def test_sample_package_is_a_consumable_rename():
+    """The checked-in sample is a name-only rename, and the base builder derives the
+    FULL spec from its gguf_keys (the generic candidate would drop the linear fields)."""
+    pkg = fp.load(SAMPLE)
+    assert pkg.is_rename
+    assert (pkg.family, pkg.architecture, pkg.base) == ("qwen35x", "qwen35x", "qwen35")
+    # The base builder reads the package's keys unchanged.
+    import importlib.util as _iu
+    bf_spec = _iu.spec_from_file_location("bnf_sample", ROOT / "utilities" / "build-new-family.py")
+    bnf = _iu.module_from_spec(bf_spec)
+    sys.modules[bf_spec.name] = bnf
+    bf_spec.loader.exec_module(bnf)
+    proper = bnf.name_only_source(pkg.gguf_keys, pkg.base)
+    assert proper is not None
+    assert (proper["lin_key_heads"], proper["lin_value_heads"], proper["conv_kernel"]) == (16, 32, 4)
+
+
+def test_sample_package_consumes_in_dry_run(monkeypatch, capsys):
+    """`build-new-family --package <sample> --dry-run` registers the alias and names the
+    spec it would promote, without touching the tree."""
+    import importlib.util as _iu
+    bf_spec = _iu.spec_from_file_location("bnf_consume", ROOT / "utilities" / "build-new-family.py")
+    bnf = _iu.module_from_spec(bf_spec)
+    sys.modules[bf_spec.name] = bnf
+    bf_spec.loader.exec_module(bnf)
+    monkeypatch.setattr(bnf, "load_register_alias", lambda: _FakeReg())
+    import types
+    args = types.SimpleNamespace(package=str(SAMPLE), dry_run=True, spec_name="",
+                                 force=False, work="")
+    class _Add:
+        pass
+    assert bnf.consume_package(args, _Add()) == 0
+    out = capsys.readouterr().out
+    assert "name-only alias of 'qwen35'" in out
+    assert "would promote spec" in out
+
+
+class _FakeReg:
+    def register(self, family, *, model_types=(), arches=(), prefixes=(), dry=False):
+        assert family == "qwen35"
+        assert arches == ["qwen35x"]
+        return {"family": family, "arches": list(arches)}
+
+
+def test_bonsai_package_is_a_same_family_arithmetic_delta():
+    """Ternary Bonsai is arch qwen35 (not a new family): its delta is the rotated basis,
+    a model-level `extra`, not a new-architecture key map. The package declares it in
+    `delta.extra`, base == family == architecture."""
+    pkg = fp.load(BONSAI)
+    assert not pkg.is_rename
+    assert (pkg.family, pkg.architecture, pkg.base) == ("qwen35", "qwen35", "qwen35")
+    extra = pkg.delta_extra()
+    assert extra["rotated_basis"] == "normalized-sylvester-walsh-hadamard"
+    h = extra["hadamard"]
+    assert h["block_size"] == 1024 and h["sign_widths"] == [5120, 6144, 17408]
+    assert len(h["sign_values"]) == sum(h["sign_widths"])
+    assert h["inverse_weight_names"] == ["token_embd.weight"]
+
+
+def test_bonsai_package_consumes_and_merges_the_delta(monkeypatch, capsys):
+    """`--package <bonsai> --dry-run` skips registration (base == family), merges
+    delta.extra into the derived spec, and names the spec it would promote."""
+    import importlib.util as _iu
+    bf_spec = _iu.spec_from_file_location("bnf_bonsai", ROOT / "utilities" / "build-new-family.py")
+    bnf = _iu.module_from_spec(bf_spec)
+    sys.modules[bf_spec.name] = bnf
+    bf_spec.loader.exec_module(bnf)
+    called = {"register": False}
+    monkeypatch.setattr(bnf, "load_register_alias", lambda: _NoRegister(called))
+    import types
+    args = types.SimpleNamespace(package=str(BONSAI), dry_run=True, spec_name="",
+                                 force=False, work="")
+    class _Add:
+        pass
+    assert bnf.consume_package(args, _Add()) == 0
+    assert not called["register"], "a same-family delta must not register an alias"
+    out = capsys.readouterr().out
+    assert "delta.extra" in out and "rotated_basis" in out
+    assert "would promote spec" in out
+
+
+class _NoRegister:
+    def __init__(self, called):
+        self._called = called
+
+    def register(self, *a, **k):
+        self._called["register"] = True
+        return {}
+
 
 def test_fake_gguf_round_trips_through_the_real_reader(tmp_path):
     sys.path.insert(0, str(ROOT / "utilities" / "oflm-add"))
@@ -76,8 +169,18 @@ def test_package_round_trip_and_rename(tmp_path):
 
 
 def test_package_rejects_self_delegation():
-    with pytest.raises(fp.PackageError, match="cannot delegate to itself"):
+    with pytest.raises(fp.PackageError, match="same-family package needs a delta"):
         fp.validate(fp.FamilyPackage(family="x", architecture="x", base="x"))
+
+
+def test_a_same_family_package_needs_a_delta():
+    """base == family is only meaningful with a delta (the Bonsai same-family case); a
+    bare same-family package with nothing to add is refused."""
+    with pytest.raises(fp.PackageError, match="same-family package needs a delta"):
+        fp.validate(fp.FamilyPackage(family="qwen35", architecture="qwen35", base="qwen35"))
+    ok = fp.FamilyPackage(family="qwen35", architecture="qwen35", base="qwen35",
+                          delta={"extra": {"rotated_basis": "hadamard"}})
+    fp.validate(ok)  # valid: a same-family arithmetic delta
 
 
 def test_package_validates_delta_keys():

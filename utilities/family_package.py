@@ -79,11 +79,18 @@ class FamilyPackage:
     def delta_new_tensors(self) -> list[str]:
         return list(self.delta.get("new_tensors") or [])
 
+    def delta_extra(self) -> dict[str, Any]:
+        """Model-level extras merged into the spec's `extra`: a same-family arithmetic flag
+        (the rotated basis, a router scale, ...) rather than a new-architecture key map. The
+        recipe/engine read these off the spec, exactly as they read them off a GGUF header."""
+        return dict(self.delta.get("extra") or {})
+
     @property
     def is_rename(self) -> bool:
         """A pure rename: base is set, and nothing under delta needs arithmetic."""
         return bool(self.base) and not (self.delta.get("keys") or self.delta.get("overrides")
-                                        or self.delta.get("new_tensors") or self.recipe)
+                                        or self.delta.get("new_tensors") or self.delta.get("extra")
+                                        or self.recipe)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -106,14 +113,16 @@ def validate(pkg: FamilyPackage) -> None:
         raise PackageError("architecture (the GGUF general.architecture) is required")
     if not pkg.base and not pkg.recipe:
         raise PackageError("base (the recipe to delegate to) is required when no recipe is supplied")
-    if pkg.base == pkg.family:
-        raise PackageError(f"base {pkg.base!r} equals family {pkg.family!r}; a package "
-                           "cannot delegate to itself")
+    if pkg.base == pkg.family and not pkg.delta:
+        raise PackageError(f"base {pkg.base!r} equals family {pkg.family!r} with no delta; a "
+                           "same-family package needs a delta (extra/keys/overrides/new_tensors)")
     delta = pkg.delta or {}
     for key in delta:
-        if key not in ("keys", "overrides", "new_tensors"):
+        if key not in ("keys", "overrides", "new_tensors", "extra"):
             raise PackageError(f"delta has unknown section {key!r} "
-                               f"(have keys/overrides/new_tensors)")
+                               f"(have keys/overrides/new_tensors/extra)")
+    if not isinstance(delta.get("extra", {}), dict):
+        raise PackageError("delta.extra must be an object")
     for entry in pkg.delta_keys():
         unknown = sorted(set(entry) - set(_DELTA_KEY_FIELDS))
         if unknown:

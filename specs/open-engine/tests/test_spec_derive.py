@@ -98,6 +98,69 @@ def test_json_round_trip_and_hash():
         ModelSpec.from_dict(dict(s.to_dict(), bogus=1))
 
 
+# a Bonsai-shaped qwen35 GGUF: the same geometry as a dense Qwen3.5 plus the
+# prism.hadamard.* rotated-basis metadata llama.cpp writes for the ternary files
+GGUF_QWEN35_HADAMARD = {
+    "general.architecture": "qwen35",
+    "qwen35.embedding_length": 2048, "qwen35.block_count": 40, "qwen35.vocab_size": 248320,
+    "qwen35.attention.head_count": 16, "qwen35.attention.head_count_kv": 2,
+    "qwen35.attention.key_length": 256, "qwen35.rope.dimension_count": 64,
+    "qwen35.rope.freq_base": 10000000.0, "qwen35.full_attention_interval": 4,
+    "qwen35.ssm.conv_kernel": 4, "qwen35.ssm.inner_size": 4096, "qwen35.ssm.state_size": 128,
+    "qwen35.ssm.group_count": 16, "qwen35.ssm.time_step_rank": 32,
+    "qwen35.feed_forward_length": 6144, "qwen35.attention.layer_norm_rms_epsilon": 1e-06,
+    "prism.hadamard.version": 2,
+    "prism.hadamard.transform": "normalized-sylvester-walsh-hadamard",
+    "prism.hadamard.block_size": 1024,
+    "prism.hadamard.sign_mode": "explicit",
+    "prism.hadamard.sign_values": [1, -1] * 512,
+    "prism.hadamard.sign_widths": [2048, 6144],
+    "prism.hadamard.weight_names": ["blk.0.attn_qkv.weight", "blk.0.ffn_down.weight"],
+    "prism.hadamard.inverse_weight_names": ["token_embd.weight"],
+    "prism.hadamard.gdn_v_grouped": True,
+}
+
+
+def test_gguf_hadamard_metadata_lands_in_extra():
+    s = ModelSpec.from_gguf_metadata(GGUF_QWEN35_HADAMARD)
+    assert s.family == "qwen35"
+    assert s.extra["rotated_basis"] == "normalized-sylvester-walsh-hadamard"
+    h = s.extra["hadamard"]
+    assert h["version"] == 2 and h["block_size"] == 1024
+    assert h["sign_mode"] == "explicit" and h["sign_widths"] == [2048, 6144]
+    assert h["weight_names"] and h["inverse_weight_names"] == ["token_embd.weight"]
+    # the gated-delta ssm_out value-head permutation, and the head counts it needs
+    assert h["gdn_v_grouped"] is True
+    assert h["n_v"] == 32 and h["n_k"] == 16   # ssm.time_step_rank / ssm.group_count
+
+
+def test_gguf_without_hadamard_carries_no_flag():
+    md = {k: v for k, v in GGUF_QWEN35_HADAMARD.items() if not k.startswith("prism.")}
+    s = ModelSpec.from_gguf_metadata(md)
+    assert "rotated_basis" not in s.extra and "hadamard" not in s.extra
+
+
+def test_hadamard_flag_is_outside_the_kernel_hash():
+    """The rotated basis changes engine/loader behaviour, never the compiled kernels:
+    a Bonsai file and a plain qwen35 file of the same geometry share a kernel hash."""
+    plain = ModelSpec.from_gguf_metadata(
+        {k: v for k, v in GGUF_QWEN35_HADAMARD.items() if not k.startswith("prism.")})
+    rotated = ModelSpec.from_gguf_metadata(GGUF_QWEN35_HADAMARD)
+    assert plain.kernel_hash() == rotated.kernel_hash()
+    assert plain.extra.get("rotated_basis") != rotated.extra.get("rotated_basis")
+
+
+def test_hadamard_flag_changes_the_spec_hash_not_the_kernel_hash():
+    """The un-fold needs its OWN manifest (spec_hash), but reuses the same xclbins
+    (kernel_hash). Otherwise `oflm add` matches Bonsai to a plain qwen35 manifest with no
+    `hadamard` section and the engine never un-folds."""
+    plain = ModelSpec.from_gguf_metadata(
+        {k: v for k, v in GGUF_QWEN35_HADAMARD.items() if not k.startswith("prism.")})
+    rotated = ModelSpec.from_gguf_metadata(GGUF_QWEN35_HADAMARD)
+    assert plain.spec_hash() != rotated.spec_hash()
+    assert plain.kernel_hash() == rotated.kernel_hash()
+
+
 def test_engine_family_alias_shares_the_kernel_hash():
     """Phi-4-mini: config says `phi4`, kernels were built under `phi3`.
 

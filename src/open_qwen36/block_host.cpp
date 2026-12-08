@@ -141,6 +141,48 @@ void rmsnorm_rows(const float* x, size_t T, size_t d, const float* w, double eps
     for (long long t = 0; t < static_cast<long long>(T); ++t) rms_vec(x + t * d, d, w, eps, out + t * d);
 }
 
+void hadamard_unfold(float* w, size_t width, size_t block_size, const int8_t* sign) {
+    // The blockwise normalized Sylvester Walsh-Hadamard (in place, O(n log n)), then the
+    // +/-1 sign flip: w = D*(H*w), the exact inverse of the stored fold W_f = W*D*H. Each
+    // `block_size`-wide block is transformed independently; the normalization 1/sqrt(n) is
+    // the same for every block, so it is one pass over the whole row.
+    for (size_t b = 0; b < width; b += block_size) {
+        for (size_t h = 1; h < block_size; h <<= 1) {
+            for (size_t i = 0; i < block_size; i += 2 * h) {
+                for (size_t j = 0; j < h; ++j) {
+                    const float u = w[b + i + j], v = w[b + i + j + h];
+                    w[b + i + j] = u + v;
+                    w[b + i + j + h] = u - v;
+                }
+            }
+        }
+    }
+    const float inv = 1.0f / std::sqrt(static_cast<float>(block_size));
+    if (sign) {
+        for (size_t i = 0; i < width; ++i) w[i] = w[i] * inv * static_cast<float>(sign[i]);
+    } else {
+        for (size_t i = 0; i < width; ++i) w[i] *= inv;
+    }
+}
+
+void gdn_v_permute(float* w, size_t hd, size_t nk, size_t rep, bool to_grouped) {
+    // Each hd block holds nv = nk*rep value heads: tiled [nk, rep] (nk*rep + r), grouped
+    // [rep, nk] (rep*nk + k). Permute one block at a time with a small scratch.
+    const size_t nv = nk * rep;
+    std::vector<float> tmp(nv);
+    for (size_t h = 0; h < hd; ++h) {
+        float* block = w + h * nv;
+        std::memcpy(tmp.data(), block, nv * sizeof(float));
+        for (size_t k = 0; k < nk; ++k) {
+            for (size_t r = 0; r < rep; ++r) {
+                const size_t tiled = k * rep + r, grouped = r * nk + k;
+                if (to_grouped) block[grouped] = tmp[tiled];
+                else block[tiled] = tmp[grouped];
+            }
+        }
+    }
+}
+
 namespace {
 
 /// One 8x8 float tile, src rows `sstride` apart, dst rows `dstride` apart.

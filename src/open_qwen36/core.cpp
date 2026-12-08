@@ -2552,9 +2552,19 @@ void Core::step(int token, bool want_logits) { step_impl(token, nullptr, want_lo
 
 void Core::embedding_row(size_t token, float* out) const {
     file_->embed_row(w_->embed_tensor, token, w_->hidden, out);
+    unfold_embedding(out);
     if (w_->embed_scale != 1.0)
         for (size_t i = 0; i < w_->hidden; ++i)
             out[i] = static_cast<float>(out[i] * w_->embed_scale);
+}
+
+void Core::unfold_embedding(float* out) const {
+    // The rotated-basis un-fold on the embedding (Bonsai stores token_embd in the inverse
+    // basis): e = D*(H*e_stored), the same per-row transform the packed weights get at load
+    // time, so the first layer's un-folded QKV reads a natural e.
+    if (!(w_->hadamard.present() && w_->hadamard.is_folded(GgufFile::gguf_name(w_->embed_tensor)))) return;
+    const std::vector<int8_t>* sign = w_->hadamard.sign_for(w_->hidden);
+    host::hadamard_unfold(out, w_->hidden, w_->hadamard.block_size, sign ? sign->data() : nullptr);
 }
 
 void Core::step_embed(const float* x, bool want_logits, const int64_t mpos[3],
@@ -2953,6 +2963,7 @@ void Core::step_host_decode(int token, const float* x, bool want_logits) {
         } else {
             std::vector<float> row(hid);
             file_->bf16_row(w_->embed_tensor, static_cast<size_t>(token), hid, row.data());
+            unfold_embedding(row.data());
             for (size_t c = 0; c < hid; ++c) xres[c] = static_cast<double>(row[c]);
         }
         timing_.embed_ms += ms_since(te);
@@ -3928,8 +3939,10 @@ void Core::step_gemm_prompt(const std::vector<int>& ids, bool want_logits) {
     // the tail block; they never touch the state and never reach the position.
     auto tsetup = std::chrono::steady_clock::now();
     std::vector<float> xres(TOT * hid);
-    for (size_t t = 0; t < TOT; ++t)
+    for (size_t t = 0; t < TOT; ++t) {
         file_->bf16_row(w_->embed_tensor, static_cast<size_t>(ids[std::min(t, N - 1)]), hid, xres.data() + t * hid);
+        unfold_embedding(xres.data() + t * hid);
+    }
     moe_stage_resize(TOT);
     timing_.setup_ms += ms_since(tsetup);
     timing_.part1_ms += ms_since(tsetup);
@@ -5434,6 +5447,7 @@ void Core::step_rows(const int* ids, int* argmax, bool want_logits, bool draft) 
         if (ids[j] < 0 || static_cast<size_t>(ids[j]) >= w_->vocab)
             throw std::runtime_error("open_qwen36: step_rows token id out of range");
         file_->bf16_row(w_->embed_tensor, static_cast<size_t>(ids[j]), hid, x + j * hid);
+        unfold_embedding(x + j * hid);
     }
     xr.sync(XCL_BO_SYNC_BO_TO_DEVICE, L * hid * 4, 0);
     rows_phase_.embed_ms = ms_since(t0);

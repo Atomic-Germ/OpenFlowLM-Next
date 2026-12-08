@@ -51,7 +51,13 @@ def build_key(spec: ModelSpec, root: Path = ROOT) -> str:
         h.update(f.read_bytes())
         h.update(b"\0")
     d = spec.to_dict()
-    d.pop("extra", None)
+    extra = d.pop("extra", None)
+    # `hadamard` changes the MANIFEST (the engine un-folds at load time) but not the
+    # compiled kernels; it rides in the key so a rotated-basis change regenerates the
+    # manifest. Mirrors ModelSpec.spec_hash (which also keeps it), but the xclbins it
+    # re-compiles are the base family's -- a rare, one-time cost.
+    if extra and extra.get("hadamard"):
+        d["hadamard"] = extra["hadamard"]
     h.update(json.dumps(d, sort_keys=True).encode())
     # the canonical form: the bare string when every role is at the default (byte for byte
     # what this line hashed before roles existed), else the sorted map of the roles at q8

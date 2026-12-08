@@ -58,8 +58,10 @@
 namespace open_qwen36 {
 namespace pools {
 
-/// One op of a plan into `dst` (a buffer of `dst_bytes`).
-void apply(const PackOp& op, const WeightFile& m, int layer, uint8_t* dst, size_t dst_bytes, size_t chunk_bytes);
+/// One op of a plan into `dst` (a buffer of `dst_bytes`). `hd`, when set, is the rotated-basis
+/// un-fold to apply to a folded GGUF tensor's dequantized values before they are requantized.
+void apply(const PackOp& op, const WeightFile& m, int layer, uint8_t* dst, size_t dst_bytes, size_t chunk_bytes,
+           const HadamardDesc* hd = nullptr);
 
 /// `nch` q8 chunks (8704 B each) -> `nch` q4_1 chunks (5120 B each), block for block, in
 /// the SAME chunk order (both formats are 32 rows x 256 K, so no permutation happens here).

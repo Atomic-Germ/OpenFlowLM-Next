@@ -248,6 +248,46 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
     // layer-major -- the conservative reading, because layer_major_ok() is a capability
     // test that most dense sets pass and nobody measured them on the block loop.
     m.block_loop_preferred = j.value("block_loop_preferred", false);
+    if (j.contains("hadamard")) {
+        const json& h = j["hadamard"];
+        const std::string hw = where + " hadamard";
+        m.hadamard.block_size = get<uint64_t>(h, "block_size", hw);
+        if (m.hadamard.block_size && (m.hadamard.block_size & (m.hadamard.block_size - 1)))
+            fail(hw, "block_size " + std::to_string(m.hadamard.block_size) + " is not a power of two");
+        const std::string sign_mode = h.value("sign_mode", std::string("identity"));
+        if (sign_mode != "identity" && sign_mode != "none" && sign_mode != "explicit")
+            fail(hw, "sign_mode " + sign_mode + " is not identity/none/explicit");
+        if (sign_mode == "explicit") {
+            auto widths = get<std::vector<uint64_t>>(h, "sign_widths", hw);
+            auto values = get<std::vector<int64_t>>(h, "sign_values", hw);
+            size_t off = 0;
+            for (uint64_t w : widths) {
+                if (w == 0 || w % m.hadamard.block_size || off + w > values.size())
+                    fail(hw, "invalid sign width " + std::to_string(w));
+                auto& v = m.hadamard.sign[w];
+                v.reserve(w);
+                for (size_t i = 0; i < w; ++i) {
+                    const int64_t s = values[off + i];
+                    if (s != 1 && s != -1) fail(hw, "sign values must be +/-1");
+                    v.push_back(static_cast<int8_t>(s));
+                }
+                off += w;
+            }
+            if (off != values.size()) fail(hw, "sign_values length mismatch");
+        }
+        for (const auto& n : h.value("weight_names", json::array()))
+            m.hadamard.weight_names.insert(n.get<std::string>());
+        for (const auto& n : h.value("inverse_weight_names", json::array()))
+            m.hadamard.inverse_names.insert(n.get<std::string>());
+        m.hadamard.gdn_v_grouped = h.value("gdn_v_grouped", false);
+        m.hadamard.n_v = h.value("n_v", 0ull);
+        m.hadamard.n_k = h.value("n_k", 0ull);
+        if (m.hadamard.gdn_v_grouped && (m.hadamard.n_v == 0 || m.hadamard.n_k == 0 ||
+                                          m.hadamard.n_v % m.hadamard.n_k))
+            fail(hw, "gdn_v_grouped needs n_v a multiple of n_k (the ssm_out value/key head counts)");
+        if (!m.hadamard.block_size && (!m.hadamard.weight_names.empty() || !m.hadamard.inverse_names.empty()))
+            fail(hw, "weight_names / inverse_weight_names present without a block_size");
+    }
     if (m.has_moe) {
     const json& moe = lay["moe"];
     const std::string mw = lw + ".moe";

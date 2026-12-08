@@ -851,6 +851,9 @@ FAMILY_ALIASES = [
     ("all-minilm", "minilm"),
     ("minilm", "minilm"),
     ("gte", "gte"),
+    ("nanbeige4.2-3b-base", "llama3"),
+    ("nanbeige4.2-3b", "llama3"),
+    ("nanbeige4.2", "llama3"),
 ]
 
 # GGUF general.architecture -> runtime details.family, consulted when the repo
@@ -884,7 +887,9 @@ GGUF_ARCH_FAMILIES = {
     # Gemma 4's open kernels (OPEN-FAMILY-GEMMA4): the marker is the 12B's own arch.
     # The E2B / E4B also call themselves gemma4; nothing serves them yet, and
     # kernel linking fails closed rather than bind the wrong set.
-    "gemma4": "gemma4"}
+    "gemma4": "gemma4",
+    "nanbeige": "llama3",  # oflm dev register-alias
+}
 
 # HuggingFace config.json model_type -> runtime details.family, same role as
 # the GGUF map for repos whose names carry no family marker (chaotic finetune

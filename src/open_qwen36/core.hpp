@@ -684,6 +684,10 @@ private:
 void step_impl(int token, const float* x, bool want_logits, const int64_t* mpos,
                    const float* deepstack = nullptr, int n_deepstack = 0);
     void embedding_row(size_t token, float* out) const;
+    /// The rotated-basis un-fold over one embedding row (the inverse-basis token_embd of a
+    /// Bonsai-style model). No-op unless the manifest carries `hadamard` and names the
+    /// embedding; `out` is `hidden` floats.
+    void unfold_embedding(float* out) const;
     /// Write KV row `row`'s position record from (t, h, w) into every position table.
     void write_record(size_t row, const double pos[3]);
     double run(Kern& k, const std::vector<std::string>& args, int layer);

@@ -1550,6 +1550,83 @@ def install_design_contribution(contrib: Path, family: str, dry: bool, force: bo
     return result
 
 
+def consume_package(args: argparse.Namespace, add) -> int:
+    """Finish a family from a package (the build-new-family emit output, hand-filled).
+
+    The consume side of the family package. Two cases are consumed today:
+      * a rename (base != family, empty delta): register the arch as an alias, derive the
+        real spec through the base family's builder, and run build-new-spec;
+      * a same-family arithmetic delta (base == family + delta.extra): derive the spec and
+        merge the declared extras (the rotated basis, ...), no registration.
+
+    The new-architecture delta (delta.keys / overrides / new_tensors -> a new spec builder +
+    recipe) is the next step; the package schema already carries it.
+    """
+    fp = load_family_package()
+    pkg = fp.load(args.package)
+    if pkg.delta_keys() or pkg.delta_overrides() or pkg.delta_new_tensors():
+        raise StageError(
+            f"family package {pkg.family!r}: the key-map / override / new-tensor delta is not "
+            "consumed yet (a name-only rename and a same-family `delta.extra` are)")
+
+    reg = load_register_alias()
+    if pkg.base != pkg.family:
+        reg.register(pkg.base,
+                     model_types=[pkg.model_type] if pkg.model_type else [],
+                     arches=[pkg.architecture] if pkg.architecture else [],
+                     prefixes=list(pkg.name_prefixes),
+                     dry=args.dry_run)
+        verb = "would register" if args.dry_run else "registered"
+        print(f"-- family package ({pkg.family}): {verb} {pkg.architecture!r} as a "
+              f"name-only alias of {pkg.base!r}")
+
+    if not pkg.gguf_keys:
+        print(f"   (the package carries no gguf_keys; once the alias is registered, "
+              f"`oflm dev build-new-spec --repo <repo>` derives the spec)")
+        return 0
+
+    # The base builder reads the package's keys unchanged and derives the FULL spec (the
+    # generic candidate drops linear/conv); it also reads any prism.hadamard.* keys, so a
+    # rotated-basis model's extra is already there. delta.extra merges the package's own
+    # declaration on top.
+    proper = name_only_source(pkg.gguf_keys, pkg.base)
+    if proper is None:
+        print(f"   warn: {pkg.base}'s builder did not read the package's keys; the alias "
+              f"is registered but the spec must derive from the repo's GGUF",
+              file=sys.stderr)
+        return 0
+
+    extra = pkg.delta_extra()
+    if extra:
+        proper.setdefault("extra", {})
+        proper["extra"].update(extra)
+        print(f"   delta.extra: {', '.join(sorted(extra))}")
+    proper.setdefault("extra", {})["model"] = (
+        pkg.geometry.get("extra", {}).get("model")
+        or f"{pkg.family}-NPU2")
+    name = args.spec_name or spec_name_for(pkg.base, pkg.family, proper)
+    if args.dry_run:
+        print(f"   would promote spec {name} (from {pkg.base}'s builder) and run "
+              f"build-new-spec")
+        return 0
+
+    # Promote the spec and run the size pipeline, exactly as the name-only path in main.
+    p = Path(args.work or (ROOT / "build" / "new-family")) / "candidate-spec.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(proper, indent=2), encoding="utf-8")
+    derived = Derived(status="ok", path=p, data=proper, family=pkg.base,
+                      arch=pkg.architecture, output="")
+    promoted = promote_spec(derived, name, args.force)
+    print(f"   spec {display(promoted)} (from {pkg.base}'s builder)", flush=True)
+    py, env = prepare_environment(dry_run=False)
+    rc, _ = run([py, BUILD_SPEC, "--spec", name], env=env, check=False)
+    if rc != 0:
+        print(f"family package: build-new-spec --spec {name} failed (see above)",
+              file=sys.stderr)
+        return rc
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1557,6 +1634,10 @@ def main() -> int:
                     "optionally user/repo:QUANT; a URL or local dir is accepted too")
     ap.add_argument("--repo", dest="repo_opt", default="", help="same as the positional repo")
     ap.add_argument("--gguf", default="", help="derive from a local GGUF (gated/private repos)")
+    ap.add_argument("--package", default="",
+                    help="finish a family from a package (a <family>.json manifest, the "
+                         "build-new-family emit output, hand-filled): register the alias / "
+                         "install the recipe + designs, derive the spec and build")
     ap.add_argument("--design-contrib", default="",
                     help="a local dir with a dev-supplied new-family design contribution "
                          "(<family>.py, designs/...). This tool does all other port steps")
@@ -1623,6 +1704,12 @@ def main() -> int:
 
     repo = args.repo_opt or args.repo
     add = load_oflm_add()
+    if args.package:
+        # The family-package consumer: finish a family from a manifest (the emit
+        # output, hand-filled). A separate mode -- it takes a package, not a repo.
+        if repo or args.gguf:
+            ap.error("--package cannot be combined with a repo or --gguf")
+        return consume_package(args, add)
     if args.target:
         # The explicit name-only difference: register the named aliases up front.
         # With a repo this also makes the re-derive below resolve the new names;

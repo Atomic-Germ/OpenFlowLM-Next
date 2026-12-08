@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -295,6 +296,43 @@ struct RowGlobal {
     uint64_t switch_row = kSwitchNever;
 };
 
+/// The Prism/Bonsai rotated-basis convention (OPEN-ROTATED-BASIS): the GGUF stores the folded
+/// weights W_f = W*D*H (D the +/-1 signs, H the normalized block Hadamard). The engine un-folds
+/// at load time -- W = W_f*(H*D), per row w = D*(H*w_f) -- so both the fused decode kernel and
+/// the block-prefill GEMMs compute plain W @ x with no activation transform (the decode path has
+/// no host-side activation between projections). The manifest carries it as a top-level
+/// `hadamard` section (present on both the base and the gguf twin).
+struct HadamardDesc {
+    uint64_t block_size = 0;                       ///< the block width (1024); 0 = no rotated basis
+    std::map<uint64_t, std::vector<int8_t>> sign;  ///< input width -> the +/-1 sign vector (D)
+    std::set<std::string> weight_names;            ///< GGUF tensors stored folded (the projections + output)
+    std::set<std::string> inverse_names;           ///< GGUF tensors in the inverse basis (token_embd)
+    bool gdn_v_grouped = false;                    ///< the gated-delta ssm_out stores its value heads
+                                                   ///< in tiled [hd, nk, rep] order while the fold used
+                                                   ///< grouped [hd, rep, nk]; permute around the un-fold
+    uint64_t n_v = 0, n_k = 0;                     ///< the ssm_out value / key head counts for that perm
+
+    bool present() const { return block_size != 0; }
+    /// A tensor the loader must un-fold (either a folded projection or an inverse table -- the
+    /// per-row D*(H*w) un-fold is the same for both, see the plan). `n` is a GGUF tensor name.
+    /// The tied-output fallback: a model with a tied embedding has no `output.weight`; the
+    /// head reads `token_embd` (the inverse table), so a folded output head is that tensor.
+    bool is_folded(const std::string& n) const {
+        if (weight_names.count(n) || inverse_names.count(n)) return true;
+        return n == "output.weight" && inverse_names.count("token_embd.weight") != 0;
+    }
+    /// The sign vector for a projection of `width` inputs (nullptr = no sign flip, D = I).
+    const std::vector<int8_t>* sign_for(uint64_t width) const {
+        auto it = sign.find(width);
+        return it == sign.end() ? nullptr : &it->second;
+    }
+    /// Whether this tensor needs the gated-delta value-head permutation around the un-fold.
+    bool is_gdn_tiled(const std::string& gguf_name) const {
+        return gdn_v_grouped && n_v > 0 && n_k > 0 && n_v % n_k == 0 &&
+               gguf_name.find(".ssm_out.") != std::string::npos;
+    }
+};
+
 struct Manifest {
     int version = 0;
     std::string family, spec_hash, build_key;
@@ -324,6 +362,7 @@ struct Manifest {
     bool block_loop_preferred = false;
     stream_patch::MoeGeometry moe;
     stream_patch::AttnGeometry attn;
+    HadamardDesc hadamard;                    ///< the rotated-basis un-fold (absent = block_size 0)
     // the model and its programs
     std::vector<std::string> layers;         ///< per layer: a key of layer_types
     std::map<std::string, std::string> contexts;      ///< name -> relative path of final.xclbin
