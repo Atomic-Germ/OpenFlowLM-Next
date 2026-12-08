@@ -72,6 +72,27 @@ def test_gguf_metadata_gives_the_same_hyperparameters():
     assert got == ref
 
 
+def test_candidate_shared_expert_count_without_length_uses_routed_width():
+    """MiniCPM5-MoE names expert_shared_count=1 but no shared length.
+
+    The candidate must not read as a dense model (every MoE recipe refuses
+    that shape for the wrong reason): the shared expert runs at the routed
+    width, which is also what its config.json says."""
+    md = {
+        "general.architecture": "minicpm5_moe",
+        "minicpm5_moe.block_count": 28, "minicpm5_moe.embedding_length": 2048,
+        "minicpm5_moe.attention.head_count": 32, "minicpm5_moe.attention.head_count_kv": 2,
+        "minicpm5_moe.attention.key_length": 128, "minicpm5_moe.rope.dimension_count": 128,
+        "minicpm5_moe.rope.freq_base": 5000000.0, "minicpm5_moe.vocab_size": 130560,
+        "minicpm5_moe.feed_forward_length": 8192, "minicpm5_moe.expert_count": 160,
+        "minicpm5_moe.expert_used_count": 16, "minicpm5_moe.expert_feed_forward_length": 512,
+        "minicpm5_moe.expert_shared_count": 1, "minicpm5_moe.leading_dense_block_count": 1,
+    }
+    s = ModelSpec.from_gguf_candidate(md, "qwen36moe")
+    assert s.shared_expert_intermediate == 512
+    assert s.dense_lead == 1
+
+
 def test_unknown_family_names_the_key():
     with pytest.raises(SpecError, match="model_type 'mamba'"):
         ModelSpec.from_hf_config(dict(HF_QWEN36, model_type="mamba"))

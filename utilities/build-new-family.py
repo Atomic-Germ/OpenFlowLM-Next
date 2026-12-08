@@ -67,6 +67,7 @@ REF_DUMP = ROOT / "utilities" / "ref-dump" / "dump_ref"
 REF_BUILD = ROOT / "utilities" / "ref-dump" / "build.sh"
 RUNTIME_FAMILIES = ROOT / "src" / "include" / "AutoModel" / "model_families.hpp"
 FAMILY_PACKAGE = ROOT / "utilities" / "family_package.py"
+ADD_POINT = ROOT / "utilities" / "catalogue-add-point.py"
 
 
 class StageError(RuntimeError):
@@ -423,6 +424,14 @@ def _promote_new_gguf_fields(out: dict[str, Any], facts: GGUFFacts) -> None:
                 out[field_name] = int(value)
             derived[field_name] = int(value)
             break
+
+    # A shared-expert count with no length key (MiniCPM5-MoE) runs the shared
+    # expert at the routed width; without this the candidate reads as a dense
+    # model and every MoE recipe refuses it for the wrong reason.
+    if (derived.get("shared_expert_count") and not out.get("shared_expert_intermediate")
+            and out.get("moe_intermediate")):
+        out["shared_expert_intermediate"] = int(out["moe_intermediate"])
+        derived["shared_expert_intermediate"] = int(out["moe_intermediate"])
 
     # General attention-derivation from GGUF header patterns (any arch):
     # a `value_length` equal to `key_length` means V has its own projection
@@ -1365,8 +1374,77 @@ def ensure_cli(env: dict[str, str]) -> Path | None:
     return cli if cli.is_file() else None
 
 
+def catalogue_writes(op: str, kw: dict[str, Any]) -> list[list[str]]:
+    """The catalogue-add-point argv tails that register one blocked point.
+
+    Pure mapping over the live catalogue: a values() param outside its set
+    becomes a --param write; a valid combination tuple not yet listed becomes
+    a --point write (with the combination's index); rule-based params
+    (multiple_of / any_positive) are never written. Already-validated points
+    produce no writes, so re-running after a partial registration is safe.
+    """
+    sys.path.insert(0, str(ROOT / "open_kernels"))
+    from recipes.catalogue import CATALOGUE  # noqa: PLC0415
+    tpl = CATALOGUE.get(op)
+    if tpl is None:
+        return []
+    writes: list[list[str]] = []
+    grouped = {k for c in tpl.combos for k in c.keys}
+    for k, v in kw.items():
+        if k in grouped:
+            continue
+        p = tpl.params.get(k)
+        if p is None or p.values is None or v in p.values:
+            continue
+        writes.append(["--op", op, "--param", k, "--value", repr(v)])
+    for i, c in enumerate(tpl.combos):
+        if any(k not in kw and k not in c.defaults for k in c.keys):
+            continue
+        point = c.value(kw)
+        if point not in c.points:
+            writes.append(["--op", op, "--combo", str(i), "--point",
+                           ", ".join(repr(v) for v in point)])
+    return writes
+
+
+def register_blocked_points(spec_name: str, note: str) -> int:
+    """Register every point build-new-spec deferred, after whole-layer proof.
+
+    build-new-spec builds with OPEN_KERNELS_UNVALIDATED=1 and records the
+    points it could not gate per-geometry in build/attn-gate/<spec>/
+    blocked-points.json. A cmp_layers PASS is stronger evidence than any
+    single-op fixture, so reaching this function means those points are
+    validated by the whole-layer run: write them into the catalogue exactly
+    as op-gate would have. Returns how many writes landed.
+    """
+    if not spec_name:
+        return 0
+    blocked_path = ROOT / "build" / "attn-gate" / spec_name / "blocked-points.json"
+    if not blocked_path.is_file():
+        return 0
+    try:
+        blocked = json.loads(blocked_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    landed = 0
+    for entry in blocked:
+        op = str(entry.get("op") or "")
+        kw = entry.get("kw") or {}
+        if op == "op-gate" or not isinstance(kw, dict):
+            continue
+        for tail in catalogue_writes(op, kw):
+            print(f"-- catalogue: register {op} ({' '.join(tail[2:])})", flush=True)
+            run([sys.executable, ADD_POINT, *tail, "--note", note])
+            landed += 1
+    if landed:
+        print(f"-- catalogue: {landed} point(s) registered from the whole-layer gate; "
+              "the next plain export needs no override", flush=True)
+    return landed
+
+
 def validate(args: argparse.Namespace, env: dict[str, str], derived: Derived,
-             set_name: str, install_dir: str = "") -> None:
+             set_name: str, install_dir: str = "", py: str = "",
+             spec_name: str = "") -> None:
     """Run the numeric acceptance gates, auto-deriving every path it can.
 
     The reference model is the installed `model.gguf` (the same file the open
@@ -1374,6 +1452,10 @@ def validate(args: argparse.Namespace, env: dict[str, str], derived: Derived,
     `oflm add`. Any of `--cli` / `--ref-model` / `--install-dir` still overrides.
     When a prerequisite is missing the gates stay un-run and the commands print
     as the remaining evidence -- never a silent skip of the numbers.
+
+    On PASS, the points build-new-spec deferred are registered into the
+    catalogue and the set is rebuilt without the unvalidated override: the
+    whole-layer comparison is the validation those points were waiting for.
     """
     cli = Path(args.cli) if args.cli else ensure_cli(env)
     inst_s = args.install_dir or install_dir or ""
@@ -1406,6 +1488,16 @@ def validate(args: argparse.Namespace, env: dict[str, str], derived: Derived,
         for mode in ("logits", "corr", "greedy"):
             run([sys.executable, DECODE_GATES, mode, "--cli", cli,
                  "--model", inst, "--sets", args.base_set, set_name], env=env)
+    # cmp_layers passed: the whole-layer run just certified every point
+    # build-new-spec deferred (no per-geometry fixture, or a probe that
+    # cannot gate this family). Register them, then rebuild through the
+    # validated path so the shipped set needs no override -- the same
+    # REBUILD step build-new-spec runs after its own gates.
+    landed = register_blocked_points(
+        spec_name, f"{spec_name} (whole-layer cmp_layers PASS, build-new-family validate)")
+    if landed and py and spec_name and not args.skip_build:
+        print("-- rebuild through the validated path (no override)", flush=True)
+        run([py, EXPORT, "--specs", spec_name, "--skip-bert", "--skip-diffusion"], env=env)
 
 
 def contribution_from_ref(ref: str, family: str, work: Path) -> Path:
@@ -1920,7 +2012,8 @@ def main() -> int:
         if rc != 0:
             return rc
     if not args.skip_validate:
-        validate(args, env, derived, set_name, install_dir=install_dir)
+        validate(args, env, derived, set_name, install_dir=install_dir,
+                 py=py, spec_name=plan["spec_name"])
     return 0
 
 

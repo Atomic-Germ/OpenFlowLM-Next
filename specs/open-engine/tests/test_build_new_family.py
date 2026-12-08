@@ -72,7 +72,7 @@ def test_probe_classification_distinguishes_served_and_would_build():
 
 
 def test_an_existing_kernel_geometry_is_reported_as_served():
-    d = derived_from("qwen3-0.6b")
+    d = derived_from("qwen3-0.6b-gguf")
     plan = bf.build_plan(args_for("Qwen/Qwen3-0.6B"), "Qwen/Qwen3-0.6B", "", [],
                          d, {"status": "served", "detail": ""}, FakeAdd())
     assert plan["status"] == "served"
@@ -106,7 +106,7 @@ def test_gguf_url_honours_a_quant_request(monkeypatch):
 
 def test_a_geometry_match_with_an_unloadable_gguf_is_not_served():
     """Ternary PQ2_0 matched qwen35-4b but no quant installs: that is not 'served'."""
-    d = derived_from("qwen35-4b")
+    d = derived_from("qwen3.5-4b-gguf")
     plan = bf.build_plan(args_for("prism-ml/Ternary-Bonsai-2-4B-gguf"),
                          "prism-ml/Ternary-Bonsai-2-4B-gguf", "", [], d,
                          {"status": "error", "detail": "no compatible GGUF installs",
@@ -121,7 +121,7 @@ def test_a_geometry_match_with_an_unloadable_gguf_is_not_served():
 
 
 def test_a_clean_probe_still_reports_served():
-    d = derived_from("qwen35-4b")
+    d = derived_from("qwen3.5-4b-gguf")
     plan = bf.build_plan(args_for("org/Model"), "org/Model", "", [], d,
                          {"status": "served", "detail": ""}, FakeAdd())
     assert plan["status"] == "served"
@@ -138,7 +138,7 @@ def test_the_plan_uses_the_installer_chosen_gguf_not_a_repick():
     out = ("weights  : Q6_K/Qwen3-Coder-Next-Q6_K-00001-of-00003.gguf -> model.gguf (+2 shards) "
            "(GGUF-direct, q4_1 pools)\n")
     assert bf.installed_gguf_name(out) == "Q6_K/Qwen3-Coder-Next-Q6_K-00001-of-00003.gguf"
-    d = derived_from("qwen3-0.6b")
+    d = derived_from("qwen3-0.6b-gguf")
     plan = bf.build_plan(args_for("unsloth/Qwen3-Coder-Next-GGUF"),
                          "unsloth/Qwen3-Coder-Next-GGUF", "", [], d,
                          {"status": "would_build", "detail": "",
@@ -256,7 +256,7 @@ def test_promote_spec_refuses_to_clobber_a_different_geometry(tmp_path, monkeypa
 
 
 def test_dry_run_never_promotes_a_spec(tmp_path, monkeypatch):
-    d = derived_from("qwen3-0.6b")
+    d = derived_from("qwen3-0.6b-gguf")
     specs = tmp_path / "specs"
     specs.mkdir()
     monkeypatch.setattr(bf, "SPECS", specs)
@@ -273,3 +273,26 @@ def test_dry_run_never_promotes_a_spec(tmp_path, monkeypatch):
     plan = json.loads(out.read_text())
     assert plan["status"] == "served"
     assert list(specs.iterdir()) == []
+
+
+def test_catalogue_writes_register_only_unvalidated_values():
+    """A whole-layer PASS registers the deferred points, nothing already valid."""
+    # lm_head_q8: K is an enumerated param; vocab is a rule, never written.
+    writes = bf.catalogue_writes("lm_head_q8", {"K": 6144, "vocab": 130560})
+    assert writes == [["--op", "lm_head_q8", "--param", "K", "--value", "6144"]]
+    # an already-validated K produces no write.
+    assert bf.catalogue_writes("lm_head_q8", {"K": 2048, "vocab": 130560}) == []
+    # moe: ff/hidden are enumerated; experts/topk are parametric rules.
+    writes = bf.catalogue_writes("moe", {"ff": 640, "experts": 160, "topk": 16,
+                                         "shared_expert": True, "hidden": 2048,
+                                         "n_cores": 8})
+    assert writes == [["--op", "moe", "--param", "ff", "--value", "640"]]
+    # attn: the whole tuple is one combination write, rope_theta stays a rule.
+    writes = bf.catalogue_writes("attn", {
+        "head_dim": 128, "num_heads": 32, "num_kv_heads": 2, "rotary_dim": 128,
+        "rope_theta": 5000000.0, "qk_norm": False, "attn_gate": True,
+        "qk_norm_post_rope": False, "qkv_bias": False})
+    assert any("--point" in w for w in writes)
+    assert not any("--param" in w for w in writes)
+    # an unknown op writes nothing instead of raising.
+    assert bf.catalogue_writes("no_such_op", {"K": 1}) == []

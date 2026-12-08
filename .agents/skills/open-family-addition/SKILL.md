@@ -233,10 +233,17 @@ validated until `build-new-spec.py` runs its attn gate and the op gates, and
 the points enter `CATALOGUE`. The local tuple matching an already-validated
 point is **not** sufficient — the knob tuple is separate.
 
-An op with **no per-geometry fixture** (`router`, `moe`) is not a build wall:
-`op-gate.py` reports it as BLOCKED and `build-new-spec.py` carries on to the
-build, attention gate and registration, recording the points in
-`build/attn-gate/<spec>/blocked-points.json`. Those points are validated by the
-whole-layer path, which is the remaining gate before the size is supported. A
-fixture that EXISTS and FAILS is different — that stops the run, because it is
-a real shortfall rather than an absent gate.
+An op with **no per-geometry fixture** (`moe`, `gemv_q8`, `gemv_q4_prep_f32`,
+`deltanet`, or an attention tuple the probe cannot build) is not a build wall:
+`op-gate.py` reports it as BLOCKED (preserving op + kw) and `build-new-spec.py`
+carries on to the override build, attention gate and registration, recording
+the points in `build/attn-gate/<spec>/blocked-points.json`. A fixture that
+exists but fails is deferred the same way in the `build-new-spec` run — the
+record says which. The points are then certified by the whole layer:
+`build-new-family`'s `validate()` runs `cmp_layers` against llama.cpp and, on
+PASS, registers every deferred point into `recipes/catalogue.py` and rebuilds
+the set through the validated path (no override). A catalogue wall that
+survives that is a mathematical wall (the layer computes the wrong thing); a
+wall before it is policy, and the tools above are how it comes down. `lm_head_q8`
+has its own fixture gate (`gate_lm_head_q8`, any K via `--k`) since 2026 — do
+not route it to the whole-layer path by habit.

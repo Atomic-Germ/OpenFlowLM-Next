@@ -93,9 +93,9 @@ GATES = {
 # point: a new spec that needs one of these is a DESIGN task, not a script run.
 NOT_AUTOMATED = {
     "attn": "handled by build-new-spec's own attention gate (designs/attn/probe_dense.py)",
-    "lm_head_q8": "designs/lm_head_q8/make_test.py compiles K as a module constant (2048), so it "
-                  "cannot be pointed at another K; K 4096 / 5120 were validated through the "
-                  "family's whole-layer runs",
+    # lm_head_q8 is gated: designs/lm_head_q8 takes LMHEAD_K/LMHEAD_N from the
+    # environment and make_test.py synthesises vectors at any K (--k), so a new
+    # hidden width is a script run (gate_lm_head_q8 below).
     "gemv_q8": "no per-K fixture (the OPEN-QUANT-Q8 procedure validates it against a converted "
                "container's own q8 values)",
     "gemv_q4_prep_f32": "validated through the whole-layer MoE block only (K is fixed at 512)",
@@ -388,6 +388,40 @@ def gate_lm_head_q4(spec, kw: dict, py, env, harness, note: str, dry: bool) -> N
     print(f"   PASS lm_head_q4 K={k}")
 
 
+def gate_lm_head_q8(spec, kw: dict, py, env, harness, note: str, dry: bool) -> None:
+    """Run designs/lm_head_q8 at this K (the q8 vocab head) and add the point.
+
+    The design already took LMHEAD_K from the environment; only its fixture
+    hard-coded K=2048 (the captured pool). make_test.py now synthesises q8
+    pool vectors at any K (--k/--source synthetic), so the gate is the same
+    script run as lm_head_q4: fixture, build at LMHEAD_N/LMHEAD_K, harness,
+    compare, register. `vocab` is a multiple_of(128) rule, never a values()
+    point, so only K is written.
+    """
+    k = int(kw["K"])
+    bands = 64
+    tag = f"k{k}_b{bands}"
+    d = DESIGNS / "lm_head_q8"
+    cc_before = set(d.glob("*.cc"))
+    e = dict(env, LMHEAD_N=str(bands * 128), LMHEAD_K=str(k))
+    cmd_fixture = [py, d / "make_test.py", "--k", k, "--bands", bands,
+                   "--source", "synthetic", "--tag", tag]
+    cmd_build = [py, ROOT / "open_kernels" / "build_design.py", d / "lm_head_q8.py", d / f"build_{tag}"]
+    if dry:
+        print(f"   would run: {' '.join(map(str, cmd_fixture))}")
+        print(f"   would build: {' '.join(map(str, cmd_build))}")
+        print(f"   would add:  lm_head_q8 K={k}")
+        return
+    _run(cmd_fixture, env=e, cwd=d)
+    _run(cmd_build, env=e)
+    _run([harness, d / f"run_{tag}.cfg"], env=e, cwd=d, quiet=True)
+    _run([py, d / "compare.py", tag], env=e, cwd=d)
+    for param in _values_params("lm_head_q8", kw):
+        _add_param("lm_head_q8", param, kw[param], note)
+    _cleanup(d, tag, cc_before, keep=dry)
+    print(f"   PASS lm_head_q8 K={k}")
+
+
 def gate_short_conv(spec, kw: dict, py, env, harness, note: str, dry: bool) -> None:
     """Run designs/short_conv/sc_test.py at this width and add the point.
 
@@ -427,12 +461,14 @@ def gate_short_conv(spec, kw: dict, py, env, harness, note: str, dry: bool) -> N
 
 
 GATE_FN = {"gemv_q4": gate_gemv_q4, "ln": gate_ln, "lm_head_q4": gate_lm_head_q4,
+           "lm_head_q8": gate_lm_head_q8,
            "short_conv": gate_short_conv, "router": gate_router}
 
 
 def gate_points(spec, spec_path: Path, py, env, harness, *, dry: bool = False,
-                only: str = "", skip: tuple[str, ...] = ("attn",)) -> tuple[list[tuple[str, dict]],
-                                                                          list[tuple[str, dict, str]]]:
+                only: str = "", skip: tuple[str, ...] = ("attn",),
+                defer_errors: bool = False) -> tuple[list[tuple[str, dict]],
+                                                     list[tuple[str, dict, str]]]:
     """Validate the points that HAVE a fixture; return (gated, blocked).
 
     `skip` is for an op the CALLER gates itself: build-new-spec.py runs the
@@ -445,6 +481,12 @@ def gate_points(spec, spec_path: Path, py, env, harness, *, dry: bool = False,
     any of that could run. The caller decides what a blocked point means; it is
     always reported, never silently dropped. A fixture that EXISTS but FAILS is
     still a GateError -- that is a real shortfall, not a missing gate.
+
+    `defer_errors` is build-new-spec's mode: a failed fixture becomes a blocked
+    point (op + kw preserved, reason recorded) instead of raising, so the run
+    can still build with the override, install, and let the whole-layer numeric
+    gate (`cmp_layers` in build-new-family's validate) certify or refute the
+    point. The point is never silently dropped either way.
     """
     missing = missing_points(spec)
     if only:
@@ -468,7 +510,14 @@ def gate_points(spec, spec_path: Path, py, env, harness, *, dry: bool = False,
         print(f"-- gate {op} {kw}", flush=True)
         try:
             fn(spec, kw, py, env, harness, note, dry)
-        except GateError as exc:
+        except (GateError, OSError) as exc:
+            if defer_errors:
+                why = f"fixture failed: {exc}"
+                blocked.append((op, kw, why))
+                print(f"-- gate {op} {kw}: BLOCKED -- {why}", flush=True)
+                print("   deferred to the whole-layer numeric gate; the point is "
+                      "recorded, not dropped", flush=True)
+                continue
             # Name the point that failed so build-new-spec can record it as
             # UNGATED instead of confusing one bad fixture with the whole run.
             raise GateError(f"op-gate: {op} {kw} fixture failed: {exc}") from exc

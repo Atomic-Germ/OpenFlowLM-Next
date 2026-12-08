@@ -167,10 +167,15 @@ oflm dev op-gate --spec qwen3-8b --dry-run
 
 Runs the per-geometry fixture for each missing catalogue point and, on a PASS,
 writes the point into `recipes/catalogue.py`. The ops with a fixture today are
-`gemv_q4`, `short_conv`, `ln`, `lm_head_q4`, and `router`. Ops without one
-(`attn`, `moe`, `lm_head_q8`, `gemv_q8`, `gemv_q4_prep_f32`, `deltanet`) are
-reported as **BLOCKED**, never silently skipped. `build-new-spec` calls this
-automatically; run it standalone when a single off-grid width fails.
+`gemv_q4`, `short_conv`, `ln`, `lm_head_q4`, `lm_head_q8`, and `router`. Ops
+without one (`attn` on a family the probe cannot build, `moe`, `gemv_q8`,
+`gemv_q4_prep_f32`, `deltanet`) are reported as **BLOCKED** with their exact
+point recorded in `build/attn-gate/<spec>/blocked-points.json` — never silently
+skipped, and never a wall: `build-new-spec` builds with the override anyway,
+and `build-new-family`'s whole-layer numeric gate (`cmp_layers`) registers the
+deferred points and rebuilds through the validated path when it passes.
+`build-new-spec` calls this automatically; run it standalone when a single
+off-grid width fails.
 
 ### `oflm dev probe-sizes` — probe geometry gaps
 

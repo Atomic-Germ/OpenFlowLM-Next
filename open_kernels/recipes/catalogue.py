@@ -289,7 +289,7 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                   "the structural geometry and stay per-value. The whole-layer MoE block is still the "
                   "numeric acceptance."),
     Template("lm_head_q8", "designs/lm_head_q8/lm_head_q8.h",
-             {"K": values(1024, 2048, 2560, 4096, 5120), "vocab": multiple_of(128)},
+             {"K": values(1024, 2048, 2560, 4096, 5120, 3072), "vocab": multiple_of(128)},  # verify lm_head_q8 gate K=3072
              note="K is LMHEAD_K, a compile-time knob of the kernel and of the pool's supertile "
                   "order (pack.py lmhead_q8 reads it as in_dim); 2560 entered with OPEN-FAMILY-QWEN35, "
                   "then 4096 (the 9B) and 1024 (the 0.8B) with the rest of that family, 5120 with "

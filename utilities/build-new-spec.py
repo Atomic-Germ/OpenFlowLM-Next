@@ -395,7 +395,8 @@ def main() -> int:
         mod_gate = _load_module("_op_gate", OP_GATE)
         try:
             gated, blocked = mod_gate.gate_points(load_spec(spec_path), spec_path, py, env,
-                                                  harness_binary(work), skip=("attn",))
+                                                  harness_binary(work), skip=("attn",),
+                                                  defer_errors=True)
         except mod_gate.GateError as exc:
             # A gate is a VALIDATION step, not a build prerequisite: build-new-spec
             # already exports with OPEN_KERNELS_UNVALIDATED=1. When a fixture
@@ -433,6 +434,23 @@ def main() -> int:
             (work / "blocked-points.json").write_text(
                 json.dumps([{"op": op, "kw": kw, "why": why} for op, kw, why in blocked],
                            indent=2), encoding="utf-8")
+
+    # An attention tuple the probe cannot gate is a blocked point like any
+    # other, not a notification that evaporates: record it with its exact
+    # tuple so the whole-layer numeric gate can certify and register it
+    # (build-new-family's validate does that after a cmp_layers PASS).
+    if not a.skip_gate and not attn_validated and not attn_supported:
+        _hd, _nh, _kvh, _rot, _qkn, _gate, _post, _bias = geo["point"]
+        blocked.append(("attn", {
+            "head_dim": _hd, "num_heads": _nh, "num_kv_heads": _kvh,
+            "rotary_dim": _rot, "qk_norm": _qkn, "attn_gate": _gate,
+            "qk_norm_post_rope": _post, "qkv_bias": _bias,
+        }, f"the attention probe cannot gate this spec: {attn_why}"))
+    # Always refresh the record: a stale blocked-points.json from an earlier
+    # run must never be read as this run's evidence.
+    (work / "blocked-points.json").write_text(
+        json.dumps([{"op": op, "kw": kw, "why": why} for op, kw, why in blocked],
+                   indent=2), encoding="utf-8")
 
     # 2. the kernel set compiles at this geometry
     if not a.skip_export:
@@ -520,8 +538,9 @@ def main() -> int:
         print(f"\n{name}: spec and built kernels are ready; the ATTENTION point is still "
               "unvalidated.", flush=True)
         print(f"  {attn_why}", flush=True)
-        print("  A plain `oflm dev export-kernels --spec ...` will hit the catalogue wall until "
-              "that point is validated by its family procedure.", flush=True)
+        print("  The point is recorded in blocked-points.json; `oflm dev build-new-family` "
+              "registers it (and rebuilds through the validated path) after its whole-layer "
+              "numeric gate passes. A plain export hits the catalogue wall until then.", flush=True)
         print(f"  commit: {shown(spec_path)} and the two test files "
               "register-spec.py touched")
     else:

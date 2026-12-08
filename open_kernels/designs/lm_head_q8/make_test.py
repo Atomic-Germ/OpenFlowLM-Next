@@ -26,9 +26,14 @@ from gguf_pool import (CH_Q8 as CH_GGUF, dequant_pool_lmhead as gg_dequant,  # n
                        pack_q8_pool_lmhead as gg_pack, random_q8_0_blocks as gg_random)  # noqa: E402
 CH = 8704
 K = 2048
-PER_BAND = 32
 BAND_ROWS = 128
 N_ALL = 248320
+
+
+def per_band(k: int) -> int:
+    """Pool chunks per 128-row band at hidden width K: 4 row quarters per
+    256-wide k-tile (lm_head_q8.py's PER_BAND)."""
+    return 4 * (k // 256)
 
 
 def dequant_chunks(b: np.ndarray) -> np.ndarray:
@@ -41,13 +46,14 @@ def dequant_chunks(b: np.ndarray) -> np.ndarray:
     return w * dd
 
 
-def reference(w_bytes: np.ndarray, x: np.ndarray, n: int, batch: int = 2048) -> np.ndarray:
+def reference(w_bytes: np.ndarray, x: np.ndarray, n: int, batch: int = 2048,
+              per_band: int = 32) -> np.ndarray:
     nch = len(w_bytes) // CH
     chunks = w_bytes[: nch * CH].reshape(nch, CH)
     y = np.zeros(n, np.float64)
     xf = x.astype(np.float64)
     c = np.arange(nch)
-    band, ci = np.divmod(c, PER_BAND)
+    band, ci = np.divmod(c, per_band)
     rows0 = BAND_ROWS * band + 32 * (ci % 4)
     cols0 = 256 * (ci // 4)
     for lo in range(0, nch, batch):
@@ -93,18 +99,32 @@ def main() -> int:
                     help="gguf: synthetic Q8_0 blocks -> f32-scale supertile chunks "
                          "(build with LMHEAD_SCALES_F32=1; CH=9216). synthetic: the same "
                          "Q8_0 blocks in the q4nx supertile layout (bf16 scales, CH=8704)")
+    ap.add_argument("--k", type=int, default=None,
+                    help="hidden width K (default: LMHEAD_K env or 2048). The captured "
+                         "pool is K=2048 only; other widths need --source synthetic|gguf")
+    ap.add_argument("--tag", default="",
+                    help="output/build tag override (default: derived from bands/source). "
+                         "Gates that validate several K values must name each build")
     a = ap.parse_args()
+    k = a.k or int(os.environ.get("LMHEAD_K", K))
+    if k % 256:
+        sys.exit(f"make_test: K={k} is not a whole number of 256-wide k-tiles")
+    if a.source == "captured" and k != K:
+        sys.exit(f"make_test: the captured pool is K={K}; K={k} needs --source synthetic|gguf")
+    pb = per_band(k)
     bands = a.bands or N_ALL // BAND_ROWS
     n = bands * BAND_ROWS
     ch = CH_GGUF if a.source == "gguf" else CH
-    nbytes = bands * PER_BAND * ch
-    tag = "full" if not a.bands else f"b{bands}"
+    nbytes = bands * pb * ch
+    tag = a.tag or ("full" if not a.bands else f"b{bands}")
     if a.source == "gguf":
-        tag += "_gguf"
-        w = gg_pack(gg_random(n, K, np.random.default_rng(0)))[:nbytes]
+        if not a.tag:
+            tag += "_gguf"
+        w = gg_pack(gg_random(n, k, np.random.default_rng(0)))[:nbytes]
     elif a.source == "synthetic":
-        tag += "_syn"
-        w = q4nx_pack_synthetic(n, K)[:nbytes]
+        if not a.tag:
+            tag += "_syn"
+        w = q4nx_pack_synthetic(n, k)[:nbytes]
     else:
         pool = Path(os.environ["LMHEAD_POOL"]) if os.environ.get("LMHEAD_POOL") else FX.caps("m0d/000127.bo")
         with pool.open("rb") as f:
@@ -112,21 +132,20 @@ def main() -> int:
     assert len(w) == nbytes
 
     if a.x == "ones":
-        x = np.ones(K, np.float32).astype(bfloat16)
+        x = np.ones(k, np.float32).astype(bfloat16)
     elif a.x.startswith("onehot"):
-        x = np.zeros(K, np.float32)
+        x = np.zeros(k, np.float32)
         x[int(a.x.split(":")[1])] = 1.0
         x = x.astype(bfloat16)
     elif a.x.startswith("act:"):
-        x = np.fromfile(a.x[4:], np.uint16)[:K].view(bfloat16)
+        x = np.fromfile(a.x[4:], np.uint16)[:k].view(bfloat16)
     else:
-        x = np.random.default_rng(0).standard_normal(K).astype(np.float32).astype(bfloat16)
+        x = np.random.default_rng(0).standard_normal(k).astype(np.float32).astype(bfloat16)
 
     if a.source == "gguf":
-        ref = ((gg_dequant(w, n, K, bfloat16) @ x.astype(np.float32)).astype(np.float32)
-               if a.source == "gguf" else reference(w, x, n))
+        ref = (gg_dequant(w, n, k, bfloat16) @ x.astype(np.float32)).astype(np.float32)
     else:
-        ref = reference(w, x, n)
+        ref = reference(w, x, n, per_band=pb)
     (HERE / f"w_{tag}.bin").write_bytes(w.tobytes())
     (HERE / f"x_{tag}.bin").write_bytes(x.tobytes())
     (HERE / f"ref_{tag}.bin").write_bytes(ref.tobytes())
@@ -146,7 +165,7 @@ def main() -> int:
     ])
     (HERE / f"run_{tag}.cfg").write_text(cfg, newline="\n")
     print(f"{tag}: N={n} bands={bands} w={nbytes} B ref absmax={np.abs(ref).max():.4g} ref[:4]={ref[:4]}")
-    print(f"build: LMHEAD_N={n} python build_design.py designs/lm_head_q8/lm_head_q8.py designs/lm_head_q8/build_{tag}")
+    print(f"build: LMHEAD_N={n} LMHEAD_K={k} python build_design.py designs/lm_head_q8/lm_head_q8.py designs/lm_head_q8/build_{tag}")
     print(f"run:   open-qwen-npu npu designs/lm_head_q8/run_{tag}.cfg ; python compare.py {tag}")
     return 0
 

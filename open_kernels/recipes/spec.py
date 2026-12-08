@@ -534,11 +534,16 @@ class ModelSpec:
             # uses shared_expert_feed_forward_length. Read both spellings --
             # a candidate spec that drops the shared expert makes every MoE
             # recipe refuse the shape as "a dense model", hiding the real fact
-            # the GGUF header already names.
+            # the GGUF header already names. A header that names only the
+            # shared-expert COUNT (MiniCPM5-MoE: expert_shared_count=1, no
+            # length key) runs each shared expert at the routed width.
             shared_expert_intermediate=(first("expert_shared_feed_forward_length")
                                         or first("shared_expert_feed_forward_length")
                                         or first("expert_shared_intermediate")
-                                        or first("shared_expert_intermediate")),
+                                        or first("shared_expert_intermediate")
+                                        or (first("expert_feed_forward_length")
+                                            if (first("expert_shared_count")
+                                                or first("shared_expert_count")) else 0)),
             # Some MoEs open with dense (non-expert) layers (flint, DeepSeek
             # V2/V3). The header names the count; without it the recipe sees
             # all-MoE layers and refuses the shape.
