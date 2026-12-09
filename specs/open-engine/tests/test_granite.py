@@ -1,4 +1,4 @@
-# Traces: OPEN-SPEC-DERIVE, OPEN-FAMILY-GRANITE, OPEN-DECODE-STREAM, OPEN-DECODE-ONE-CONTEXT-DENSE (canonical spec: specs/open-engine/spec.md)
+# Traces: OPEN-SPEC-DERIVE, OPEN-FAMILY-GRANITE, OPEN-GGUF-GRANITE-FOLD, OPEN-DECODE-STREAM, OPEN-DECODE-ONE-CONTEXT-DENSE (canonical spec: specs/open-engine/spec.md)
 """IBM Granite 4.2 3B on the dense recipe: spec derivation (HF and GGUF), the
 four scalar multipliers and why the recipe may ignore them, the 3B's layout
 (head_dim 64 at hidden 2560 -- the point every shipped design refused), and the
@@ -8,13 +8,11 @@ from __future__ import annotations
 import dataclasses
 
 import numpy as np
-import dataclasses
-
 import pytest
 
 from recipes import dense as DR
 from recipes.manifest import manifest
-from recipes.spec import DENSE, ModelSpec, SpecError
+from recipes.spec import DENSE, ModelSpec, SpecError, granite_gguf_folds
 
 # The FOLDED container's config.json (vegahyo/Granite-4.2-3B-NPU2). q4nx-build
 # folds Granite's four multipliers into the weights, so attention_multiplier
@@ -25,10 +23,6 @@ HF_GRANITE_42_3B = {
     "num_attention_heads": 40, "num_key_value_heads": 8, "head_dim": 64, "rms_norm_eps": 1e-05,
     "rope_theta": 10000000.0, "vocab_size": 100352, "tie_word_embeddings": False, "rope_scaling": None,
     "attention_multiplier": 0.125, "embedding_multiplier": 1.0, "residual_multiplier": 1.0,
-    # what q4nx-build records beside a folded container: the value BEFORE the fold.
-    # Without it the spec cannot know how to scale a raw GGUF's q_proj, so the set
-    # would serve the container and not the GGUF.
-    "q4nx_folded_multipliers": {"attention_multiplier": 0.015625},
     "logits_scaling": 1.0,
 }
 GGUF_GRANITE_42_3B = {
@@ -54,25 +48,41 @@ def test_spec_from_hf_and_gguf_agree():
     assert da == db
 
 
-def test_an_unfolded_attention_multiplier_is_folded_at_pack_time():
-    """attn.h hard-codes 1/sqrt(HD), so a FOLDED container runs as-is and an
-    UNFOLDED model (a raw GGUF: llama.cpp does not fold) is folded by the PACKER:
-    the spec records the original multiplier and the plan puts `fold` on the q_proj
-    op, which only the GGUF reader applies. Refusing instead would have kept every
-    Granite GGUF off the engine for no reason.
+# granite-4.2-3b-Q4_1.gguf's own metadata: the GGUF is unfolded.
+GGUF_GRANITE_42_3B_RAW = dict(GGUF_GRANITE_42_3B, **{"granite.attention.scale": 0.015625})
 
-    The other three multipliers still have no fold path, so they stay refused."""
-    from recipes import dense as D
-    unfolded = ModelSpec.from_hf_config(dict(HF_GRANITE_42_3B, attention_multiplier=0.015625))
-    assert unfolded.extra["granite_attention_multiplier"] == 0.015625
-    plan = D.pack_plan(unfolded)
-    one = plan.get("one") or plan["layer_types"]["dense"]
-    q = next(o for o in one["pool"] if "q_proj" in o["tensor"])
-    assert q.get("fold") in (None, 0.125), q          # only on the GGUF-reading op
-    gguf_plan = D.pack_plan(dataclasses.replace(unfolded, quant="q4_1_f32"))
-    gone = gguf_plan.get("one") or gguf_plan["layer_types"]["dense"]
-    qg = next(o for o in gone["pool"] if "q_proj" in o["tensor"])
-    assert qg["op"] == "std_perm_gguf" and qg["fold"] == 0.125
+
+def test_an_unfolded_gguf_derives_the_folded_spec():
+    """OPEN-GGUF-GRANITE-FOLD: the engine folds the GGUF's multipliers at load, so the raw GGUF
+    derives the same spec (and finds the same kernel set) as the folded one."""
+    assert ModelSpec.from_gguf_metadata(GGUF_GRANITE_42_3B_RAW).spec_hash() == \
+        ModelSpec.from_gguf_metadata(GGUF_GRANITE_42_3B).spec_hash()
+
+
+def test_the_gguf_folds_are_pinned():
+    """OPEN-GGUF-GRANITE-FOLD: 4.2-3b folds q_proj by exactly 0.015625 * sqrt(64) = 0.125 and nothing else."""
+    assert granite_gguf_folds(GGUF_GRANITE_42_3B_RAW) == {"attn_q.weight": 0.125}
+    assert granite_gguf_folds(GGUF_GRANITE_42_3B) == {}
+    every = {"granite.attention.scale": 0.25, "granite.embedding_scale": 4.0, "granite.residual_scale": 0.5,
+             "granite.logit_scale": 2.0}
+    assert granite_gguf_folds(dict(GGUF_GRANITE_42_3B, **every)) == {
+        "attn_q.weight": 2.0, "attn_output.weight": 0.5, "ffn_down.weight": 0.5, "token_embd.weight": 4.0,
+        "output.weight": 0.5}
+
+
+@pytest.mark.parametrize("key, value", [("granite.attention.scale", 0.02), ("granite.residual_scale", 0.3),
+                                        ("granite.logit_scale", 3.0), ("granite.embedding_scale", -1.0)])
+def test_a_gguf_fold_that_is_not_a_power_of_two_is_refused(key, value):
+    with pytest.raises(SpecError, match="power-of-two"):
+        ModelSpec.from_gguf_metadata(dict(GGUF_GRANITE_42_3B_RAW, **{key: value}))
+
+
+def test_unfolded_multipliers_are_refused_by_name():
+    """The whole reason Granite fits: attn.h hard-codes 1/sqrt(HD), so the
+    recipe accepts a FOLDED container and must refuse an unfolded one loudly
+    rather than run it and return plausible garbage."""
+    with pytest.raises(SpecError, match=r"attention_multiplier 0\.015625 != head_dim\*\*-0\.5"):
+        ModelSpec.from_hf_config(dict(HF_GRANITE_42_3B, attention_multiplier=0.015625))
     for name in ("embedding_multiplier", "residual_multiplier", "logits_scaling"):
         with pytest.raises(SpecError, match=f"{name} 2.0 != 1.0"):
             ModelSpec.from_hf_config(dict(HF_GRANITE_42_3B, **{name: 2.0}))
@@ -118,6 +128,13 @@ def test_the_3b_is_inside_every_validated_set():
     DR.recipe(ModelSpec.from_hf_config(HF_GRANITE_42_3B))
 
 
+def test_3b_attention_compile_flags():
+    spec = ModelSpec.from_hf_config(HF_GRANITE_42_3B)
+    flags = DR.attn_flags(DR.geometry(spec))
+    assert "-DATTN_NH=40" in flags
+    assert "-DATTN_ROT=64" in flags
+
+
 def test_3b_layout_and_manifest():
     spec = ModelSpec.from_hf_config(HF_GRANITE_42_3B)
     R = DR.recipe(spec)
@@ -135,9 +152,8 @@ def test_3b_layout_and_manifest():
     assert m["family"] == "granite" and len(m["layout"]["rope_inv_freq"]) == 32
     chk = m["hf_config_check"]
     assert chk["head_dim"] == 64 and chk["intermediate_size"] == 8192
-    # Both spellings are accepted at LOAD: this set serves a folded container AND a
-    # raw (unfolded) GGUF, whose q_proj the packer scales by the plan's `fold`.
-    assert chk["attention_multiplier"] == [0.125, 0.015625]
+    # The engine refuses an unfolded container at LOAD too, not just here.
+    assert chk["attention_multiplier"] == 0.125
     consts = m["layer_types"][DENSE]["pack"]["consts"]
     assert [o["tensor"].split(".")[-2] for o in consts] == ["input_layernorm", "post_attention_layernorm"]
     assert m["builds"]["dx"]["build_dir"] == "dense/build_granite_h2560"
@@ -161,7 +177,7 @@ def test_one_context_tail(monkeypatch):
     assert prog["kernels"]["dxh"] == {"context": "dx", "insts": "dxh/insts.bin", "build": "dxh"}
     assert prog["tail"] == [{"op": "run", "kernel": "dxh", "args": ["lmpool", "xres", "normw", "logits", "hn", "zero"]}]
     assert prog["globals"]["hn"] == 8192                       # the head's x fill reads two whole 4 KB elements
-    assert [s["kernel"] for s in manifest(spec)["gguf"]["tail"]] == ["ln", "lm"]
+    assert [s["kernel"] for s in prog["gguf"]["tail"]] == ["ln", "lm"]
     assert DR.builds(spec)["dxh"] == {"design": "dense/dx.py", "build_dir": "dense/build_granite_h2560_head",
                                       "env": {"DX_HEAD": "1"}}
     monkeypatch.setenv("DX_ONECTX", "0")
@@ -186,3 +202,18 @@ def test_rope_is_the_plain_unscaled_table():
     got = np.array(s.rope_inv_freq())
     assert got.shape == (32,)
     assert np.allclose(got, 1e7 ** (-np.arange(32) / 32))
+
+
+def test_a_gguf_dirs_unfolded_config_derives_the_folded_spec(tmp_path):
+    """OPEN-GGUF-GRANITE-FOLD: a GGUF model dir carries IBM's unfolded config.json; the engine folds at load."""
+    import json
+    import struct
+    from recipes.load import spec_from_model_dir
+    raw = dict(HF_GRANITE_42_3B, attention_multiplier=0.015625)
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    (tmp_path / "model.gguf").write_bytes(struct.pack("<4sIQQ", b"GGUF", 3, 0, 0))
+    folded = ModelSpec.from_hf_config(HF_GRANITE_42_3B)
+    assert spec_from_model_dir(tmp_path).spec_hash() == folded.spec_hash()
+    (tmp_path / "model.gguf").unlink()
+    with pytest.raises(SpecError, match="UNFOLDED"):
+        spec_from_model_dir(tmp_path)

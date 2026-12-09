@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "bert_elf.hpp"
 #include "xrt/experimental/xrt_ext.h"
 #include "xrt/xrt_bo.h"
 #include "xrt/xrt_device.h"
@@ -186,16 +187,24 @@ struct Design::Impl {
   // so several lanes charge these concurrently. One small lock, held for a
   // couple of additions -- measured cost is below the noise of a 5 ms
   // dispatch, and the alternative (atomic<double>) is C++20.
+  std::shared_ptr<ElfContext> elf;        // set: streams are kernels of one full ELF
+  std::vector<xrt::ext::kernel *> elf_kernels;  // per instruction slot
+
+  xrt::bo new_bo(const xrt::device &dev, size_t bytes, size_t arg) {
+    if (elf) return elf->buffer(bytes);
+    return make_data_bo(dev, kernel, bytes, kernel.group_id(static_cast<int>(3 + arg)));
+  }
+
   std::mutex stat_mu;
   int inflight = 0;         // dispatches submitted and not yet reaped
   double occupied_since = 0.0;
 
   // Every access goes through here, so host_ptr/sync/dispatch can never
   // disagree about which buffer is live.
-  xrt::bo &live(size_t i) {
-    size_t s = active.at(i);
+  xrt::bo &slot(size_t i, size_t s) {
     return s == 0 ? bos.at(i) : alt.at(i).at(s - 1);
   }
+  xrt::bo &live(size_t i) { return slot(i, active.at(i)); }
 };
 
 Design::Design(Device &dev, const std::string &dir)
@@ -213,6 +222,8 @@ Design::Design(Device &dev, const std::string &dir)
   info_.N = json_int(js, "N", 0);
   info_.seq = json_int(js, "seq", 0);
   info_.b_layout_hash = json_str(js, "b_layout_hash", "");
+  info_.bert_gate = json_str(js, "bert_gate", "");
+  info_.bert_attention_head_major = json_bool(js, "bert_attention_head_major", false);
 
   // See DesignInfo::c_elem_bytes. Anything other than the two known spellings
   // is a refusal, not a fallback: an unrecognised dtype means this binary is
@@ -292,6 +303,19 @@ Design::Design(Device &dev, const std::string &dir)
   output_index_ = info_.buffer_bytes.size() - 1;   // output is always last
 
   auto &d = *dev.impl();
+  if ((impl_->elf = full_elf())) {
+    const auto tiers = json_size_array(js, "tiers");
+    if (tiers.empty()) throw std::runtime_error(dir + ": design.json has no tiers for the full ELF");
+    size_t top = 0;
+    for (auto t : tiers) top = t > top ? t : top;
+    impl_->elf_kernels.push_back(&impl_->elf->kernel("gemm:qkv_b" + std::to_string(top)));
+    for (size_t i = 0; i < info_.buffer_bytes.size(); ++i)
+      impl_->bos.push_back(impl_->elf->buffer(info_.buffer_bytes[i]));
+    impl_->alt.resize(info_.buffer_bytes.size());
+    impl_->active.assign(info_.buffer_bytes.size(), 0);
+    dev_ = &dev;
+    return;
+  }
   auto xclbin = xrt::xclbin(dir + "/final.xclbin");
   auto uuid = d.device.register_xclbin(xclbin);
   impl_->ctx = xrt::hw_context(d.device, uuid);
@@ -368,6 +392,13 @@ Design::Design(Device &dev, const std::string &xclbin_path,
 Design::~Design() = default;
 
 size_t Design::load_instr(const std::string &path) {
+  if (impl_->elf) {
+    auto name = path.substr(path.find_last_of("/\\") + 1);
+    if (name.rfind("insts_", 0) != 0 || name.size() < 11 || name.substr(name.size() - 4) != ".bin")
+      throw std::runtime_error(path + ": not an insts_<stream>.bin file");
+    impl_->elf_kernels.push_back(&impl_->elf->kernel("gemm:" + name.substr(6, name.size() - 10)));
+    return impl_->elf_kernels.size() - 1;
+  }
   auto &d = *dev_->impl();
   auto instr = read_file(path);
   xrt::bo bo(d.device, instr.size(), XCL_BO_FLAGS_CACHEABLE,
@@ -380,7 +411,7 @@ size_t Design::load_instr(const std::string &path) {
 }
 
 void Design::bind_instr(size_t slot) {
-  if (slot > impl_->alt_instr.size())
+  if (slot > (impl_->elf ? impl_->elf_kernels.size() - 1 : impl_->alt_instr.size()))
     throw std::runtime_error(info_.name + ": no instr slot " +
                              std::to_string(slot));
   impl_->active_instr = slot;
@@ -398,9 +429,7 @@ size_t Design::stage(size_t arg_index, const void *data, size_t bytes) {
                              std::to_string(info_.buffer_bytes[arg_index]));
   auto &d = *dev_->impl();
   auto &slots = impl_->alt.at(arg_index);
-  slots.push_back(make_data_bo(
-      d.device, impl_->kernel, bytes,
-      impl_->kernel.group_id(static_cast<int>(3 + arg_index))));
+  slots.push_back(impl_->new_bo(d.device, bytes, arg_index));
   std::memcpy(slots.back().map<void *>(), data, bytes);
   slots.back().sync(XCL_BO_SYNC_BO_TO_DEVICE);
   return slots.size();     // slot 0 is the design's own buffer
@@ -444,10 +473,67 @@ size_t Design::stage_alloc(size_t arg_index, size_t bytes) {
                              std::to_string(info_.buffer_bytes[arg_index]));
   auto &d = *dev_->impl();
   auto &slots = impl_->alt.at(arg_index);
-  slots.push_back(make_data_bo(
-      d.device, impl_->kernel, bytes,
-      impl_->kernel.group_id(static_cast<int>(3 + arg_index))));
+  slots.push_back(impl_->new_bo(d.device, bytes, arg_index));
   return slots.size();
+}
+
+size_t Design::stage_alias(size_t arg_index, size_t from_arg, size_t from_slot) {
+  const auto &source = impl_->slot(from_arg, from_slot);
+  if (source.size() < info_.buffer_bytes.at(arg_index) ||
+      (!impl_->elf && impl_->kernel.group_id(static_cast<int>(3 + from_arg)) !=
+                     impl_->kernel.group_id(static_cast<int>(3 + arg_index))))
+    throw std::runtime_error(info_.name + ": incompatible device buffer alias");
+  auto &slots = impl_->alt.at(arg_index);
+  slots.push_back(source);
+  return slots.size();
+}
+
+unsigned Design::norm_cores_per_column() const {
+  return impl_->elf ? impl_->elf->norm_cores : 0;
+}
+
+bool Design::has_qkv_prepare() const {
+  return impl_->elf && impl_->elf->prepare_qkv;
+}
+
+const xrt::bo &Design::device_buffer(size_t arg, size_t slot) const {
+  return impl_->slot(arg, slot);
+}
+
+void Design::dispatch_qkv_prepare(int64_t batch, size_t projection, size_t bias,
+                                  size_t rotary, size_t prepared) {
+  const auto set = "qkv_b" + std::to_string(batch);
+  impl_->elf->configure(set);
+  const auto name = set + ":" + set;
+  xrt::run run(impl_->elf->kernel(name));
+  run.set_arg(0, impl_->slot(2, projection));
+  run.set_arg(1, impl_->slot(1, bias));
+  run.set_arg(2, impl_->slot(0, rotary));
+  run.set_arg(3, impl_->slot(2, prepared));
+  run.start();
+  const auto state = run.wait();
+  if (state != ERT_CMD_STATE_COMPLETED)
+    throw std::runtime_error(name + ": kernel state " + std::to_string(static_cast<int>(state)));
+}
+
+void Design::dispatch_norm(int64_t batch, size_t projection, size_t residual,
+                           size_t parameters, size_t normalized, size_t next) {
+  if (!norm_cores_per_column())
+    throw std::runtime_error(info_.name + ": no LayerNorm stream");
+  const auto stream = "norm_b" + std::to_string(batch);
+  const auto set = impl_->elf->norm_by_batch ? stream : "norm";
+  impl_->elf->configure(set);
+  const auto name = set + ":" + stream;
+  xrt::run run(impl_->elf->kernel(name));
+  run.set_arg(0, impl_->slot(2, projection));
+  run.set_arg(1, impl_->slot(2, residual));
+  run.set_arg(2, impl_->slot(1, parameters));
+  run.set_arg(3, impl_->slot(2, normalized));
+  run.set_arg(4, impl_->slot(0, next));
+  run.start();
+  const auto state = run.wait();
+  if (state != ERT_CMD_STATE_COMPLETED)
+    throw std::runtime_error(name + ": kernel state " + std::to_string(static_cast<int>(state)));
 }
 
 void *Design::slot_ptr(size_t arg_index, size_t slot) {
@@ -510,6 +596,20 @@ Dispatch &Dispatch::operator=(Dispatch &&) noexcept = default;
 Dispatch Design::submit() {
   const double t_enter = now_s();
   const size_t ai = impl_->active_instr;
+  if (impl_->elf) {
+    impl_->elf->configure("gemm");
+    xrt::run r(*impl_->elf_kernels.at(ai));
+    for (size_t i = 0; i < impl_->bos.size(); ++i) r.set_arg(static_cast<int>(i), impl_->live(i));
+    r.start();
+    Dispatch h;
+    h.impl_ = std::make_unique<Dispatch::Impl>();
+    h.impl_->run = std::move(r);
+    const double t_done = now_s();
+    std::lock_guard<std::mutex> g(impl_->stat_mu);
+    t_submit += t_done - t_enter;
+    if (impl_->inflight++ == 0) impl_->occupied_since = t_done;
+    return h;
+  }
   xrt::bo &instr = ai == 0 ? impl_->bo_instr : impl_->alt_instr[ai - 1];
   const uint32_t n_words = static_cast<uint32_t>(
       ai == 0 ? impl_->n_instr_words : impl_->alt_instr_words[ai - 1]);

@@ -17,6 +17,8 @@
 
 #pragma once
 
+namespace xrt { class bo; }
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -59,6 +61,8 @@ struct DesignInfo {
   // tools/npue.py stamps into every tiled tensor. Empty means the design.json
   // did not say -- which the runtime treats as a failure, not as permission.
   std::string b_layout_hash;
+  std::string bert_gate;
+  bool bert_attention_head_major = false;
 
   // Element size of C as the design actually emits it: 4 for fp32, 2 when the
   // design was exported with `--c-bf16` and narrows on the core after the fp32
@@ -291,6 +295,14 @@ public:
   // This is what gives each pipeline of the two-encode overlap (tasks/0033)
   // its own A and C buffers on the shared design.
   size_t stage_alloc(size_t arg_index, size_t bytes);
+  size_t stage_alias(size_t arg_index, size_t from_arg, size_t from_slot);
+  unsigned norm_cores_per_column() const;
+  bool has_qkv_prepare() const;
+  const xrt::bo &device_buffer(size_t arg, size_t slot) const;
+  void dispatch_qkv_prepare(int64_t batch, size_t projection, size_t bias,
+                            size_t rotary, size_t prepared);
+  void dispatch_norm(int64_t batch, size_t projection, size_t residual,
+                     size_t parameters, size_t normalized, size_t next);
 
   // Allocate `count` buffers of `chunk_bytes` through the same path the
   // encoder uses, touch each so the pages actually commit, and return how

@@ -250,6 +250,7 @@
   "mx": "mx_linear/final.xclbin",
   "mb": "mb_s256/final.xclbin",
   "ag": "ag_s256/final.xclbin",
+  "fa": "fa256/final.xclbin",
   "gemm": "gemm_n1024_k2048/final.xclbin"
  },
  "kernels": {
@@ -495,6 +496,86 @@
    "insts": "ag_pv4096/insts.bin",
    "build": "ag_pv4096"
   },
+  "fa256": {
+   "context": "fa",
+   "insts": "fa256/insts.bin",
+   "build": "fa256"
+  },
+  "fa512": {
+   "context": "fa",
+   "insts": "fa512/insts.bin",
+   "build": "fa512"
+  },
+  "fa768": {
+   "context": "fa",
+   "insts": "fa768/insts.bin",
+   "build": "fa768"
+  },
+  "fa1024": {
+   "context": "fa",
+   "insts": "fa1024/insts.bin",
+   "build": "fa1024"
+  },
+  "fa1280": {
+   "context": "fa",
+   "insts": "fa1280/insts.bin",
+   "build": "fa1280"
+  },
+  "fa1536": {
+   "context": "fa",
+   "insts": "fa1536/insts.bin",
+   "build": "fa1536"
+  },
+  "fa1792": {
+   "context": "fa",
+   "insts": "fa1792/insts.bin",
+   "build": "fa1792"
+  },
+  "fa2048": {
+   "context": "fa",
+   "insts": "fa2048/insts.bin",
+   "build": "fa2048"
+  },
+  "fa2304": {
+   "context": "fa",
+   "insts": "fa2304/insts.bin",
+   "build": "fa2304"
+  },
+  "fa2560": {
+   "context": "fa",
+   "insts": "fa2560/insts.bin",
+   "build": "fa2560"
+  },
+  "fa2816": {
+   "context": "fa",
+   "insts": "fa2816/insts.bin",
+   "build": "fa2816"
+  },
+  "fa3072": {
+   "context": "fa",
+   "insts": "fa3072/insts.bin",
+   "build": "fa3072"
+  },
+  "fa3328": {
+   "context": "fa",
+   "insts": "fa3328/insts.bin",
+   "build": "fa3328"
+  },
+  "fa3584": {
+   "context": "fa",
+   "insts": "fa3584/insts.bin",
+   "build": "fa3584"
+  },
+  "fa3840": {
+   "context": "fa",
+   "insts": "fa3840/insts.bin",
+   "build": "fa3840"
+  },
+  "fa4096": {
+   "context": "fa",
+   "insts": "fa4096/insts.bin",
+   "build": "fa4096"
+  },
   "gemm_n1024_k2048": {
    "context": "gemm",
    "insts": "gemm_n1024_k2048/insts.bin",
@@ -612,7 +693,6 @@
     "vw": 4096,
     "key_heads": 16,
     "value_heads": 32,
-    "key_head_mapping": "tiled",
     "head_dim": 128,
     "conv_kernel": 4,
     "ff": 512,
@@ -1002,6 +1082,30 @@
       "3840": "ag_pv3840",
       "4096": "ag_pv4096"
      }
+    },
+    "attn_fa": {
+     "hd": 256,
+     "l_max": 4096,
+     "q_head": 81920,
+     "qsplit": false,
+     "kernels": {
+      "256": "fa256",
+      "512": "fa512",
+      "768": "fa768",
+      "1024": "fa1024",
+      "1280": "fa1280",
+      "1536": "fa1536",
+      "1792": "fa1792",
+      "2048": "fa2048",
+      "2304": "fa2304",
+      "2560": "fa2560",
+      "2816": "fa2816",
+      "3072": "fa3072",
+      "3328": "fa3328",
+      "3584": "fa3584",
+      "3840": "fa3840",
+      "4096": "fa4096"
+     }
     }
    },
    "pack": {
@@ -1162,6 +1266,8 @@
   "ag_a": 16777216,
   "ag_b": 2097152,
   "ag_c": 33554432,
+  "fa_q": 2621440,
+  "fa_o": 4194304,
   "gemm_x_k2048": 1048576,
   "gemm_y_n1024": 1048576,
   "gemm_x_k512": 262144,
@@ -1211,6 +1317,17 @@
     "LMHEAD_N": "248320",
     "LMHEAD_K": "2048",
     "LMHEAD_CORES": "8"
+   }
+  },
+  "lm_head_q6": {
+   "design": "lm_head_q8/lm_head_q8.py",
+   "build_dir": "lm_head_q8/build_q6",
+   "env": {
+    "LMHEAD_N": "248320",
+    "LMHEAD_K": "2048",
+    "LMHEAD_CORES": "8",
+    "LMHEAD_Q6": "1",
+    "LMHEAD_SPLIT": "2"
    }
   },
   "mx_linear": {
@@ -1593,6 +1710,182 @@
     "AG_N": "256"
    }
   },
+  "fa256": {
+   "design": "attn_fa256/attn_fa256.py",
+   "build_dir": "attn_fa256/build_l256_r4096",
+   "env": {
+    "AF_L": "256",
+    "AF_HEADS": "16",
+    "AF_KV_HEADS": "2",
+    "AF_KV_LD": "1024",
+    "AF_MAX_ROWS": "4096"
+   }
+  },
+  "fa512": {
+   "design": "attn_fa256/attn_fa256.py",
+   "build_dir": "attn_fa256/build_l512_r4096",
+   "env": {
+    "AF_L": "512",
+    "AF_HEADS": "16",
+    "AF_KV_HEADS": "2",
+    "AF_KV_LD": "1024",
+    "AF_MAX_ROWS": "4096"
+   }
+  },
+  "fa768": {
+   "design": "attn_fa256/attn_fa256.py",
+   "build_dir": "attn_fa256/build_l768_r4096",
+   "env": {
+    "AF_L": "768",
+    "AF_HEADS": "16",
+    "AF_KV_HEADS": "2",
+    "AF_KV_LD": "1024",
+    "AF_MAX_ROWS": "4096"
+   }
+  },
+  "fa1024": {
+   "design": "attn_fa256/attn_fa256.py",
+   "build_dir": "attn_fa256/build_l1024_r4096",
+   "env": {
+    "AF_L": "1024",
+    "AF_HEADS": "16",
+    "AF_KV_HEADS": "2",
+    "AF_KV_LD": "1024",
+    "AF_MAX_ROWS": "4096"
+   }
+  },
+  "fa1280": {
+   "design": "attn_fa256/attn_fa256.py",
+   "build_dir": "attn_fa256/build_l1280_r4096",
+   "env": {
+    "AF_L": "1280",
+    "AF_HEADS": "16",
+    "AF_KV_HEADS": "2",
+    "AF_KV_LD": "1024",
+    "AF_MAX_ROWS": "4096"
+   }
+  },
+  "fa1536": {
+   "design": "attn_fa256/attn_fa256.py",
+   "build_dir": "attn_fa256/build_l1536_r4096",
+   "env": {
+    "AF_L": "1536",
+    "AF_HEADS": "16",
+    "AF_KV_HEADS": "2",
+    "AF_KV_LD": "1024",
+    "AF_MAX_ROWS": "4096"
+   }
+  },
+  "fa1792": {
+   "design": "attn_fa256/attn_fa256.py",
+   "build_dir": "attn_fa256/build_l1792_r4096",
+   "env": {
+    "AF_L": "1792",
+    "AF_HEADS": "16",
+    "AF_KV_HEADS": "2",
+    "AF_KV_LD": "1024",
+    "AF_MAX_ROWS": "4096"
+   }
+  },
+  "fa2048": {
+   "design": "attn_fa256/attn_fa256.py",
+   "build_dir": "attn_fa256/build_l2048_r4096",
+   "env": {
+    "AF_L": "2048",
+    "AF_HEADS": "16",
+    "AF_KV_HEADS": "2",
+    "AF_KV_LD": "1024",
+    "AF_MAX_ROWS": "4096"
+   }
+  },
+  "fa2304": {
+   "design": "attn_fa256/attn_fa256.py",
+   "build_dir": "attn_fa256/build_l2304_r4096",
+   "env": {
+    "AF_L": "2304",
+    "AF_HEADS": "16",
+    "AF_KV_HEADS": "2",
+    "AF_KV_LD": "1024",
+    "AF_MAX_ROWS": "4096"
+   }
+  },
+  "fa2560": {
+   "design": "attn_fa256/attn_fa256.py",
+   "build_dir": "attn_fa256/build_l2560_r4096",
+   "env": {
+    "AF_L": "2560",
+    "AF_HEADS": "16",
+    "AF_KV_HEADS": "2",
+    "AF_KV_LD": "1024",
+    "AF_MAX_ROWS": "4096"
+   }
+  },
+  "fa2816": {
+   "design": "attn_fa256/attn_fa256.py",
+   "build_dir": "attn_fa256/build_l2816_r4096",
+   "env": {
+    "AF_L": "2816",
+    "AF_HEADS": "16",
+    "AF_KV_HEADS": "2",
+    "AF_KV_LD": "1024",
+    "AF_MAX_ROWS": "4096"
+   }
+  },
+  "fa3072": {
+   "design": "attn_fa256/attn_fa256.py",
+   "build_dir": "attn_fa256/build_l3072_r4096",
+   "env": {
+    "AF_L": "3072",
+    "AF_HEADS": "16",
+    "AF_KV_HEADS": "2",
+    "AF_KV_LD": "1024",
+    "AF_MAX_ROWS": "4096"
+   }
+  },
+  "fa3328": {
+   "design": "attn_fa256/attn_fa256.py",
+   "build_dir": "attn_fa256/build_l3328_r4096",
+   "env": {
+    "AF_L": "3328",
+    "AF_HEADS": "16",
+    "AF_KV_HEADS": "2",
+    "AF_KV_LD": "1024",
+    "AF_MAX_ROWS": "4096"
+   }
+  },
+  "fa3584": {
+   "design": "attn_fa256/attn_fa256.py",
+   "build_dir": "attn_fa256/build_l3584_r4096",
+   "env": {
+    "AF_L": "3584",
+    "AF_HEADS": "16",
+    "AF_KV_HEADS": "2",
+    "AF_KV_LD": "1024",
+    "AF_MAX_ROWS": "4096"
+   }
+  },
+  "fa3840": {
+   "design": "attn_fa256/attn_fa256.py",
+   "build_dir": "attn_fa256/build_l3840_r4096",
+   "env": {
+    "AF_L": "3840",
+    "AF_HEADS": "16",
+    "AF_KV_HEADS": "2",
+    "AF_KV_LD": "1024",
+    "AF_MAX_ROWS": "4096"
+   }
+  },
+  "fa4096": {
+   "design": "attn_fa256/attn_fa256.py",
+   "build_dir": "attn_fa256/build_l4096_r4096",
+   "env": {
+    "AF_L": "4096",
+    "AF_HEADS": "16",
+    "AF_KV_HEADS": "2",
+    "AF_KV_LD": "1024",
+    "AF_MAX_ROWS": "4096"
+   }
+  },
   "gemm_n1024_k2048": {
    "design": "gemm_q4_prefill/gemm_q4_prefill.py",
    "build_dir": "gemm_q4_prefill/build_n1024_k2048_t256",
@@ -1737,14 +2030,14 @@
    "moe_intermediate": 512,
    "shared_expert_intermediate": 512,
    "norm_eps": 1e-06,
-   "quant": "q4_1_gguf",
+   "quant": "q4_1",
    "extra": {
     "model": "Qwen3.6-35B-A3B-NPU2",
     "model_type": "qwen3_5_moe",
     "source": "hf_config"
    }
   },
-  "spec_hash": "sha256:c27fe61583daabdb78e1992b8000bcd46f1d4660915df4082629a2c8ad816000",
+  "spec_hash": "sha256:32e980528551df6ae76741cce159c2e79a7a7daa6b0d01d78f665a1164b9f780",
   "build_key": "sha256:fixture",
   "max_ctx_default": 4096,
   "hf_config_check": {
@@ -1915,7 +2208,9 @@
    "mx": "mx_linear/final.xclbin",
    "mb": "mb_s256/final.xclbin",
    "ag": "ag_s256/final.xclbin",
-   "gemm": "gemm_n1024_k2048/final.xclbin"
+   "fa": "fa256/final.xclbin",
+   "gemm": "gemm_n1024_k2048/final.xclbin",
+   "lm6": "lm_head_q6/final.xclbin"
   },
   "kernels": {
    "ln": {
@@ -2160,6 +2455,86 @@
     "insts": "ag_pv4096/insts.bin",
     "build": "ag_pv4096"
    },
+   "fa256": {
+    "context": "fa",
+    "insts": "fa256/insts.bin",
+    "build": "fa256"
+   },
+   "fa512": {
+    "context": "fa",
+    "insts": "fa512/insts.bin",
+    "build": "fa512"
+   },
+   "fa768": {
+    "context": "fa",
+    "insts": "fa768/insts.bin",
+    "build": "fa768"
+   },
+   "fa1024": {
+    "context": "fa",
+    "insts": "fa1024/insts.bin",
+    "build": "fa1024"
+   },
+   "fa1280": {
+    "context": "fa",
+    "insts": "fa1280/insts.bin",
+    "build": "fa1280"
+   },
+   "fa1536": {
+    "context": "fa",
+    "insts": "fa1536/insts.bin",
+    "build": "fa1536"
+   },
+   "fa1792": {
+    "context": "fa",
+    "insts": "fa1792/insts.bin",
+    "build": "fa1792"
+   },
+   "fa2048": {
+    "context": "fa",
+    "insts": "fa2048/insts.bin",
+    "build": "fa2048"
+   },
+   "fa2304": {
+    "context": "fa",
+    "insts": "fa2304/insts.bin",
+    "build": "fa2304"
+   },
+   "fa2560": {
+    "context": "fa",
+    "insts": "fa2560/insts.bin",
+    "build": "fa2560"
+   },
+   "fa2816": {
+    "context": "fa",
+    "insts": "fa2816/insts.bin",
+    "build": "fa2816"
+   },
+   "fa3072": {
+    "context": "fa",
+    "insts": "fa3072/insts.bin",
+    "build": "fa3072"
+   },
+   "fa3328": {
+    "context": "fa",
+    "insts": "fa3328/insts.bin",
+    "build": "fa3328"
+   },
+   "fa3584": {
+    "context": "fa",
+    "insts": "fa3584/insts.bin",
+    "build": "fa3584"
+   },
+   "fa3840": {
+    "context": "fa",
+    "insts": "fa3840/insts.bin",
+    "build": "fa3840"
+   },
+   "fa4096": {
+    "context": "fa",
+    "insts": "fa4096/insts.bin",
+    "build": "fa4096"
+   },
    "gemm_n1024_k2048": {
     "context": "gemm",
     "insts": "gemm_n1024_k2048/insts.bin",
@@ -2184,6 +2559,11 @@
     "context": "gemm",
     "insts": "gemm_n12288_k2048/insts.bin",
     "build": "gemm_n12288_k2048"
+   },
+   "lm_q6": {
+    "context": "lm6",
+    "insts": "lm_head_q6/insts.bin",
+    "build": "lm_head_q6"
    }
   },
   "layer_types": {
@@ -2277,7 +2657,6 @@
      "vw": 4096,
      "key_heads": 16,
      "value_heads": 32,
-     "key_head_mapping": "tiled",
      "head_dim": 128,
      "conv_kernel": 4,
      "ff": 512,
@@ -2344,9 +2723,9 @@
     "pack": {
      "pool": [
       {
-       "op": "expert_stripes_gguf",
-       "up": "model.layer.{l}.mlp.up_exps_proj.weight",
-       "gate": "model.layer.{l}.mlp.gate_exps_proj.weight",
+       "op": "q35_stripes",
+       "up": "blk.{l}.ffn_up_exps.weight",
+       "gate": "blk.{l}.ffn_gate_exps.weight",
        "dst": 0,
        "experts": 256,
        "stripes": 4,
@@ -2354,123 +2733,162 @@
        "in_dim": 2048
       },
       {
-       "op": "expert_down_gguf",
-       "tensor": "model.layer.{l}.mlp.down_exps_proj.weight",
+       "op": "q35_down",
+       "tensor": "blk.{l}.ffn_down_exps.weight",
        "dst": 335544320,
        "experts": 256,
        "expert_bytes": 655360
       },
       {
-       "op": "std_perm_gguf",
-       "tensor": "model.layer.{l}.mlp.share_up_exps_proj.weight",
+       "op": "q35_mat",
+       "tensor": "blk.{l}.ffn_up_shexp.weight",
        "dst": 503316480,
        "nch": 128,
        "in_dim": 2048
       },
       {
-       "op": "std_perm_gguf",
-       "tensor": "model.layer.{l}.mlp.share_gate_exps_proj.weight",
+       "op": "q35_mat",
+       "tensor": "blk.{l}.ffn_gate_shexp.weight",
        "dst": 503971840,
        "nch": 128,
        "in_dim": 2048
       },
       {
-       "op": "std_perm_gguf",
-       "tensor": "model.layer.{l}.mlp.share_down_exps_proj.weight",
+       "op": "q35_mat",
+       "tensor": "blk.{l}.ffn_down_shexp.weight",
        "dst": 504627200,
        "nch": 128,
        "in_dim": 512
       },
       {
-       "op": "std_perm_gguf",
-       "tensor": "model.layer.{l}.linear_attn.qkv_proj.weight",
+       "op": "q35_mat",
+       "tensor": "blk.{l}.attn_qkv.weight",
        "dst": 505282560,
        "nch": 2048,
-       "in_dim": 2048
+       "in_dim": 2048,
+       "kheads": 16,
+       "vperk": 2,
+       "vdim": 128,
+       "v0": 4096,
+       "vaxis": 0
       },
       {
-       "op": "std_perm_gguf",
-       "tensor": "model.layer.{l}.self_attn.gate_proj.weight",
+       "op": "q35_mat",
+       "tensor": "blk.{l}.attn_gate.weight",
        "dst": 515768320,
        "nch": 1024,
-       "in_dim": 2048
+       "in_dim": 2048,
+       "kheads": 16,
+       "vperk": 2,
+       "vdim": 128,
+       "v0": 0,
+       "vaxis": 0
       }
      ],
      "consts": [
       {
        "op": "put",
-       "tensor": "model.layer.{l}.input_layernorm.weight",
+       "tensor": "blk.{l}.attn_norm.weight",
        "dst": 0,
        "cap": 4096
       },
       {
-       "op": "transpose",
-       "tensor": "model.layer.{l}.linear_attn.ssm_alpha_proj.weight",
+       "op": "q35_t",
+       "tensor": "blk.{l}.ssm_alpha.weight",
        "dst": 4096,
        "rows": 32,
        "cols": 2048,
-       "elem": 2
+       "kheads": 16,
+       "vperk": 2,
+       "vdim": 1,
+       "v0": 0,
+       "vaxis": 0
       },
       {
-       "op": "transpose",
-       "tensor": "model.layer.{l}.linear_attn.ssm_beta_proj.weight",
+       "op": "q35_t",
+       "tensor": "blk.{l}.ssm_beta.weight",
        "dst": 135168,
        "rows": 32,
        "cols": 2048,
-       "elem": 2
+       "kheads": 16,
+       "vperk": 2,
+       "vdim": 1,
+       "v0": 0,
+       "vaxis": 0
       },
       {
-       "op": "put",
-       "tensor": "model.layer.{l}.linear_attn.ssm_a",
+       "op": "q35_vec",
+       "tensor": "blk.{l}.ssm_a",
        "dst": 266240,
-       "cap": 128
+       "cap": 128,
+       "elem": 4,
+       "kheads": 16,
+       "vperk": 2,
+       "vdim": 1,
+       "v0": 0,
+       "vaxis": 0
       },
       {
-       "op": "put",
-       "tensor": "model.layer.{l}.linear_attn.ssm_dt.bias",
+       "op": "q35_vec",
+       "tensor": "blk.{l}.ssm_dt.bias",
        "dst": 266368,
-       "cap": 128
+       "cap": 128,
+       "elem": 4,
+       "kheads": 16,
+       "vperk": 2,
+       "vdim": 1,
+       "v0": 0,
+       "vaxis": 0
       },
       {
-       "op": "conv_transpose",
-       "tensor": "model.layer.{l}.linear_attn.ssm_conv1d.weight",
+       "op": "q35_conv",
+       "tensor": "blk.{l}.ssm_conv1d.weight",
        "dst": 270336,
        "taps": 4,
        "groups": 8,
-       "width": 1024
+       "width": 1024,
+       "kheads": 16,
+       "vperk": 2,
+       "vdim": 128,
+       "v0": 4096,
+       "vaxis": 0
       },
       {
        "op": "put",
-       "tensor": "model.layer.{l}.linear_attn.ssm_norm.weight",
+       "tensor": "blk.{l}.ssm_norm.weight",
        "dst": 335872,
        "cap": 256
       },
       {
        "op": "put",
-       "tensor": "model.layer.{l}.post_attention_layernorm.weight",
+       "tensor": "blk.{l}.post_attention_norm.weight",
        "dst": 339968,
        "cap": 4096
       },
       {
-       "op": "transpose",
-       "tensor": "model.layer.{l}.moe_router.weight",
+       "op": "q35_t",
+       "tensor": "blk.{l}.ffn_gate_inp.weight",
        "dst": 344064,
        "rows": 256,
-       "cols": 2048,
-       "elem": 2
+       "cols": 2048
       },
       {
        "op": "put",
-       "tensor": "model.layer.{l}.shared_expert_gate.weight",
+       "tensor": "blk.{l}.ffn_gate_inp_shexp.weight",
        "dst": 1392640,
        "cap": 4096
       },
       {
-       "op": "std_perm_gguf",
-       "tensor": "model.layer.{l}.linear_attn.ssm_out_proj.weight",
+       "op": "q35_mat",
+       "tensor": "blk.{l}.ssm_out.weight",
        "dst": 1396736,
        "nch": 1024,
-       "in_dim": 4096
+       "in_dim": 4096,
+       "kheads": 16,
+       "vperk": 2,
+       "vdim": 128,
+       "v0": 0,
+       "vaxis": 1
       }
      ]
     }
@@ -2673,14 +3091,38 @@
        "3840": "ag_pv3840",
        "4096": "ag_pv4096"
       }
+     },
+     "attn_fa": {
+      "hd": 256,
+      "l_max": 4096,
+      "q_head": 81920,
+      "qsplit": false,
+      "kernels": {
+       "256": "fa256",
+       "512": "fa512",
+       "768": "fa768",
+       "1024": "fa1024",
+       "1280": "fa1280",
+       "1536": "fa1536",
+       "1792": "fa1792",
+       "2048": "fa2048",
+       "2304": "fa2304",
+       "2560": "fa2560",
+       "2816": "fa2816",
+       "3072": "fa3072",
+       "3328": "fa3328",
+       "3584": "fa3584",
+       "3840": "fa3840",
+       "4096": "fa4096"
+      }
      }
     },
     "pack": {
      "pool": [
       {
-       "op": "expert_stripes_gguf",
-       "up": "model.layer.{l}.mlp.up_exps_proj.weight",
-       "gate": "model.layer.{l}.mlp.gate_exps_proj.weight",
+       "op": "q35_stripes",
+       "up": "blk.{l}.ffn_up_exps.weight",
+       "gate": "blk.{l}.ffn_gate_exps.weight",
        "dst": 0,
        "experts": 256,
        "stripes": 4,
@@ -2688,70 +3130,70 @@
        "in_dim": 2048
       },
       {
-       "op": "expert_down_gguf",
-       "tensor": "model.layer.{l}.mlp.down_exps_proj.weight",
+       "op": "q35_down",
+       "tensor": "blk.{l}.ffn_down_exps.weight",
        "dst": 335544320,
        "experts": 256,
        "expert_bytes": 655360
       },
       {
-       "op": "std_perm_gguf",
-       "tensor": "model.layer.{l}.mlp.share_up_exps_proj.weight",
+       "op": "q35_mat",
+       "tensor": "blk.{l}.ffn_up_shexp.weight",
        "dst": 503316480,
        "nch": 128,
        "in_dim": 2048
       },
       {
-       "op": "std_perm_gguf",
-       "tensor": "model.layer.{l}.mlp.share_gate_exps_proj.weight",
+       "op": "q35_mat",
+       "tensor": "blk.{l}.ffn_gate_shexp.weight",
        "dst": 503971840,
        "nch": 128,
        "in_dim": 2048
       },
       {
-       "op": "std_perm_gguf",
-       "tensor": "model.layer.{l}.mlp.share_down_exps_proj.weight",
+       "op": "q35_mat",
+       "tensor": "blk.{l}.ffn_down_shexp.weight",
        "dst": 504627200,
        "nch": 128,
        "in_dim": 512
       },
       {
-       "op": "std_perm_gguf",
-       "tensor": "model.layer.{l}.self_attn.q_proj.weight",
+       "op": "q35_mat",
+       "tensor": "blk.{l}.attn_q.weight",
        "dst": 505282560,
-       "chunk0": 0,
-       "qgate_rows": 256,
-       "qgate_gate": false,
        "nch": 1024,
-       "in_dim": 2048
+       "in_dim": 2048,
+       "period": 512,
+       "take": 256,
+       "offset": 0
       },
       {
-       "op": "std_perm_gguf",
-       "tensor": "model.layer.{l}.self_attn.k_proj.weight",
+       "op": "q35_mat",
+       "tensor": "blk.{l}.attn_k.weight",
        "dst": 510525440,
        "nch": 128,
        "in_dim": 2048
       },
       {
-       "op": "std_perm_gguf",
-       "tensor": "model.layer.{l}.self_attn.v_proj.weight",
+       "op": "q35_mat",
+       "tensor": "blk.{l}.attn_v.weight",
        "dst": 511180800,
        "nch": 128,
        "in_dim": 2048
       },
       {
-       "op": "std_perm_gguf",
-       "tensor": "model.layer.{l}.self_attn.q_proj.weight",
+       "op": "q35_mat",
+       "tensor": "blk.{l}.attn_q.weight",
        "dst": 511836160,
-       "chunk0": 1024,
-       "qgate_rows": 256,
-       "qgate_gate": true,
        "nch": 1024,
-       "in_dim": 2048
+       "in_dim": 2048,
+       "period": 512,
+       "take": 256,
+       "offset": 256
       },
       {
-       "op": "std_perm_gguf",
-       "tensor": "model.layer.{l}.self_attn.o_proj.weight",
+       "op": "q35_mat",
+       "tensor": "blk.{l}.attn_output.weight",
        "dst": 517079040,
        "nch": 1024,
        "in_dim": 4096
@@ -2760,39 +3202,38 @@
      "consts": [
       {
        "op": "put",
-       "tensor": "model.layer.{l}.input_layernorm.weight",
+       "tensor": "blk.{l}.attn_norm.weight",
        "dst": 0,
        "cap": 4096
       },
       {
        "op": "put",
-       "tensor": "model.layer.{l}.post_attention_layernorm.weight",
+       "tensor": "blk.{l}.post_attention_norm.weight",
        "dst": 4096,
        "cap": 4096
       },
       {
        "op": "put",
-       "tensor": "model.layer.{l}.self_attn.q_norm.weight",
+       "tensor": "blk.{l}.attn_q_norm.weight",
        "dst": 8192,
        "cap": 512
       },
       {
        "op": "put",
-       "tensor": "model.layer.{l}.self_attn.k_norm.weight",
+       "tensor": "blk.{l}.attn_k_norm.weight",
        "dst": 8704,
        "cap": 512
       },
       {
-       "op": "transpose",
-       "tensor": "model.layer.{l}.moe_router.weight",
+       "op": "q35_t",
+       "tensor": "blk.{l}.ffn_gate_inp.weight",
        "dst": 10240,
        "rows": 256,
-       "cols": 2048,
-       "elem": 2
+       "cols": 2048
       },
       {
        "op": "put",
-       "tensor": "model.layer.{l}.shared_expert_gate.weight",
+       "tensor": "blk.{l}.ffn_gate_inp_shexp.weight",
        "dst": 1058816,
        "cap": 4096
       }
@@ -2839,6 +3280,8 @@
    "ag_a": 16777216,
    "ag_b": 2097152,
    "ag_c": 33554432,
+   "fa_q": 2621440,
+   "fa_o": 4194304,
    "gemm_x_k2048": 1048576,
    "gemm_y_n1024": 1048576,
    "gemm_x_k512": 262144,
@@ -2888,6 +3331,17 @@
      "LMHEAD_N": "248320",
      "LMHEAD_K": "2048",
      "LMHEAD_CORES": "8"
+    }
+   },
+   "lm_head_q6": {
+    "design": "lm_head_q8/lm_head_q8.py",
+    "build_dir": "lm_head_q8/build_q6",
+    "env": {
+     "LMHEAD_N": "248320",
+     "LMHEAD_K": "2048",
+     "LMHEAD_CORES": "8",
+     "LMHEAD_Q6": "1",
+     "LMHEAD_SPLIT": "2"
     }
    },
    "mx_linear": {
@@ -3270,6 +3724,182 @@
      "AG_N": "256"
     }
    },
+   "fa256": {
+    "design": "attn_fa256/attn_fa256.py",
+    "build_dir": "attn_fa256/build_l256_r4096",
+    "env": {
+     "AF_L": "256",
+     "AF_HEADS": "16",
+     "AF_KV_HEADS": "2",
+     "AF_KV_LD": "1024",
+     "AF_MAX_ROWS": "4096"
+    }
+   },
+   "fa512": {
+    "design": "attn_fa256/attn_fa256.py",
+    "build_dir": "attn_fa256/build_l512_r4096",
+    "env": {
+     "AF_L": "512",
+     "AF_HEADS": "16",
+     "AF_KV_HEADS": "2",
+     "AF_KV_LD": "1024",
+     "AF_MAX_ROWS": "4096"
+    }
+   },
+   "fa768": {
+    "design": "attn_fa256/attn_fa256.py",
+    "build_dir": "attn_fa256/build_l768_r4096",
+    "env": {
+     "AF_L": "768",
+     "AF_HEADS": "16",
+     "AF_KV_HEADS": "2",
+     "AF_KV_LD": "1024",
+     "AF_MAX_ROWS": "4096"
+    }
+   },
+   "fa1024": {
+    "design": "attn_fa256/attn_fa256.py",
+    "build_dir": "attn_fa256/build_l1024_r4096",
+    "env": {
+     "AF_L": "1024",
+     "AF_HEADS": "16",
+     "AF_KV_HEADS": "2",
+     "AF_KV_LD": "1024",
+     "AF_MAX_ROWS": "4096"
+    }
+   },
+   "fa1280": {
+    "design": "attn_fa256/attn_fa256.py",
+    "build_dir": "attn_fa256/build_l1280_r4096",
+    "env": {
+     "AF_L": "1280",
+     "AF_HEADS": "16",
+     "AF_KV_HEADS": "2",
+     "AF_KV_LD": "1024",
+     "AF_MAX_ROWS": "4096"
+    }
+   },
+   "fa1536": {
+    "design": "attn_fa256/attn_fa256.py",
+    "build_dir": "attn_fa256/build_l1536_r4096",
+    "env": {
+     "AF_L": "1536",
+     "AF_HEADS": "16",
+     "AF_KV_HEADS": "2",
+     "AF_KV_LD": "1024",
+     "AF_MAX_ROWS": "4096"
+    }
+   },
+   "fa1792": {
+    "design": "attn_fa256/attn_fa256.py",
+    "build_dir": "attn_fa256/build_l1792_r4096",
+    "env": {
+     "AF_L": "1792",
+     "AF_HEADS": "16",
+     "AF_KV_HEADS": "2",
+     "AF_KV_LD": "1024",
+     "AF_MAX_ROWS": "4096"
+    }
+   },
+   "fa2048": {
+    "design": "attn_fa256/attn_fa256.py",
+    "build_dir": "attn_fa256/build_l2048_r4096",
+    "env": {
+     "AF_L": "2048",
+     "AF_HEADS": "16",
+     "AF_KV_HEADS": "2",
+     "AF_KV_LD": "1024",
+     "AF_MAX_ROWS": "4096"
+    }
+   },
+   "fa2304": {
+    "design": "attn_fa256/attn_fa256.py",
+    "build_dir": "attn_fa256/build_l2304_r4096",
+    "env": {
+     "AF_L": "2304",
+     "AF_HEADS": "16",
+     "AF_KV_HEADS": "2",
+     "AF_KV_LD": "1024",
+     "AF_MAX_ROWS": "4096"
+    }
+   },
+   "fa2560": {
+    "design": "attn_fa256/attn_fa256.py",
+    "build_dir": "attn_fa256/build_l2560_r4096",
+    "env": {
+     "AF_L": "2560",
+     "AF_HEADS": "16",
+     "AF_KV_HEADS": "2",
+     "AF_KV_LD": "1024",
+     "AF_MAX_ROWS": "4096"
+    }
+   },
+   "fa2816": {
+    "design": "attn_fa256/attn_fa256.py",
+    "build_dir": "attn_fa256/build_l2816_r4096",
+    "env": {
+     "AF_L": "2816",
+     "AF_HEADS": "16",
+     "AF_KV_HEADS": "2",
+     "AF_KV_LD": "1024",
+     "AF_MAX_ROWS": "4096"
+    }
+   },
+   "fa3072": {
+    "design": "attn_fa256/attn_fa256.py",
+    "build_dir": "attn_fa256/build_l3072_r4096",
+    "env": {
+     "AF_L": "3072",
+     "AF_HEADS": "16",
+     "AF_KV_HEADS": "2",
+     "AF_KV_LD": "1024",
+     "AF_MAX_ROWS": "4096"
+    }
+   },
+   "fa3328": {
+    "design": "attn_fa256/attn_fa256.py",
+    "build_dir": "attn_fa256/build_l3328_r4096",
+    "env": {
+     "AF_L": "3328",
+     "AF_HEADS": "16",
+     "AF_KV_HEADS": "2",
+     "AF_KV_LD": "1024",
+     "AF_MAX_ROWS": "4096"
+    }
+   },
+   "fa3584": {
+    "design": "attn_fa256/attn_fa256.py",
+    "build_dir": "attn_fa256/build_l3584_r4096",
+    "env": {
+     "AF_L": "3584",
+     "AF_HEADS": "16",
+     "AF_KV_HEADS": "2",
+     "AF_KV_LD": "1024",
+     "AF_MAX_ROWS": "4096"
+    }
+   },
+   "fa3840": {
+    "design": "attn_fa256/attn_fa256.py",
+    "build_dir": "attn_fa256/build_l3840_r4096",
+    "env": {
+     "AF_L": "3840",
+     "AF_HEADS": "16",
+     "AF_KV_HEADS": "2",
+     "AF_KV_LD": "1024",
+     "AF_MAX_ROWS": "4096"
+    }
+   },
+   "fa4096": {
+    "design": "attn_fa256/attn_fa256.py",
+    "build_dir": "attn_fa256/build_l4096_r4096",
+    "env": {
+     "AF_L": "4096",
+     "AF_HEADS": "16",
+     "AF_KV_HEADS": "2",
+     "AF_KV_LD": "1024",
+     "AF_MAX_ROWS": "4096"
+    }
+   },
    "gemm_n1024_k2048": {
     "design": "gemm_q4_prefill/gemm_q4_prefill.py",
     "build_dir": "gemm_q4_prefill/build_n1024_k2048_t256",
@@ -3323,21 +3953,34 @@
     "pool_bytes": 542113792,
     "ops": [
      {
-      "op": "lmhead_q8",
-      "tensor": "lm_head.weight",
-      "chunk_bytes": 8704,
-      "in_dim": 2048,
-      "dst": 0
+      "op": "q35_lmhead",
+      "tensor": "output.weight",
+      "dst": 0,
+      "in_dim": 2048
      }
     ]
    },
    "embed": {
-    "tensor": "model.embed_tokens.weight",
+    "tensor": "token_embd.weight",
     "dim": 2048
    },
    "norm": {
-    "tensor": "model.norm.weight",
+    "tensor": "output_norm.weight",
     "bytes": 4096
+   },
+   "lm_head_q6": {
+    "pool_bytes": 421527552,
+    "chunk_bytes": 6784,
+    "ops": [
+     {
+      "op": "q35_lmhead6",
+      "tensor": "output.weight",
+      "dst": 0,
+      "in_dim": 2048,
+      "groups": 2,
+      "width": 2
+     }
+    ]
    }
   }
  }

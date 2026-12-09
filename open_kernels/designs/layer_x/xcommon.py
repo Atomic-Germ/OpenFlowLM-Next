@@ -34,7 +34,8 @@ from aie.iron.kernel import ExternalFunction
 from aie.helpers.taplib import TensorAccessPattern
 
 from layout import R, SPEC, POOL_BYTES, POOL_DOWN, POOL_SHARE_DOWN, POOL_SHARE_GATE, POOL_SHARE_UP
-from ironutil import Pipeline  # noqa: E402
+from ironutil import Pipeline, piece_tap as PU_piece_tap  # noqa: E402
+import ln_split as LS  # noqa: E402
 
 HERE = Path(__file__).parent
 GEMV = HERE.parent / "gemv_q4"
@@ -78,6 +79,8 @@ LN_SPLIT = R.ln_split
 LNI_DEPTH = 3 if LN_SPLIT else 5      # the norm helper's input fifo: [x0 x1 w] at most when split
 ELN = R.layout.ELN                    # the norm helper's element: HID*2 bytes
 NE, NX = C.NE, C.NX                   # routed experts, + the shared one
+# a q8 shared expert runs on the host in decode (recipes/qwen36moe.py shared_host); the streams carry NE slots
+NX_DECODE = NE if R.spec.num_experts and R.spec.quant_of("shared") == "q8" else NX
 HID, FF = C.HID, C.FF
 TILE = C.TILE
 PER_CALL = C.PER_CALL
@@ -109,6 +112,9 @@ if F32:
 # compiled the null body is an ODR violation the linker resolves either way.
 if os.environ.get("LX_NULL_GEMV") == "1":
     OS = OS + ["-DGEMV_NULL"]
+# timing-only (output garbage): LX_STAMP=1 builds the dense main core with an event log of
+# its timer (gen_kernels.py STAMP); the down GEMV's second piece carries it out.
+STAMP = os.environ.get("LX_STAMP") == "1"
 
 # scratch layouts (floats) -- gen_kernels.py writes the same offsets into the kernel TUs
 MS_FLOATS = C.MS_FLOATS
@@ -167,6 +173,12 @@ NEED_Q4_GMS = "ffn" not in Q8              # the dense tail's up | gate bands
 # GEMV TUs are compiled -Oz. An all-q4_1 or an all-q8 spec sees exactly the entries, the
 # flags and the call sequence it saw before: the DNX_PAD lesson -- what is not identical moves.
 MIXED = KIND == "dense" and bool(Q8) and NEED_Q4_GY and NEED_Q4_GMS
+# OPEN-QUANT-T2: every projection at t2 -- the `gy` / `gms` slots hold the t2 twins (same
+# signatures; recipes/qwen36moe.py sets TILE / PER_CALL so the band helpers above already
+# count t2 chunks). Nothing else on the core changes.
+T2 = any(f == "t2" for f in R.spec.quant_map.values())
+GY_SYM, GMS_SYM = ("gemv_t2_gy", "gemv_t2_gms") if T2 else ("gemv_q4_gy", "gemv_q4_gms")
+T2_SUB = 1 << 16    # the t2 entries take one chunk per call: per_band + T2_SUB is the element's second
 OZ = ["-Oz"] + OS[1:]                      # OS at -Oz, keeping -DGEMV_NULL (the ODR note above)
 GEMV_OS = OZ if MIXED else OS              # size over speed, harder, on the crowded core only
 
@@ -215,6 +227,9 @@ DN_FLAGS = [] if C.DN_ROWS in (0, DNX_ROWS_DEFAULT) else [f"-DDNX_ROWS={C.DN_ROW
 # leaves every stream and fifo exactly as it was, to tell a stream limit from a compute one
 if os.environ.get("LX_NULL_DN") == "1":
     DN_FLAGS = DN_FLAGS + ["-DLX_NULL_DN"]
+# Ternary Bonsai 2 (OPEN-HADAMARD) runs pass 2 a row at a time (dnx.h DNX_ROW_UPDATE); every other spec keeps the slice form
+if R.spec.hadamard:
+    DN_FLAGS = DN_FLAGS + ["-DDNX_ROW_UPDATE=1"]
 
 
 def kernels(inc, t):
@@ -246,15 +261,19 @@ def kernels(inc, t):
             k["gyms"] = ef("gemv_q4_gyms", [e, tab, y, ms, i32, i32, i32], GEMV_OS)
         # A projection band into its y element (the same entry as the MoE path).
         if NEED_Q4_GY and not MIXED:
-            k["gy"] = ef("gemv_q4_gy", [e, tab, y, i32, i32, i32])
+            k["gy"] = ef(GY_SYM, [e, tab, y, i32, i32, i32])
         # The dense FFN tail (designs/dense/dx.py's kernels, generated into this design):
         # an up | gate band into the silu scratch, act(gate) * up, and the two element-indexed
         # activation preps (the core loops over 4 KB elements; the kernel derives the blocks).
         if NEED_Q4_GMS and not MIXED:
-            k["gms"] = ef("gemv_q4_gms", [e, tab, ms, i32, i32, i32])
-        k["act"] = ef("dense_act", [ms, y])
-        k["prep"] = ef("dense_prep", [x, tab, i32, i32])
-        k["prepf"] = ef("dense_prep_f32", [x, tab, i32, i32])
+            k["gms"] = ef(GMS_SYM, [e, tab, ms, i32, i32, i32])
+        # t2: the main core's one vecmath user, with vexpN / vrecipN as loops (vecmath.h
+        # VECMATH_COMPACT: same operations, ~1 KB less program; dense_act runs 68 times a layer)
+        k["act"] = ef("dense_act", [ms, y], OS + ["-DVECMATH_COMPACT"] if T2 else None)
+        # t2: the preps (Hadamard, og signs, per-128 table) at -Oz -- they run once per x
+        # element, and the 27B's lx main core has no program memory to spare (OPEN-QUANT-T2)
+        k["prep"] = ef("dense_prep", [x, tab, i32, i32], OZ if T2 else None)
+        k["prepf"] = ef("dense_prep_f32", [x, tab, i32, i32], OZ if T2 else None)
         k["vcopy"] = dnf("dnx_vcopy", [e, ds])
         k["p1"] = dnf("dnx_pass1", [e, ds, i32])
         k["delta"] = dnf("dnx_delta", [ds])
@@ -266,7 +285,7 @@ def kernels(inc, t):
     if NEED_Q4_GY:
         k["gy"] = ef("gemv_q4_gy", [e, tab, y, i32, i32, i32])      # (t, tab, ye, group, per_band, rs)
     k["gup"] = ef("gemv_q4_gup", [e, tab, ms, i32, i32], GUP_OS)    # (t, tab, ms, group, band)  u | g
-    k["gdown"] = ef("gemv_q4_gdown", [e, tab, ms, i32, i32])        # (t, tab, ms, j, slot)      routed / shared law
+    k["gdown"] = ef("gemv_q4_gdown", [e, tab, ms, i32, i32])   # (t, tab, ms, j, slot)
     # activation tables: x (one element, K = HID) and the two-element og (K = KWIDE)
     k["prep2048"] = ExternalFunction(f"gemv_q4_prep_k{HID}", source_file=str(_gemv_prep_entry(HID)),
                                      arg_types=[x, tab], include_dirs=inc, compile_flags=OS)
@@ -331,6 +350,8 @@ def gemv_bands(win, yout, tab, gy, nbands, ngroups, per_band, rs, ms=None):
             we = win.acquire(1)
             if ms is None:
                 gy(we, tab, ye, g, per_band, rs)
+                if T2 and PER_CALL == 2:          # two t2 chunks per element: one call each
+                    gy(we, tab, ye, g, per_band + T2_SUB, rs)
             else:
                 gy(we, tab, ye, ms, g, per_band, -1)
             win.release(1)
@@ -386,14 +407,17 @@ def prep_stream(xin, prep, tab, kk, n_elems):
         xin.release(1)
 
 
-def ffn_body(win, xin, yout, B, K):
+def ffn_body(win, xin, yout, B, K, rt=None):
     """up | gate per 64-row band into `ms`, act(gate) * up out through y, then the down
-    GEMV against h (assembled in DDR from the cores' bands, read back as f32 elements)."""
+    GEMV against h (assembled in DDR from the cores' bands, read back as f32 elements).
+    `rt` (dux.py RT_COUNTS) gives the short loops' counts as run-time values -- nx (xm elements),
+    ng (w elements per K = HID band), np (down pieces) and the per-piece buffers hk / hn / hg (K,
+    h elements, w elements per band) -- so the same loops run with counts LLVM cannot unroll."""
     tab, ms = B["tab"], B["ms"]
     prep = K["prepf"] if FFN.XM_F32 else K["prep"]
     held = FFN.XM_ELEMS <= X_DEPTH             # else streamed: the bands read only the table
     if not held:
-        prep_stream(xin, prep, tab, HID, FFN.XM_ELEMS)
+        prep_stream(xin, prep, tab, HID, FFN.XM_ELEMS if rt is None else rt["nx"])
     elif FFN.XM_ELEMS == 1:
         me = xin.acquire(FFN.XM_ELEMS)
         prep(me, tab, HID, 0)
@@ -407,6 +431,9 @@ def ffn_body(win, xin, yout, B, K):
         gms, pb_h, ng_h = K["gyms"], per_band(HID), n_groups(HID)
     else:
         gms, pb_h, ng_h = K["gms"], per_band(HID), n_groups(HID)
+    if rt is not None:
+        assert not MIXED and "ffn" not in Q8 and pb_h == ng_h, (pb_h, ng_h)
+        pb_h = ng_h = rt["ng"]
 
     def band(we, ye, g, dst):
         """One up | gate band into ms + dst. The folded entry takes the y pointer too, so
@@ -416,6 +443,8 @@ def ffn_body(win, xin, yout, B, K):
             gms(we, tab, ye, ms, g, pb_h, dst)
         else:
             gms(we, tab, ms, g, pb_h, dst)
+            if T2 and PER_CALL == 2:
+                gms(we, tab, ms, g, pb_h + T2_SUB, dst)
 
     for _ in range_(FFN.UP_PC):
         ye = yout.acquire(1) if MIXED else None
@@ -433,6 +462,17 @@ def ffn_body(win, xin, yout, B, K):
         yout.release(1)
     if held:
         xin.release(FFN.XM_ELEMS)
+    if DOWN_SPLIT and rt is not None:
+        # The pieces below as ONE run-time loop over a per-piece table (dux.py RT_COUNTS): one
+        # call site for every h element and one GEMV body for both pieces.
+        assert "ffn" not in Q8 and not MIXED
+        for p in range_(rt["np"]):
+            for i in range_(rt["hn"][p]):
+                he = xin.acquire(1)
+                K["prepf"](he, tab, rt["hk"][p], i)
+                xin.release(1)
+            gemv_bands(win, yout, tab, K["gy"], FFN.DOWN_PC, rt["hg"][p], rt["hg"][p], 2)
+        return
     if DOWN_SPLIT:
         # The down GEMV in K pieces (recipes/qwen36moe.py down_split): each piece's h elements
         # into the table -- which only ever holds one piece -- then that piece's bands, an
@@ -453,20 +493,21 @@ def ffn_body(win, xin, yout, B, K):
 
 def piece_tap(off: int, band_stride: int, n: int, nbands: int) -> TensorAccessPattern:
     """One K piece of `nbands` consecutive FF-wide down bands: `n` bytes at `off` inside each
-    band, bands `band_stride` apart. Inside a band chunk c covers k-tile c / 2 (gemv_q4.h), so
-    a piece is a contiguous run of chunks there. Three real DMA dims with a half-chunk inner
-    wrap, as `half_tap` (the innermost wrap stays under 4 KB)."""
-    inner = TILE // 2
-    assert n % inner == 0, (n, inner)
-    return TensorAccessPattern((1, POOL_BYTES), off, [1, nbands, n // inner, inner], [0, band_stride, inner, 1])
+    band, bands `band_stride` apart. The tap itself is shared with the dense recipe's
+    split down GEMV (ironutil.piece_tap) -- the two must not drift."""
+    return PU_piece_tap(POOL_BYTES, off, band_stride, n, nbands, TILE)
 
 
 def ffn_sequence(pipe_w, pipe_x, pipe_y, a_pool, a_act, w_prods, x_prod, y_conss,
-                 A_BYTES, A_XM, A_H, A_OUT2, POOL_UP, POOL_GATE, POOL_DOWN_FFN, A_OUT2B=0):
+                 A_BYTES, A_XM, A_H, A_OUT2, POOL_UP, POOL_GATE, POOL_DOWN_FFN, A_OUT2B=0, hprep=None):
     """Host side of ffn_body. The h drains are issued before the per-band weight fills so a
     core is never blocked on a full y fifo while the host is still pacing its w stream.
     With the down GEMV split, each piece is its h elements, its strided slice of every band
-    and its own output region (A_OUT2, then A_OUT2B)."""
+    and its own output region (A_OUT2, then A_OUT2B).
+    hprep = (hpi, hpo, A_HT) (dux.py HPREP): the second piece's h goes to the prep core right
+    behind the first piece's x fill, comes back as that piece's per-128 table at act[A_HT], and the
+    cores' x fill for that piece reads it there. The wait for it comes after the first piece's transfers
+    are issued, so it blocks nothing the first piece needs."""
     bb_h, bb_f, yb = role_band_bytes("ffn", HID), role_band_bytes("ffn", FF), BAND_ROWS * 4
     pipe_x.fill(x_prod, a_act, bt(A_BYTES, A_XM, FFN.XM_ELEMS * ELEM))
     for c in range(N_CORES):
@@ -479,8 +520,19 @@ def ffn_sequence(pipe_w, pipe_x, pipe_y, a_pool, a_act, w_prods, x_prod, y_conss
     if DOWN_SPLIT:
         assert len(DOWN_SPLIT) == 2 and A_OUT2B, (DOWN_SPLIT, A_OUT2B)
         k0 = 0
-        for k, dst in zip(DOWN_SPLIT, (A_OUT2, A_OUT2B)):
-            pipe_x.fill(x_prod, a_act, bt(A_BYTES, A_H + k0 * 4, k * 4))
+        for p, (k, dst) in enumerate(zip(DOWN_SPLIT, (A_OUT2, A_OUT2B))):
+            if p == 1 and hprep is not None:
+                ph.finish()                                   # piece 1's table is in DDR
+                pipe_x.fill(x_prod, a_act, bt(A_BYTES, a_ht, -(-k * 2 // ELEM) * ELEM))
+            else:
+                pipe_x.fill(x_prod, a_act, bt(A_BYTES, A_H + k0 * 4, k * 4))
+            if p == 0 and hprep is not None:
+                # behind piece 0's x fill (its h preps start at once) and before its weights (not
+                # needed for the ~20 us those preps take): piece 1's h to the prep core and back
+                hpi, hpo, a_ht = hprep                    # the table drains as whole x elements
+                ph = Pipeline(3)
+                ph.fill(hpi, a_act, bt(A_BYTES, A_H + k * 4, DOWN_SPLIT[1] * 4))
+                ph.drain(hpo, a_act, bt(A_BYTES, a_ht, -(-DOWN_SPLIT[1] * 2 // ELEM) * ELEM))
             for c in range(N_CORES):
                 pipe_w.fill(w_prods[c], a_pool, piece_tap(POOL_DOWN_FFN + c * FFN.DOWN_PC * bb_f + role_band_bytes("ffn", k0),
                                                           bb_f, role_band_bytes("ffn", k), FFN.DOWN_PC))
@@ -532,37 +584,90 @@ def moe_body(win, ain, yout, B, K, nx=NX):
 
 
 def moe_sequence(pipe_w, pipe_x, pipe_y, a_pool, a_consts, a_act, c_xres, w_prods, x_prod, y_conss,
-                 A_BYTES, C_BYTES, A_XM, A_ROUT, A_RES, A_HP, C_SGW, nx=NX):
+                 A_BYTES, C_BYTES, A_XM, A_ROUT, A_RES, A_HP, C_SGW, nx=NX, early_down=False, ug_bd=False,
+                 xres_t=HID, xres_off=0, slot0=0, early_ug=False):
     """Host sequence of the MoE block (one instruction-stream part). Routed slot j's fills carry
     placeholder pool offsets (expert j); moeroute2 rewrites them from the router output.
-    nx must match the body's: NE drops the shared expert's fills with its slot."""
+    nx must match the body's: NE drops the shared expert's fills with its slot.
+
+    early_down (ux.py UX_WORDER, OPEN-DECODE-STREAM-MOE): each slot's down fills are issued
+    BEFORE the wait on its hidden parts instead of after it. They read only the pool, and each
+    channel still carries up, gate, down, up, ... in the order the core consumes them, so the
+    cores see the same bytes; the weight stream no longer stops for the hidden's DDR round trip
+    (with a memtile ring, the whole down slice is queued while the core waits for h).
+
+    ug_bd (ux.py UX_SEQ): a slot's up and gate halves as ONE transfer -- the two half taps one
+    stripe apart as the BD's outer (iteration) dimension, the shared expert's two halves likewise --
+    instead of two: the channel carries the same bytes in the same order with one transfer fewer a
+    slot (the stream issues ~0.7 us a transfer). moeroute2 patches the transfer's base, which is
+    the up half's offset as before.
+
+    slot0 (vlx.py, two rows): routed slot e compiles as placeholder expert slot0 + e, so moeroute2 tells the rows apart.
+
+    early_ug (X_WUG, with early_down): slot e+1's up | gate fills are issued before the wait on slot e's hidden
+    as well, so the weight channels keep moving through the hidden's DDR round trip instead of idling once
+    slot e's down slice is queued. Each channel still carries up, gate, down, up, ... in the core's order; the
+    throttle's wait before slot e+1's up | gate is on slot e-1's down, whose hidden went out a slot earlier."""
     spp, cps = C.STRIPES_PER_PROJ, C.CORES_PER_STRIPE
     pipe_x.fill(x_prod, a_act, bt(A_BYTES, A_XM, ELEM))
     for c in range(N_CORES):
         pipe_w.fill(w_prods[c], a_act, bt(A_BYTES, A_ROUT, CALL_BYTES))
         pipe_w.fill(w_prods[c], a_consts, bt(C_BYTES, C_SGW, CALL_BYTES))
         pipe_w.fill(w_prods[c], a_act, bt(A_BYTES, A_RES + c * ROWS_PC * 4, CALL_BYTES))
-    for e in range(nx):
+    assert not early_ug or early_down, "early_ug queues up | gate behind the early down fills"
+
+    def ug_fills(e):
         for c in range(N_CORES):
             if e < NE:
-                up = (2 * spp * e + 2 * (c // cps)) * STRIPE + (c % cps) * PAIR
-                pipe_w.fill(w_prods[c], a_pool, half_tap(up))
-                pipe_w.fill(w_prods[c], a_pool, half_tap(up + STRIPE))
+                up = (2 * spp * (slot0 + e) + 2 * (c // cps)) * STRIPE + (c % cps) * PAIR
+                if ug_bd:
+                    pipe_w.fill(w_prods[c], a_pool, TensorAccessPattern(
+                        (1, POOL_BYTES), up, [2, HID // 256, 4, PAIR // 4], [STRIPE, 2 * PAIR, PAIR // 4, 1]))
+                else:
+                    pipe_w.fill(w_prods[c], a_pool, half_tap(up))
+                    pipe_w.fill(w_prods[c], a_pool, half_tap(up + STRIPE))
+            elif ug_bd:
+                assert HALF % 2048 == 0 and POOL_SHARE_GATE > POOL_SHARE_UP, (HALF, POOL_SHARE_UP, POOL_SHARE_GATE)
+                pipe_w.fill(w_prods[c], a_pool, TensorAccessPattern(
+                    (1, POOL_BYTES), POOL_SHARE_UP + c * HALF, [2, 1, HALF // 2048, 2048],
+                    [POOL_SHARE_GATE - POOL_SHARE_UP, 0, 2048, 1]))
             else:
                 pipe_w.fill(w_prods[c], a_pool, bt(POOL_BYTES, POOL_SHARE_UP + c * HALF, HALF))
                 pipe_w.fill(w_prods[c], a_pool, bt(POOL_BYTES, POOL_SHARE_GATE + c * HALF, HALF))
+            if not early_ug:
+                pipe_y.drain(y_conss[c], a_act, bt(A_BYTES, A_HP + c * HID_PC * 4, HID_PC * 4))
+
+    def y_drains():
+        for c in range(N_CORES):
             pipe_y.drain(y_conss[c], a_act, bt(A_BYTES, A_HP + c * HID_PC * 4, HID_PC * 4))
+
+    if early_ug:
+        ug_fills(0)
+        y_drains()
+    for e in range(nx):
+        if not early_ug:
+            ug_fills(e)
+
+        def down_fills():
+            for c in range(N_CORES):
+                if e < NE:
+                    pipe_w.fill(w_prods[c], a_pool, bt(POOL_BYTES, POOL_DOWN + (slot0 + e) * UP_BYTES + c * DOWN_PER_CORE * DOWN_BAND,
+                                                       DOWN_PER_CORE * DOWN_BAND))
+                else:
+                    pipe_w.fill(w_prods[c], a_pool, bt(POOL_BYTES, POOL_SHARE_DOWN + c * DOWN_PER_CORE * DOWN_BAND,
+                                                       DOWN_PER_CORE * DOWN_BAND))
+        if early_down:
+            down_fills()
+        if early_ug and e + 1 < nx:
+            ug_fills(e + 1)
         pipe_y.finish(*y_conss)                           # the hidden parts are in DDR
         pipe_x.fill(x_prod, a_act, bt(A_BYTES, A_HP, ELEM))
-        for c in range(N_CORES):
-            if e < NE:
-                pipe_w.fill(w_prods[c], a_pool, bt(POOL_BYTES, POOL_DOWN + e * UP_BYTES + c * DOWN_PER_CORE * DOWN_BAND,
-                                                   DOWN_PER_CORE * DOWN_BAND))
-            else:
-                pipe_w.fill(w_prods[c], a_pool, bt(POOL_BYTES, POOL_SHARE_DOWN + c * DOWN_PER_CORE * DOWN_BAND,
-                                                   DOWN_PER_CORE * DOWN_BAND))
+        if early_ug and e + 1 < nx:
+            y_drains()
+        if not early_down:
+            down_fills()
     for c in range(N_CORES):
-        pipe_y.drain(y_conss[c], c_xres, bt(HID, c * ROWS_PC, ROWS_PC))   # the block output = the new residual
+        pipe_y.drain(y_conss[c], c_xres, bt(xres_t, xres_off + c * ROWS_PC, ROWS_PC))   # the block output = the new residual
     pipe_w.finish()
     pipe_x.finish()
     pipe_y.finish()
@@ -570,24 +675,26 @@ def moe_sequence(pipe_w, pipe_x, pipe_y, a_pool, a_consts, a_act, c_xres, w_prod
 
 # ---- DeltaNet on the main cores (dnx.h): S slices ride the w stream, S' rows leave through y
 DN_ROWS, DN_SLICES, DN_HEADS_PC = C.DN_ROWS, C.DN_SLICES, C.DN_HEADS_PC
+DN_SLICE = DN_ROWS * C.DN_DIM * 4     # S bytes per slice: CALL_BYTES, except t2 (recipes dn_slice_bytes)
 
 
-def dn_body(win, yout, B, K, nheads=DN_HEADS_PC):
+def dn_body(win, yout, B, K, nheads=DN_HEADS_PC, nslices=DN_SLICES):
     """This core's heads: the record (copied out of its element: release() frees the OLDEST held
     element), DN_SLICES slices (pass 1), delta, DN_SLICES slices x 2*DN_ROWS half rows (pass 2, into
-    y elements), o. `nheads` is the recipe's count, or -- in the merged image (ux.py) -- a value
-    read from the stream at run time, 0 in a full-attention layer (the loop runs zero times)."""
+    y elements), o. `nheads` and `nslices` may be run-time values (dux.py's RTP words: 0 heads in
+    a full layer; a run-time slice count also stops LLVM unrolling pass 1 into DN_SLICES call
+    sites, which on the 27B's 26 slices cost the main core over 1 KB of program memory)."""
     ds = B["ds"]
     for _ in range_(nheads):
         re_ = win.acquire(1)
         K["vcopy"](re_, ds)
         win.release(1)
-        for blk in range_(DN_SLICES):
+        for blk in range_(nslices):
             se = win.acquire(1)
             K["p1"](se, ds, blk)
             win.release(1)
         K["delta"](ds)
-        for blk in range_(DN_SLICES):
+        for blk in range_(nslices):
             se = win.acquire(1)
             for j in range_(2 * DN_ROWS):
                 ye = yout.acquire(1)
@@ -615,14 +722,25 @@ def dn_sequence(pipe_w, pipe_y, a_state, a_act, w_prods, y_conss, A_BYTES, A_VEC
     been issued, so the cores run their heads side by side and the waits resolve together.
     """
     rec, ohb = R.linear.RECORD_BYTES, R.linear.O_HEAD_BYTES
+
+    def s_tap(off: int) -> TensorAccessPattern:
+        # one head's S as DN_SLICES w elements. Where a slice is the whole element (q4_1, q8)
+        # this is the plain linear fill it always was. t2's 2176 B element carries 4 rows
+        # (2048 B), so the slices are read at that stride, each element running 128 B into the
+        # next slice (never read; the state buffer has a tail for the last head's last one).
+        if DN_SLICE == CALL_BYTES:
+            return bt(STATE_BYTES, off, S_HEAD_BYTES)
+        assert off + (DN_SLICES - 1) * DN_SLICE + CALL_BYTES <= STATE_BYTES, (off, STATE_BYTES)
+        return TensorAccessPattern((1, STATE_BYTES), off, [1, 1, DN_SLICES, CALL_BYTES], [0, 0, DN_SLICE, 1])
+
     for h in range(DN_HEADS_PC):
         for c in range(N_CORES):
             hd = c * DN_HEADS_PC + h
             pipe_w.fill(w_prods[c], a_act, bt(A_BYTES, A_VEC + hd * rec, CALL_BYTES))
-            pipe_w.fill(w_prods[c], a_state, bt(STATE_BYTES, STATE_S_OFF + hd * S_HEAD_BYTES, S_HEAD_BYTES))
+            pipe_w.fill(w_prods[c], a_state, s_tap(STATE_S_OFF + hd * S_HEAD_BYTES))
             pipe_y.drain(y_conss[c], a_state, bt(STATE_BYTES, STATE_S_OFF + hd * S_HEAD_BYTES, S_HEAD_BYTES))
             pipe_y.drain(y_conss[c], a_act, bt(A_BYTES, A_O + hd * ohb, ohb))
-            pipe_w.fill(w_prods[c], a_state, bt(STATE_BYTES, STATE_S_OFF + hd * S_HEAD_BYTES, S_HEAD_BYTES))
+            pipe_w.fill(w_prods[c], a_state, s_tap(STATE_S_OFF + hd * S_HEAD_BYTES))
 
 
 # ---- the norm + router helper core (both layer types): ln_nr -> ln(+residual) -> router
@@ -710,64 +828,11 @@ def ln_body(ain, aout, f_nr, f_lny, f_lnx):
         ain.release(5)
 
 
-def _split_stages(ain, aout, f_nr, f_add2, f_nr32=None, entry_fp32=False):
-    """Stages 1 and 2 of the split norm helper (recipes/qwen36moe.py norm_split):
-
-      1. layer-entry norm                 [x0 x1 lnw] -> [xn]
-      2. res_i = x_i + a_i, i = 0, 1      [x_i a_i]   -> [res_i]     (res goes to DDR)
-         xm = post_attention_norm(res)    [res0 res1 w] -> [xm]      (res read back)
-    Three input elements at most, so the fifo is 3 deep and 4 elements are ever held."""
-    e = ain.acquire(3)
-    if entry_fp32:
-        for i in range(2):
-            o = aout.acquire(1)
-            f_nr32(e[0], e[1], e[2], o, i)
-            aout.release(1)
-    else:
-        o = aout.acquire(1)
-        f_nr(e[0], e[1], e[2], o)
-        aout.release(1)
-    ain.release(3)
-    for _ in range(2):
-        e = ain.acquire(2)
-        o = aout.acquire(1)
-        f_add2(e[0], e[1], o)
-        aout.release(1)
-        ain.release(2)
-    e = ain.acquire(3)
-    if f_nr32 is not None:
-        for i in range(2):
-            o = aout.acquire(1)
-            f_nr32(e[0], e[1], e[2], o, i)
-            aout.release(1)
-    else:
-        o = aout.acquire(1)
-        f_nr(e[0], e[1], e[2], o)
-        aout.release(1)
-    ain.release(3)
-
-
-def ln_split_body(ain, aout, f_nr, f_add2):
-    """... 3. xres_i = res_i + out2_i         [res_i out2_i] -> [xres_i]"""
-    _split_stages(ain, aout, f_nr, f_add2)
-    for _ in range(2):
-        e = ain.acquire(2)
-        o = aout.acquire(1)
-        f_add2(e[0], e[1], o)
-        aout.release(1)
-        ain.release(2)
-
-
-def ln_split_body3(ain, aout, f_nr, f_add2, f_add3, f_nr32=None, entry_fp32=False):
-    """... 3. xres_i = res_i + (out2_i + out2b_i), the two down pieces' outputs
-    (recipes/qwen36moe.py down_split)   [res_i out2_i out2b_i] -> [xres_i]"""
-    _split_stages(ain, aout, f_nr, f_add2, f_nr32, entry_fp32)
-    for _ in range(2):
-        e = ain.acquire(3)
-        o = aout.acquire(1)
-        f_add3(e[0], e[1], e[2], o)
-        aout.release(1)
-        ain.release(3)
+# The split norm helper's bodies live in open_kernels/ln_split.py: the dense design
+# (designs/dense/dx.py) runs the same stages, and a copy here would drift.
+_split_stages = LS.split_stages
+ln_split_body = LS.ln_split_body
+ln_split_body3 = LS.ln_split_body3
 
 
 def ln_dense_worker(of_lni, of_lno, L, entry_fp32=False):
@@ -827,6 +892,32 @@ def ln_router_body(ain, aout, xs, acc, f_nr, f_ln, f_rc, f_ra, f_rf):
     for rb in range_(W_ELEMS):
         e = ain.acquire(1)
         f_ra(e, xs, acc, rb)
+        ain.release(1)
+    o = aout.acquire(1)
+    f_rf(acc, o)
+    aout.release(1)
+
+
+def ln_router_body2(ain, aout, rin, xs, acc, f_nr, f_ln, f_rc, f_ra2, f_rf):
+    """ln_router_body with the router's W over two input streams (ux.py UX_RSPLIT): element 2 rb
+    from `ain`, 2 rb + 1 from `rin`, both into one router_acc2 call (router_acc_impl on each, in
+    element order: the same sums as ln_router_body)."""
+    e = ain.acquire(3)
+    o = aout.acquire(1)
+    f_nr(e[0], e[1], e[2], o)
+    aout.release(1)
+    ain.release(3)
+    e = ain.acquire(5)
+    oo = aout.acquire(3)
+    f_ln(e[0], e[1], e[3], e[4], e[2], oo[0], oo[1], oo[2])
+    f_rc(oo[2], xs)
+    aout.release(3)
+    ain.release(5)
+    for rb in range_(W_ELEMS // 2):
+        e0 = ain.acquire(1)
+        e1 = rin.acquire(1)
+        f_ra2(e0, e1, xs, acc, rb)
+        rin.release(1)
         ain.release(1)
     o = aout.acquire(1)
     f_rf(acc, o)

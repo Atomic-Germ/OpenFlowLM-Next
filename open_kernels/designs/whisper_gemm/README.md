@@ -5,9 +5,21 @@ Spec: `OPEN-WHISPER-KERNELS` in `specs/open-whisper/spec.md`. Issue:
 
 `whisper_gemm.py` is a thin module over the pre-tiled bf16 whole-array GEMM the embedding
 models already run on (`npu_offload/gemm_rtp/gemm_pretiled.py`), exactly as
-`designs/attn_block/attn_gemm.py` is. Tile (m, k, n) = (64, 64, 32) on 8 columns, runtime
-loop bounds, task groups pipelined two deep; A bf16 `[M, K]` row-major, B the `[K, N]`
-operand pre-tiled with `npue.tile_b(b, 64, 32, 8, 8, "k,n")`, C fp32 `[M, N]`.
+`designs/attn_block/attn_gemm.py` is. The BFP16 production tile is (96, 64, 32)
+on eight columns. The plain BF16 tile is (64, 64, 32) at the same width.
+Both use runtime loop bounds and two task groups in flight. A is a row-major
+BF16 `[M, K]` matrix. B is the `[K, N]` operand tiled with
+`npue.tile_b(b, 64, 32, 8, 8, "k,n")`. The seven streams write FP32
+`[M, N]` matrices. The optional fused FC1 stream applies bias and GELU
+and writes BF16. The fused FC1 schedule stages one packed weight panel in each
+memory tile and replays it across the four activation row groups. The packed
+weight layout and BF16 output layout are unchanged. The single-context BFP16
+export with 32-channel tiles also includes an FC2 weight replay stream. Each memory tile holds a
+single 320 KiB FC2 panel and replays it over the four activation groups.
+The legacy GEMM stream remains available to xclbin readers. The fused
+FC1 and replay FC2 also share a tile-major activation layout in the ELF.
+FC1 writes 96×64 BF16 tiles directly to the FC2 input buffer. The row-major
+streams remain available in the same static configurations.
 
 whisper-large-v3-turbo's encoder is seven shapes, with 1500 audio frames padded to 1536:
 
@@ -45,6 +57,24 @@ metadata only.
 The same command also builds `<out>/fa/` -- the bidirectional FlashAttention kernel
 `src/open_whisper` dispatches to, a SEPARATE hardware context from these seven GEMM
 streams, from `../whisper_fa/attn_fa.py` (its own `README.md`). `--no-fa` skips it.
+
+The complete resident encoder can include a guarded decoder package via
+`--resident-assets DIR`. The source directory supplies `greedy/`,
+`probability.elf` and its JSON, and `alignment.elf` and its JSON. The
+export retains the decoder bundle's association with its original GGUF.
+Phlegm can select the packaged encoder and decoder with the usual
+`--kernels` directory.
+
+To export the four-slot resident FFN for Phlegm, use the IRON and XRT
+environment and choose a separate output directory:
+
+```sh
+python open_kernels/export_whisper_kernels.py --out MODEL_DIR/open_kernels_paired +    --one-context --fuse-encoder-fc1 --encoder-gelu-polynomial --encoder-npu-norm +    --encoder-device-attention --fuse-encoder-qkv --encoder-npu-stem +    --encoder-npu-cross-cache --encoder-npu-frontend --resident-assets RESIDENT_ASSET_DIR +    --encoder-shared-ffn --encoder-shared-ffn-paired-k
+```
+
+Use the same GGUF that supplied the resident assets. The paired-K
+option keeps the shared FFN's existing worker interface and weight
+layout. [Whisper production audit](../../../specs/open-engine/whisper-v3-turbo.md#reuse-projection-accumulators-across-consecutive-k-blocks)
 
 ## Test it on hardware
 

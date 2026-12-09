@@ -12,7 +12,7 @@ and the probe build cannot be shipped as a real one.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .catalogue import OpRangeError
 from .spec import ModelSpec
@@ -26,8 +26,9 @@ from .spec import ModelSpec
 # LX_NULL_DN / LX_NULL_GEMV (designs/layer_x/xcommon.py) are the same kind of knob on the
 # main cores: LX_NULL_DN compiles the DeltaNet arithmetic away, LX_NULL_GEMV the q4/q8 GEMV
 # tile body, both leaving every stream, fifo and DMA -- and so insts.bin -- byte-identical.
-PROBE_VARS = ("ATTN_T8_SPLIT", "ATTN_T8_SPLIT_U1", "ATTN_T8_SPLIT_U2", "ATTN_NULL", "ATTN_ABL", "ATTN_RB", "ATTN_FAST", "LX_NULL_DN", "LX_NULL_GEMV", "DXL_NULL_PREP", "DXL_NULL_LN", "ATTN_TREE8", "ATTN_REPEAT",
-              "DX_WRING", "DX_WORDER", "DX_ONECTX", "ATTN_KVSLICE", "ATTN_KVCORES", "ATTN_G5_PVROLL", "ATTN_DXL_KVSLICE", "DXL_WRING", "DXL_WDEPTH", "ATTN_EXPA", "DXL_T8_UNROLL", "DXL_NULL_OUT")
+PROBE_VARS = ("ATTN_HI_ONLY", "ATTN_G5_MMUL", "ATTN_T8_MMUL_U", "ATTN_T8_MMUL_FIX2", "ATTN_T8_SPLIT", "ATTN_T8_SPLIT_U1", "ATTN_T8_SPLIT_U2", "ATTN_NULL", "ATTN_ABL", "ATTN_RB", "ATTN_FAST", "LX_NULL_DN", "LX_NULL_GEMV", "DXL_NULL_PREP", "DXL_NULL_LN", "ATTN_TREE8", "ATTN_REPEAT",
+              "DX_WRING", "DX_WORDER", "DX_ONECTX", "ATTN_KVSLICE", "ATTN_KVCORES", "ATTN_G4CORES", "ATTN_G5_PVROLL", "ATTN_DXL_KVSLICE", "DXL_WRING", "DXL_WDEPTH", "ATTN_EXPA", "DXL_T8_UNROLL", "DXL_NULL_OUT", "ATTN_INTFP",
+              "ATTN_G5_JT", "ATTN_G5_JT_U", "ATTN_T8_UNROLL", "ATTN_KVS_BLOCK_ONLY", "ATTN_QWEN_GQA2")
 
 RB_SUPPORTED = (1, 2, 4, 8)   # attn_stepb.cc has bodies for 2 and 4; 1 is the unblocked path; 8 only on the windowed kernels
 
@@ -38,8 +39,7 @@ RB_SUPPORTED = (1, 2, 4, 8)   # attn_stepb.cc has bodies for 2 and 4; 1 is the u
 # position's, goes through attn_stepb, and the block masks the padding rows) is what pays
 # for it. Like FAST_ATTENTION this list is measurement, not declaration -- the retirement
 # changes the softmax's rounding, so a family joins after a greedy-continuation compare.
-# Qwen3.5 (the same head dim and gate on ax.py, 2 or 4 heads a core) is NOT here: nobody
-# has run that compare, and until someone does it keeps RB 1 and its single-row kernel.
+# The paired dense Qwen3.5 GGUF routes use a separate opt-in in knobs().
 BLOCK_ONLY_MEASURED = ("qwen36moe",)
 
 # Measured: granite (2026-09-07, hd 64); qwen3 (2026-09-08, the first hd 128 point --
@@ -69,8 +69,9 @@ BLOCK_ONLY_MEASURED = ("qwen36moe",)
 # (head dim 512, 16 heads) cannot be built on the single-core path at all -- the output
 # accumulator alone is 16 x 512 fp32 = 32 KB of the core's 64 -- so there is no slow kernel to
 # measure against. Its sliding layers are Gemma 3 12B's shape, measured above.
+# gemma4e (2026-10-16) likewise has no slow-path build to compare against: OPEN-FAMILY-GEMMA4's replica slice measured it.
 FAST_ATTENTION = ("granite", "qwen3", "llama3", "hunyuan", "gemma3", "qwen35", "qwen36moe", "phi3",
-                  "qwen2", "lfm2", "k2", "gemma4")
+                  "qwen2", "lfm2", "k2", "gemma4", "gemma4e")
 # Measured bit-identical (OPEN-ATTN-SCORE-TREE); ATTN_TREE8=0 / 1 forces it off / on for an A/B build.
 TREE8_MEASURED = ("granite",)
 TREE8_STACK = 0x3000       # the tree spills past the usual 0x1800 stack, and the overrun reads back as NaN
@@ -79,12 +80,12 @@ TREE8_STACK = 0x3000       # the tree spills past the usual 0x1800 stack, and th
 # OPEN-ATTN-BLOCK8: Granite's attention takes 8-row blocks and the fused degree-4 exponential (not bit-identical to the 4-row kernel);
 # ATTN_RB=4 / ATTN_EXPA=0 give the old kernel back for an A/B build.
 BLOCK8_MEASURED = ("granite",)
+# OPEN-ATTN-HI-ONLY: bf16 q and p in decode attention (attn.h ATTN_HI_ONLY=1); ATTN_HI_ONLY=0 gives the hi / lo kernel back.
+HI_ONLY_MEASURED = ("granite",)
 
 
-def unwindowed_rb(rb: int) -> int:
-    """The row block of an attention walk without per-core windows (designs/dense/dx_attn.py, the block route's dxB):
-    attn_stepb.cc has bodies for 2 and 4 rows, so BLOCK8's 8 is 4 there -- the kernel that walk compiled before."""
-    return min(rb, 4)
+def hi_only_flags(spec: ModelSpec) -> list[str]:
+    return [] if "ATTN_HI_ONLY" in os.environ or spec.family not in HI_ONLY_MEASURED else ["-DATTN_HI_ONLY=1"]
 
 
 def tree8_flags(unroll: int) -> list[str]:
@@ -110,6 +111,55 @@ def tree8(spec: ModelSpec, nhl: int, rb: int, hd: int) -> bool:
 # Measured bit-identical (OPEN-ATTN-KVSLICE): each attention core streams its own kv heads of the window; ATTN_KVSLICE=0 / 1 forces it.
 KVSLICE_MEASURED = ("granite",)
 
+# Shapes measured with 4 attention cores a kv head (attn.h ATTN_G5 at 2 heads a core) on top of KVSLICE, by
+# (family, heads, kv heads, head dim) so a family's other shapes keep their kernels. MiniCPM5-2B (2026-11-15, O7):
+# 256 forced decode steps after 4352- and 16320-token prefixes byte-identical to the shipped 4-core broadcast
+# kernel; paired decode 65-70 -> 45-48 ms at 1k, 278-288 -> 146-157 ms at 16k (OPEN-FAMILY-LLAMA3).
+KVCORES4_MEASURED = (("llama3", 16, 2, 128),)
+
+
+# (family, heads, kv heads, head dim) whose KVCORES (ATTN_G5) attention takes the fused degree-4 exponential (attn.h
+# ATTN_EXPA=2, Granite's measured G5 default; not bit-identical to vexpN). MiniCPM5-2B, 2026-11-17, 2 alternating rounds:
+# decode 38.2 -> 37.8 ms/token at 1k, 84.9 -> 81.0 at 8k; greedy 32 tokens identical at both; decgate vs the CPU
+# reference at P=4352 cos 0.999870 / argmax 250/256 / KL 8.2e-5 (shipped: 0.999871 / 250 / 9.4e-5) and at P=16320
+# 0.999841 / 243 / 6.0e-4 (shipped: 0.999850 / 244 / 5.5e-4).
+EXPA2_MEASURED = (("llama3", 16, 2, 128),)
+
+
+def g5_expa(spec: ModelSpec) -> int:
+    """attn.h ATTN_EXPA for a KVCORES (G5) attention core that is not Granite's: 2 for a measured shape, else 0."""
+    return 2 if (spec.family, spec.num_heads, spec.num_kv_heads, spec.head_dim) in EXPA2_MEASURED else 0
+
+
+# (family, heads, kv heads, head dim) whose KVCORES-4 attention (ATTN_G5, 2 heads a core) runs 8 window rows a block
+# with the joint-tree scorer (attn.h ATTN_G5_JT, its row loop unrolled by 4) and the KVSLICE walk's tail and new row
+# as masked blocks (ATTN_KVS_BLOCK_ONLY: the single-row kernel is not built; dx attention core 12656 of 16384 B).
+# MiniCPM5-2B, 2026-11-17, 3 alternating rounds holding NPU + GPU, every round within 0.1 ms: decode 37.7 -> 35.5
+# ms/token at 1k, 80.9 -> 62.9 at 8k; greedy 32 tokens identical at both. Not bit-identical (the masked rows'
+# exp(-87) weight, 8-row blocks): decgate vs the CPU reference at P=4352 cos 0.999873 / argmax 251/256 / KL 5.2e-5
+# (previous: 0.999870 / 250 / 8.2e-5) and at P=16320 0.999848 / 243 / 6.9e-4 (previous: 0.999841 / 243 / 6.0e-4).
+# The joint tree alone at RB 4 is byte-identical to the previous scorer at both prefixes; unroll 2/4 byte-identical
+# to unroll 1. (8 rows a block was ~40% slower at 8k only while kv_cores fell back to 2 cores a kv head for RB 8.)
+G5_RB8_MEASURED = (("llama3", 16, 2, 128),)
+G5_RB8_DEFAULTS = (("ATTN_G5_JT", 1), ("ATTN_G5_JT_U", 4), ("ATTN_KVS_BLOCK_ONLY", 1))
+
+
+def g5_rb8(spec: ModelSpec) -> bool:
+    """A G5_RB8_MEASURED shape on its measured 4-cores-a-kv-head attention (ATTN_KVCORES not forced elsewhere)."""
+    return ((spec.family, spec.num_heads, spec.num_kv_heads, spec.head_dim) in G5_RB8_MEASURED
+            and os.environ.get("ATTN_KVCORES") in (None, "4") and os.environ.get("ATTN_KVSLICE") in (None, "1"))
+
+
+def g5_rb8_flags(spec: ModelSpec) -> list[str]:
+    """The attn.h flags a g5_rb8 shape's G5 core takes by default; a probe variable set in the environment wins."""
+    if not g5_rb8(spec):
+        return []
+    return [f"-D{k}={v}" for k, v in G5_RB8_DEFAULTS if k not in os.environ]
+
+
+def _kvcores4_measured(spec: ModelSpec) -> bool:
+    return (spec.family, spec.num_heads, spec.num_kv_heads, spec.head_dim) in KVCORES4_MEASURED
+
 
 def kv_slices(nh: int, kvh: int, acores: int, share: int = 1, h0s: list[int] | None = None) -> tuple[int, list[int]]:
     """(kv heads a window slice, each core's first kv head), attn.h attn_kvb's rule: clamped inside the row, or with
@@ -130,9 +180,26 @@ KVCORES_MEASURED: dict[str, int] = {"granite": 2}
 
 
 def kv_cores(spec: ModelSpec, nh: int, kvh: int, hd: int, rb: int, kvsl: int) -> int:
-    """Attention cores per kv head: 0 (the head split of attn_cores), 1 or 2 (attn.h ATTN_G5)."""
+    """Attention cores per kv head: 0 (the head split of attn_cores), 1, 2 or 4 (attn.h ATTN_G5)."""
     forced = os.environ.get("ATTN_KVCORES")
+    # An explicit Llama experiment: the existing G5 implementation also handles
+    # four heads. Share each two-KV-head stream between two attention cores.
+    # Keep the measured family table and the old KVCORES probe unchanged.
+    if (os.environ.get("ATTN_G4CORES") == "1" and spec.family == "llama3"
+            and kvsl and nh == 32 and kvh == 8 and hd == 64 and rb == 4):
+        return 1
+    # Qwen3-0.6B: the measured four-row sliced route keeps two query heads on each core.
+    qwen_gqa2 = os.environ.get("ATTN_QWEN_GQA2")
+    if (spec.family == "qwen3" and kvsl and (nh, kvh, hd) == (16, 8, 128)
+            and ((rb == 4 and qwen_gqa2 is None and forced is None)
+                 or (rb in (4, 8) and qwen_gqa2 == "1"))):
+        return 1
     n = int(forced) if forced is not None else KVCORES_MEASURED.get(spec.family, 0)
+    # 4 cores a kv head: each kv head's query heads split evenly over 4 cores (2 a core at 16 over 2) that read
+    # that kv head's window slice. The measured shapes by default, ATTN_KVCORES=4 / 0 forces it on / off.
+    if ((forced == "4" or (forced is None and _kvcores4_measured(spec))) and spec.family == "llama3" and kvsl
+            and kvh * 4 <= 16 and nh % (4 * kvh) == 0 and nh // (4 * kvh) <= 5 and rb in (2, 4, 8)):
+        return 4
     return n if n in (1, 2) and kvsl and kvh == 8 and nh == 5 * kvh and hd == 64 and rb in (4, 8) else 0
 
 
@@ -140,8 +207,61 @@ def kvslice(spec: ModelSpec, acores: int, rb: int, qkv_bias: bool = False, windo
             env: str = "ATTN_KVSLICE", measured: tuple[str, ...] | None = None) -> int:
     """Rows a per-core window element holds (the manifest's `kvslice`); 0 keeps the broadcast (bias: no free column)."""
     forced = os.environ.get(env)
-    on = (forced == "1") if forced is not None else spec.family in (KVSLICE_MEASURED if measured is None else measured)
+    on = (forced == "1") if forced is not None else (spec.family in (KVSLICE_MEASURED if measured is None else measured)
+                                                     or (measured is None and _kvcores4_measured(spec)))
     return rb if on and acores > 1 and rb > 1 and not qkv_bias and not window else 0
+
+
+# Qwen3.5 4B / 9B (2026-12-07, Linux Strix Halo): per-core windows with the ax attention on 8 cores and the G5
+# joint-tree scorer (QWEN35_AX_ACORES8 / QWEN35_AX_G5, designs/layer_x/xlayer.py). 32 greedy tokens identical after
+# 300- and 2,100-token block prefills; synthetic 32,512-row decode 213 -> 134 ms (4B). QWEN35_AX_KVSLICE=0 restores it.
+QWEN35_AX_KVSLICE_MEASURED = ((2560, 9216, 16, 4, 256), (4096, 12288, 16, 4, 256))
+
+
+def qwen35_ax_kvslice(spec: ModelSpec, a: AttnKnobs, paired: bool = False) -> int:
+    """Rows a per-core window element holds on the dense Qwen3.5 ax stream (designs/layer_x/ax.py), 0 for the broadcast.
+    One kv head a core (NH / KVH heads each), the four-row block route; on by default for the measured shapes."""
+    shape = (spec.hidden, spec.intermediate, spec.num_heads, spec.num_kv_heads, spec.head_dim)
+    forced = os.environ.get("QWEN35_AX_KVSLICE")
+    on = forced == "1" if forced is not None else shape in QWEN35_AX_KVSLICE_MEASURED
+    if not on or spec.family != "qwen35" or spec.num_experts or paired:
+        return 0
+    return a.RB if a.RB > 1 and a.ACORES == spec.num_kv_heads and a.NHL == spec.num_heads // spec.num_kv_heads else 0
+
+
+# The merged dense image (designs/layer_x/dux.py, Ternary Bonsai 2 / 2.5): the window in two half-row slices, kv
+# heads [0, KVH / 2) to attention cores 0 .. ACORES / 2 - 1 and the rest to the others, each on its own shim channel.
+DUX_KVSLICE_MEASURED: tuple[tuple[int, ...], ...] = ((5120, 17408, 24, 4, 256),)   # Ternary Bonsai 2 / 2.5 27B
+
+
+def qwen35_dux_kvslice(spec: ModelSpec, a: AttnKnobs, paired: bool = False) -> int:
+    """Rows a window element holds on dux.py's two slice streams, 0 for its broadcast window (DUX_KVSLICE=0 / 1 forces)."""
+    shape = (spec.hidden, spec.intermediate, spec.num_heads, spec.num_kv_heads, spec.head_dim)
+    forced = os.environ.get("DUX_KVSLICE")
+    on = forced == "1" if forced is not None else shape in DUX_KVSLICE_MEASURED
+    t2 = bool(spec.quant_map) and all(f == "t2" for f in spec.quant_map.values())   # the merged image's spec
+    if not on or not t2 or spec.family != "qwen35" or spec.num_experts or paired or a.RB < 2 or a.ACORES % 2:
+        return 0
+    half, kvs, grp = a.ACORES // 2, spec.num_kv_heads // 2, spec.num_heads // spec.num_kv_heads
+    # every core's heads lie in its half's kv heads
+    ok = spec.num_kv_heads % 2 == 0 and all((c * a.NHL // grp) // kvs == ((c + 1) * a.NHL - 1) // grp // kvs == c // half
+                                            for c in range(a.ACORES))
+    return a.RB if ok and a.ACORES * a.NHL == spec.num_heads else 0
+
+
+# dux.py with 12 attention cores of 2 heads (rows 3 and 5, og in two memtile joins): at 32K the 6-core walk is
+# compute-bound per core. DUX_ACORES=6 at export gives the 6 x 4 split back.
+DUX_ACORES12_SHAPES: tuple[tuple[int, ...], ...] = ((5120, 17408, 24, 4, 256),)
+
+
+def dux_acores(spec: ModelSpec, a: AttnKnobs) -> AttnKnobs:
+    """The knobs with dux.py's attention core count applied (DUX_ACORES: 6 or 12)."""
+    shape = (spec.hidden, spec.intermediate, spec.num_heads, spec.num_kv_heads, spec.head_dim)
+    t2 = bool(spec.quant_map) and all(f == "t2" for f in spec.quant_map.values())
+    want = int(os.environ.get("DUX_ACORES", "12" if shape in DUX_ACORES12_SHAPES else "0"))
+    if want != 12 or not t2 or spec.family != "qwen35" or spec.num_experts or a.ACORES != 6 or a.RB < 2:
+        return a
+    return replace(a, ACORES=12, NHL=spec.num_heads // 12)
 
 
 # The L-row pass (designs/dxl) joins by its own measurement: ROWS PASS and Uno identical on its kernels.
@@ -150,7 +270,6 @@ DXL_KVSLICE_MEASURED: tuple[str, ...] = ("granite",)
 
 def dxl_kvslice(spec: ModelSpec, acores: int, rb: int, qkv_bias: bool = False, window: int = 0) -> int:
     return kvslice(spec, acores, rb, qkv_bias, window, "ATTN_DXL_KVSLICE", DXL_KVSLICE_MEASURED)
-
 
 
 # Both designs put attention core c at Tile(2 + c, 3) and its og drain at Tile(3 + c, 0):
@@ -259,11 +378,28 @@ def knobs(spec: ModelSpec, nh: int, hpo: int) -> AttnKnobs:
         # (__mulsf3 / __divsf3 for three scalar operations) went to attn.h ATTN_INTFP's
         # integer routines, bit-identical, which is what makes RB 4 fit with room to spare.
         # An unmeasured gated family keeps 1.
+        # ... except Ternary Bonsai 2 27B (the all-t2 spec, whose layer kernels are the merged
+        # image designs/layer_x/dux.py): FOUR, with the single-row kernel retired there too, as
+        # attn.h ATTN_BLOCK_WIN (the window in whole blocks, the new row in a block of its own --
+        # the block-only walk reordered for dux.py, whose attention cores take the window before the
+        # new row's k and v). Measured against RB 1 on the greedy gates (OPEN-ATTN-CONTEXT).
         gated256 = spec.head_dim >= 256 and spec.attn_gate
-        block_ok = gated256 and spec.family in BLOCK_ONLY_MEASURED
-        cap = 4 if (spec.head_dim < 256 or block_ok) else (1 if (spec.attn_gate or nhl > 2) else 2)
+        # These Qwen3.5 GGUF decode and verifier images were checked together at four rows.
+        qwen35_shape = (spec.hidden, spec.intermediate, nh, spec.num_kv_heads, spec.head_dim)
+        qwen35_block = (spec.family == "qwen35"
+                        and qwen35_shape in ((2048, 6144, 8, 2, 256),
+                                             (2560, 9216, 16, 4, 256),
+                                             (4096, 12288, 16, 4, 256))
+                        and os.environ.get("QWEN35_GGUF_BLOCK") == "1"
+                        and os.environ.get("OPEN_LAYER_ONE_CTX") != "1"
+                        and os.environ.get("QWEN35_GGUF_AX_BLOCK4") == "1")
+        block_ok = gated256 and (spec.family in BLOCK_ONLY_MEASURED or qwen35_block)
+        t2 = bool(spec.quant_map) and all(f == "t2" for f in spec.quant_map.values())
+        cap = 4 if (spec.head_dim < 256 or block_ok or (spec.attn_gate and t2)) else (1 if (spec.attn_gate or nhl > 2) else 2)
         rb = max((r for r in (4, 2, 1) if r <= cap and (r * block_lanes(nhl)) in (8, 16, 32)), default=1)
         if spec.family in BLOCK8_MEASURED and rb == 4 and nhl == 8 and spec.head_dim == 64:
+            rb = 8
+        if rb == 4 and g5_rb8(spec):
             rb = 8
         rb = _probe_rb(rb, nhl)
         # The retirement is the block kernel's OWN cost model, so it follows rb: an

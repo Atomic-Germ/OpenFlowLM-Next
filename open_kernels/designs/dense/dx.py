@@ -56,7 +56,8 @@ from ironutil import Pipeline, include_dirs, piece_tap  # noqa: E402
 import ln_split as LS  # noqa: E402
 from recipes.load import current_spec  # noqa: E402
 from recipes.families import for_spec  # noqa: E402
-from recipes.attnknobs import TREE8_STACK, kv_cores, kv_slices, kvslice, tree8, tree8_flags  # noqa: E402
+from recipes.attnknobs import TREE8_STACK, g5_expa, g5_rb8_flags, hi_only_flags, kv_cores, kv_slices, kvslice, tree8, tree8_flags  # noqa: E402
+from recipes.dense_precision import q8_projections, ROLES  # noqa: E402
 from recipes.dense import one_context, stream_knobs  # noqa: E402
 from recipes.qwen36moe import BAND_ROWS, ELEM, band_bytes, roundup  # noqa: E402
 from aie.helpers.taplib import TensorAccessPattern  # noqa: E402
@@ -66,6 +67,10 @@ if int(os.environ.get("GEMV_SCALES_F32", 0)) and SPEC.quant != "q4_1_f32":
     # the export builds this design twice: q4nx chunks and GGUF-direct f32-scale chunks
     from dataclasses import replace
     SPEC = replace(SPEC, quant="q4_1_f32")
+if int(os.environ.get("GEMV_Q4_0", 0)) and SPEC.quant != "q4_0":
+    # and, for a Q4_0-native GGUF view (gemma4 G4_Q40), 4608-B chunks without a min plane
+    from dataclasses import replace
+    SPEC = replace(SPEC, quant="q4_0")
 QR = for_spec(SPEC)      # dense, or lfm2 for its attention layers
 R = QR.recipe(SPEC)
 L, G = R.layout, R.geo
@@ -79,14 +84,22 @@ assert not G.GATE, "dx.py: the Qwen3 dense recipe has no attention gate"
 
 # GGUF-direct pools (spec.quant == "q4_1_f32"): f32-scale chunks, the gemv
 # wrappers compiled with the f32-scale define and the gemv_q4s32 symbol prefix.
+# A Q4_0-native view (spec.quant == "q4_0"): the bf16 d plane alone, m = -8 d on the
+# core, under the gemv_q40 prefix.
 F32 = SPEC.quant == "q4_1_f32"
+Q40 = SPEC.quant == "q4_0"
 CH = QR.chunk_bytes(SPEC.quant)
-GEMV_DEF = ["-DGEMV_Q4_SCALES_F32=1", "-DGEMV_Q4_PREFIX=gemv_q4s32"] if F32 else []
-GYSYM = "gemv_q4s32_gy" if F32 else "gemv_q4_gy"
-GMSYM = "gemv_q4s32_gms" if F32 else "gemv_q4_gms"
+GEMV_DEF = (["-DGEMV_Q4_SCALES_F32=1", "-DGEMV_Q4_PREFIX=gemv_q4s32"] if F32 else
+            ["-DGEMV_Q4_0_NATIVE=1", "-DGEMV_Q4_PREFIX=gemv_q40"] if Q40 else [])
+# debug: DX_NULL=1 compiles the q4_1 GEMV arithmetic out and keeps every DMA (gemv_q4.h GEMV_NULL), for
+# timing a layer's stream floor; the output is garbage. Not in the build key: give it its own --build-root.
+if int(os.environ.get("DX_NULL", 0)):
+    GEMV_DEF = GEMV_DEF + ["-DGEMV_NULL"]
+GYSYM = "gemv_q4s32_gy" if F32 else "gemv_q40_gy" if Q40 else "gemv_q4_gy"
+GMSYM = "gemv_q4s32_gms" if F32 else "gemv_q40_gms" if Q40 else "gemv_q4_gms"
 
 
-Q8 = SPEC.q8_roles              # the roles the container stores at q8 (OPEN-QUANT-Q8); usually empty
+Q8 = q8_projections(SPEC) if SPEC.tensor_quant else SPEC.q8_roles
 
 
 def per_band(K):
@@ -100,11 +113,15 @@ def n_groups(K):
 # A q8 projection's band is the same 64 rows and twice the bytes: four 16-row half-tiles
 # per k-tile instead of two chunks (designs/gemv_q4/gemv_q8.h). A q4_1 role gets exactly
 # today's numbers, so a model with no q8 role builds the design it always built.
+def is_q8(role):
+    return (role if SPEC.tensor_quant else ROLES.get(role, role)) in Q8
+
+
 def role_band_bytes(role, K):
     # The q4_1 side is F32-aware: the GGUF-direct f32-scale build (SPEC.quant ==
     # "q4_1_f32") uses 6144-byte chunks rather than q4nx's 5120.
     b = QR.band_bytes(K, SPEC.quant)
-    return 2 * b if role in Q8 else b
+    return 2 * b if is_q8(role) else b
 
 
 def role_per_band(role, K):
@@ -116,10 +133,16 @@ def role_groups(role, K):
 
 
 def role_rs(role):
-    return 4 if role in Q8 else 2
+    return 4 if is_q8(role) else 2
 
 
-NEED_Q4_GY = any(r not in Q8 for r in ("attn", "ffn"))
+# q | k | v bands a main core runs. KVJOIN (recipes/dense.kv_join_cores): k | v are banded as one
+# 2*KVW-row run, so a core gets QKV_KVB bands of it (one at MiniCPM5-2B's 256-wide kv on 8 cores).
+QKV_KVB = 2 * KVW // BAND_ROWS // N_CORES if G.KVJOIN else 2 * G.KV_PC
+QKV_PC = G.Q_PC + QKV_KVB
+assert not G.KVJOIN or (QKV_KVB * BAND_ROWS * N_CORES == 2 * KVW and not SPEC.tensor_quant), "dx.py: KVJOIN geometry"
+
+NEED_Q4_GY = any(not is_q8(r) for r in ("attn_q", "ffn_down"))
 NEED_Q4_GMS = "ffn" not in Q8
 
 # A container that MIXES formats needs BOTH GEMV bodies on the main core, and 16 KB of
@@ -127,7 +150,7 @@ NEED_Q4_GMS = "ffn" not in Q8
 # On a mixed spec ONLY, the q4_1 pair folds into one `gemv_q4_gyms` with a runtime
 # destination (dst < 0 -> the band's y element, dst >= 0 -> ms + dst) and the GEMV TUs are
 # compiled -Oz. An all-q4_1 or an all-q8 spec keeps today's entries, flags and call order.
-MIXED = bool(Q8) and NEED_Q4_GY and NEED_Q4_GMS
+MIXED = not SPEC.tensor_quant and bool(Q8) and NEED_Q4_GY and NEED_Q4_GMS
 GEMV_OS = ["-Oz"] if MIXED else OS
 
 
@@ -152,19 +175,24 @@ def bt(total, off, n):
     return TensorAccessPattern((1, total), off, [1, 1, 1, n], [0, 0, 0, 1])
 
 
-ATTN_FLAGS = QR.attn_flags(G, QR.probe_env().items())  # recipes/dense.py: the one list, shared with the gate
+ATTN_FLAGS = QR.attn_flags(G, QR.probe_env().items())
+ATTN_FLAGS.extend(hi_only_flags(SPEC))
 QKVB = G.QKVB
-QLOCAL = bool(G.QLOCAL)
-NPTAB, CSE = G.PTAB_ELEMS, G.PTAB_CS_ELEM              # elements per position record; which holds cos / sin
-if NPTAB > 1:
-    ATTN_FLAGS.append("-DATTN_PTAB_SPLIT=1")
-for _k, _v in QR.probe_env().items():               # ATTN_NULL / ATTN_ABL: see attn.h.
-    if _k not in ("ATTN_RB", "ATTN_FAST", "ATTN_TREE8", "ATTN_KVSLICE", "DX_WRING", "DX_WORDER", "DX_ONECTX"):   # RB is in the flags above via G.RB; FAST picks G itself.
-        ATTN_FLAGS.append(f"-D{_k}={_v}")              # In the build key -- recipes/cache.py.
+QLOCAL = bool(G.QLOCAL)                                # attn.h ATTN_QLOCAL (Gemma 4): see _attn
+X_DEPTH = max(2, G.XN_ELEMS, G.XM_ELEMS)                # x elements the norms take in one go
+OG_STREAM = G.OG_ELEMS > X_DEPTH                        # o's og elements one at a time (Gemma 4 global)
+NPTAB, CSE = G.PTAB_ELEMS, G.PTAB_CS_ELEM      # elements per position record; which holds cos / sin
 ACORES, NHL, RB = G.ACORES, G.NHL, G.RB
 NSHIM = 8                                              # NPU2 shim columns, two MM2S channels each
-KVSL = kvslice(SPEC, ACORES, RB, QKVB, G.WINDOW) > 0    # per-core windows on their own channels (OPEN-ATTN-KVSLICE)
-KVC = kv_cores(SPEC, G.NH, G.KVH, G.HD, RB, KVSL)       # attention cores per kv head (attn.h ATTN_G5): 0, 1 or 2
+# per-core windows on their own channels (OPEN-ATTN-KVSLICE); a recipe may set them itself (gemma4.dx_geometry)
+KVSL = (G.KVSLICE or kvslice(SPEC, ACORES, RB, QKVB, G.WINDOW)) > 0
+AWIDE = bool(G.AWIDE)                                  # attention cores on row 4, og joined in memtiles (gemma4)
+if AWIDE or G.KVSLICE:
+    # the block kernel beside the single-row one at head dim 256 / 512 (and Gemma 4's v norm) overflowed
+    # program memory by up to 448 B at 2 rows a call: the integer scalar routines and one exponential, both
+    # bit-identical, leave 656 B free at 4
+    ATTN_FLAGS.extend(["-DATTN_INTFP=1", "-DATTN_EXP32=1"])
+KVC = kv_cores(SPEC, G.NH, G.KVH, G.HD, RB, KVSL)       # attention cores per kv head (attn.h ATTN_G5): 0, 1, 2 or 4
 GRP = G.NH // G.KVH
 if KVC == 2:
     SPLIT = (3, 2)                                     # the 5 heads of a kv head: the longer part sets the pace
@@ -172,8 +200,8 @@ if KVC == 2:
     CORE_NHL = [SPLIT[c % 2] for c in range(ACORES)]
     CORE_H0 = [(c // 2) * GRP + (0 if c % 2 == 0 else SPLIT[0]) for c in range(ACORES)]
     NHL = max(SPLIT)
-elif KVC:
-    ACORES, NHL = G.KVH, GRP
+elif KVC:                                              # KVC cores a kv head, its GRP heads split evenly
+    ACORES, NHL = KVC * G.KVH, GRP // KVC
 if KVC:
     ATTN_FLAGS = [f for f in ATTN_FLAGS if not f.startswith("-DATTN_NHL=")] + [f"-DATTN_NHL={NHL}"]
 if KVC != 2:
@@ -182,20 +210,40 @@ T8 = tree8(SPEC, NHL, G.RB, G.HD)
 if T8:
     ATTN_FLAGS.extend(tree8_flags(4))
 elif KVC:                                              # TREE8's companions, the G5 tree in its place
-    ATTN_FLAGS.extend([f for f in tree8_flags(4) if not f.startswith("-DATTN_TREE8")] + ["-DATTN_G5=1"])
+    ATTN_FLAGS.extend([f for f in tree8_flags(4) if not f.startswith("-DATTN_TREE8")
+                       and not (f.startswith("-DATTN_T8_UNROLL=") and "ATTN_T8_UNROLL" in os.environ)] + ["-DATTN_G5=1"])
+    if GRP != 5 and "ATTN_EXPA" not in os.environ:
+        # Other G5 shapes keep vexpN unless measured (EXPA2_MEASURED: MiniCPM5-2B). Granite's
+        # measured G5 default uses EXPA=2; that is a separate arithmetic change.
+        ATTN_FLAGS = [f for f in ATTN_FLAGS if not f.startswith("-DATTN_EXPA=")]
+        ATTN_FLAGS.append(f"-DATTN_EXPA={g5_expa(SPEC)}")      # EXPA2_MEASURED shapes take the fused exponential
+    if KVC == 4 and NHL == 2 and RB in (4, 8):
+        ATTN_FLAGS.extend(g5_rb8_flags(SPEC))                   # G5_RB8_MEASURED: joint-tree scorer, block-only walk
+    if KVC == 1 and NHL == 2 and SPEC.family == "qwen3":
+        if "ATTN_G5_JT" not in os.environ:
+            ATTN_FLAGS.append("-DATTN_G5_JT=1")
+        if os.environ.get("ATTN_G5_JT", "1") == "1" and "ATTN_G5_JT_U" not in os.environ:
+            ATTN_FLAGS.append("-DATTN_G5_JT_U=2")
 if KVSL:
-    KVS, KVB = kv_slices(G.NH, G.KVH, ACORES, 2 if KVC else 1, CORE_H0)
-    KW_GROUPS = sorted(set(KVB))                       # one window stream per distinct slice, read by its cores
     _mm2s = [0] * NSHIM                                # this design's own shim MM2S producers: lni, w_c, x, ain
     for _c in [0, 1, 2] + list(range(N_CORES)):
         _mm2s[_c] += 1
     KW_COLS = [c for c in range(NSHIM) if _mm2s[c] < 2]
+    # The cores of `share` kv heads read one stream when one slice a core needs more streams than
+    # there are free channels (Gemma 4's local layers on 8 cores: 8 kv heads, 5 free columns -> 4 pairs).
+    KV_SHARE = 2 if KVC and G.KVH > len(KW_COLS) else 1    # pairs only when one stream a kv head does not fit
+    while not KVC and len(set(kv_slices(G.NH, G.KVH, ACORES, KV_SHARE, CORE_H0)[1])) > len(KW_COLS) \
+            and G.KVH % (2 * KV_SHARE) == 0 and G.NH // ACORES <= G.NH // G.KVH:
+        KV_SHARE *= 2
+    KVS, KVB = kv_slices(G.NH, G.KVH, ACORES, KV_SHARE, CORE_H0)
+    KW_GROUPS = sorted(set(KVB))                       # one window stream per distinct slice, read by its cores
     assert len(KW_COLS) >= len(KW_GROUPS), (f"dx.py KVSLICE: {len(KW_GROUPS)} window streams need a free shim MM2S "
                                             f"channel each and only columns {KW_COLS} have one; build with ATTN_KVSLICE=0")
     ATTN_FLAGS.append(f"-DATTN_KVS={KVS}")
-    if KVC:
+    if KV_SHARE > 1:
         ATTN_FLAGS.append("-DATTN_KVB_ALIGN=1")
     E_W = RB * 2 * KVS * G.HD * 2                      # one element: RB rows of [K slice | V slice]
+KW_DEPTH = int(os.environ.get("DX_KW_DEPTH", 2))           # probe: window ring depth
 ASTACK = TREE8_STACK if (T8 or KVC) else 0x1800
 WRING, WORDER = stream_knobs(SPEC)                     # OPEN-DECODE-STREAM
 ONE_CTX = one_context(SPEC)                            # the head runs on these cores, as a second stream
@@ -208,6 +256,13 @@ assert not ONE_CTX or (L.LMHEAD_BANDS % N_CORES == 0 and not G.SANDWICH and NEED
 OGH = min(NHL, G.HPO)                                  # heads in one og element (attn.h's kOGH)
 N_OG = NHL // OGH                                      # og elements a core emits
 LN_FLAGS = [f"-DLN_N={HID}", f"-DLN_EPS={G.EPS:g}f"]
+# The quarter norm helper (recipes/dense.py norm_quarter): HID-byte elements. ln_add2 / ln_add3 are
+# compiled at LN_N = HID / 2, whose "half" is then a quarter of HID; ln_nrq at the model's width.
+NORM_Q = bool(G.NORM_Q)
+ELQ = HID                                              # bytes: a quarter of x in f32, a half of w / xn in bf16
+LN_FLAGS_Q = [f"-DLN_N={HID // 2}", f"-DLN_EPS={G.EPS:g}f"]
+assert not NORM_Q or (not ONE_CTX and not G.SANDWICH and SPEC.norm_groups == 1), \
+    "dx.py: the quarter norm helper serves the plain residual chain only"
 if SPEC.norm_groups != 1:                  # ln.h defaults it to 1; adding the flag would change
     LN_FLAGS.append(f"-DLN_GROUPS={SPEC.norm_groups}")   # every other family's build line (K2: 2)
 
@@ -221,6 +276,7 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
     tab_ty = np.ndarray[(G.TAB_BYTES,), np.dtype[np.uint8]]
     ms_ty = np.ndarray[(G.MS_FLOATS,), np.dtype[np.float32]]
     u8_ln = np.ndarray[(ELN,), np.dtype[np.uint8]]
+    u8_lq = np.ndarray[(ELQ,), np.dtype[np.uint8]]          # the quarter helper's element (NORM_Q)
     u8_a = np.ndarray[(E_A,), np.dtype[np.uint8]]
     u8_ab = np.ndarray[(E_A // 2,), np.dtype[np.uint8]]    # the same heads of a bf16 bias
     pool_ty = np.ndarray[(L.POOL_BYTES,), np.dtype[np.uint8]]
@@ -267,8 +323,13 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
     f_nr = ef("ln_nr", LINL / "ln_nr.cc", [u8_ln] * 4, LN_FLAGS)
     f_lny = ef("ln_y", LN / "ln_y.cc", [u8_ln] * 5 + [i32], LN_FLAGS)
     f_lnx = ef("ln_xn", LN / "ln_xn.cc", [u8_ln] * 6, LN_FLAGS)
-    f_add3 = ef("ln_add3", LN / "ln_add3.cc", [u8_ln] * 4, LN_FLAGS) if G.DOWN_SPLIT else None
-    f_add2 = ef("ln_add2", LN / "ln_add2.cc", [u8_ln] * 3, LN_FLAGS) if G.NORM_SPLIT else None
+    if NORM_Q:
+        f_add3 = ef("ln_add3", LN / "ln_add3.cc", [u8_lq] * 4, LN_FLAGS_Q) if G.DOWN_SPLIT else None
+        f_add2 = ef("ln_add2", LN / "ln_add2.cc", [u8_lq] * 3, LN_FLAGS_Q)
+        f_nrq = ef("ln_nrq", LN / "ln_nrq.cc", [u8_lq] * 6 + [i32], LN_FLAGS)
+    else:
+        f_add3 = ef("ln_add3", LN / "ln_add3.cc", [u8_ln] * 4, LN_FLAGS) if G.DOWN_SPLIT else None
+        f_add2 = ef("ln_add2", LN / "ln_add2.cc", [u8_ln] * 3, LN_FLAGS) if G.NORM_SPLIT else None
     f_nr32 = ef("ln_nr32", LN / "ln_nr32.cc", [u8_ln] * 4 + [i32], LN_FLAGS) if G.SANDWICH else None
     pz = [u8_a] if NPTAB > 1 else []                        # the record's second element
     f_meta = ef("attn_meta", ATTN / "attn_meta.cc", [u8_a, u8_a] + pz + [bhd, bhd, fcs, pb_ty], ATTN_FLAGS)
@@ -321,12 +382,17 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
     # The x stream: the activation elements the main cores take in one go (the layer's
     # norms and the o projection's table). At HID 4096 that is two elements; at HID 5120
     # (Qwen3-14B) it is three, and the fifo has to hold as many as the largest acquire.
-    of_x = ObjectFifo(x_ty, name="x", depth=max(2, G.XN_ELEMS, G.OG_ELEMS, G.XM_ELEMS))
-    of_lni = ObjectFifo(u8_ln, name="lni", depth=3 if G.NORM_SPLIT else 5)
-    of_lno = ObjectFifo(u8_ln, name="lno", depth=1)      # one output element at a time (8 KB elements at 4096 wide)
+    # o's table streams instead (OG_STREAM) when og alone is wider than the norms.
+    of_x = ObjectFifo(x_ty, name="x", depth=X_DEPTH if OG_STREAM else max(X_DEPTH, G.OG_ELEMS))
+    if NORM_Q:                                           # five quarter inputs held at most (ln_split.quarter_norm)
+        of_lni = ObjectFifo(u8_lq, name="lni", depth=5)
+        of_lno = ObjectFifo(u8_lq, name="lno", depth=1)
+    else:
+        of_lni = ObjectFifo(u8_ln, name="lni", depth=3 if G.NORM_SPLIT else 5)
+        of_lno = ObjectFifo(u8_ln, name="lno", depth=1)      # one output element at a time (8 KB elements at 4096 wide)
     of_ain = ObjectFifo(u8_a, name="ain", depth=max(4, 1 + NPTAB + 1) if KVSL else max(4, 2 * RB + 2, 1 + NPTAB + 1))   # a block is acquired at once
     # Two block elements: the DMA fills the next block while the core computes this one.
-    of_kw = [ObjectFifo(u8_w, name=f"kw{g}", depth=2) for g in range(len(KW_GROUPS))] if KVSL else []
+    of_kw = [ObjectFifo(u8_w, name=f"kw{g}", depth=KW_DEPTH) for g in range(len(KW_GROUPS))] if KVSL else []
     # Attention over ACORES cores: heads are independent, so each core owns NHL of
     # them and drains its own og element. Separate fifos + separate drains at
     # offsets is the pattern the GEMV cores already use below; a memtile join()
@@ -336,10 +402,10 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
     # element at HPO -- and with it ACORES at NH/HPO. An og element is now the core's own
     # heads, and core 0 has a fifo like every other core.
     of_aout = ObjectFifo(brow, name="aout", depth=2)
-    if KVC:
+    if KVC or AWIDE:
         # more og streams than free shim S2MM channels: consecutive cores join in memtiles (at most 6 inputs each)
         # the weight ring holds S2MM channel 0 of every memtile, so a join there takes 5 at most
-        OGJ_N = 4 if KVC == 1 or WRING else 6
+        OGJ_N = 4 if KVC == 1 or AWIDE or WRING else 6
         OGJ = [list(range(g, min(g + OGJ_N, ACORES))) for g in range(0, ACORES, OGJ_N)]
         ogj_ty = [np.ndarray[(sum(CORE_NHL[c] for c in cs) * G.HD,), np.dtype[bfloat16]] for cs in OGJ]
         of_ogj = [ObjectFifo(ogj_ty[j], name=f"ogj{j}", depth=1) for j in range(len(OGJ))]
@@ -375,7 +441,7 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
 
     def role_bands(win, yout, tab, K, role, nbands, KK, ms=None):
         """`nbands` bands of a KK-wide projection of `role`, at that role's weight format."""
-        if role in Q8:
+        if is_q8(role):
             gemv_bands(win, yout, tab, K["gy8"], nbands, role_groups(role, KK), role_per_band(role, KK), 4)
         elif MIXED:
             gemv_bands(win, yout, tab, K["gyms"], nbands, n_groups(KK), per_band(KK), 2, ms)
@@ -414,7 +480,11 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
         for i in range(G.XN_ELEMS):
             f_prep(xe[i], tab, HID, i)
         if mode is None:
-            role_bands(win, yout, tab, K, "attn", G.Q_PC + 2 * G.KV_PC, HID, ms)
+            if SPEC.tensor_quant:
+                for projection, count in (("attn_q", G.Q_PC), ("attn_k", G.KV_PC), ("attn_v", G.KV_PC)):
+                    role_bands(win, yout, tab, K, projection, count, HID, ms)
+            else:
+                role_bands(win, yout, tab, K, "attn", QKV_PC, HID, ms)
         else:
             # read after the x data landed: read at the barrier, it was the previous dispatch's word
             gemv_bands(win, yout, tab, K["gy"], mode[1], n_groups(HID), per_band(HID), 2)
@@ -429,22 +499,23 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
 
     def layer_tail(win, xin, yout, tab, ms, K, band, f_prep, f_prepf, f_silu, ng_u):
         # o against og (K = QW)
-        if G.OG_ELEMS <= 2:
+        if not OG_STREAM:
             oe = acq(xin, G.OG_ELEMS)
             for i in range(G.OG_ELEMS):
                 f_prep(oe[i], tab, QW, i)
-            role_bands(win, yout, tab, K, "attn", G.O_PC, QW, ms)
+            role_bands(win, yout, tab, K, "attn_output", G.O_PC, QW, ms)
             xin.release(G.OG_ELEMS)
         else:
             # Gemma 4's global layers: q is 16 x 512 wide, so og is four x elements and the
             # depth-2 x fifo cannot hold it at once. The prep places each element in the
             # table by its index, so taking them one at a time -- as down's h already does --
-            # builds the same table; every family with og <= 2 elements is untouched.
+            # builds the same table. phlegm: OG_STREAM (og wider than the norms' X_DEPTH)
+            # rather than upstream's og > 2, so Qwen3-14B's og 3 keeps its one-go acquire.
             for i in range(G.OG_ELEMS):
                 oe1 = xin.acquire(1)
                 f_prep(oe1, tab, QW, i)
                 xin.release(1)
-            role_bands(win, yout, tab, K, "attn", G.O_PC, QW, ms)
+            role_bands(win, yout, tab, K, "attn_output", G.O_PC, QW, ms)
         if stop == 2:
             return
         # up | gate per band against xm (K = HID), silu -> h band
@@ -477,7 +548,7 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
                 he = xin.acquire(1)
                 f_prepf(he, tab, k, i)
                 xin.release(1)
-            role_bands(win, yout, tab, K, "ffn", G.DOWN_PC, k, ms)
+            role_bands(win, yout, tab, K, "ffn_down", G.DOWN_PC, k, ms)
 
     def ln_body(ain, aout, f_nr, f_lny, f_lnx, *rest):
         if not ONE_CTX:
@@ -594,14 +665,21 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
         ain.release(1 + NPTAB)
         if QLOCAL:
             # every core still takes every q element off the broadcast, but stores only its
-            # own heads' -- numbered from 0, which is where attn.h ATTN_QLOCAL looks for them
-            assert bias_in is None and h0 % G.HPE == 0 and NHL % G.HPE == 0
-            e0, ne = h0 // G.HPE, NHL // G.HPE
+            # own heads' -- numbered from 0, which is where attn.h ATTN_QLOCAL looks for them.
+            # A core of fewer heads than an element holds takes its part of one element, and
+            # attn_q's index is then where in it they start.
+            assert bias_in is None
+            if NHL >= G.HPE:
+                assert h0 % G.HPE == 0 and NHL % G.HPE == 0
+                e0, ne = h0 // G.HPE, NHL // G.HPE
+            else:
+                assert G.HPE % NHL == 0 and h0 % NHL == 0
+                e0, ne = h0 // G.HPE, 1
             for n_skip in (e0, None, G.Q_AIN_ELEMS - e0 - ne):
                 if n_skip is None:
                     for h in range_(ne):
                         e = ain.acquire(1)
-                        f_q(e, qn, cs, qs, h)
+                        f_q(e, qn, cs, qs, h if NHL >= G.HPE else h0 % G.HPE)
                         ain.release(1)
                 elif n_skip > 0:
                     for _ in range_(n_skip):
@@ -735,11 +813,20 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
             return body
 
     # ONE_CTX, per main core and the ln core (last): [layer passes after the first phase, first-phase bands]
-    modes = ([Buffer(np.ndarray[(16,), np.dtype[np.int32]], name=f"mode{c}", initial_value=np.zeros(16, np.int32),
+    modes =([Buffer(np.ndarray[(16,), np.dtype[np.int32]], name=f"mode{c}", initial_value=np.zeros(16, np.int32),
                      use_write_rtp=True) for c in range(N_CORES + 1)] if ONE_CTX else [])
     bars = [WorkerRuntimeBarrier() for _ in range(N_CORES + 1)] if ONE_CTX else []
     mode_args = (lambda c: [modes[c], bars[c]]) if ONE_CTX else (lambda c: [])
-    if G.NORM_SPLIT:
+    if ONE_CTX:
+        workers = [Worker(ln_body, fn_args=[of_lni.cons(), of_lno.prod(), f_nr, f_lny, f_lnx] + ([f_nr32] if G.SANDWICH else [])
+                          + mode_args(N_CORES), tile=Tile(0, 3), stack_size=0x1800)]
+    elif NORM_Q:
+        # The quarter helper (open_kernels/ln_split.py): at HID 7168 even the split form's 14 KB
+        # elements do not fit the norm core.
+        body = LS.ln_quarter_body3 if G.DOWN_SPLIT else LS.ln_quarter_body
+        workers = [Worker(body, fn_args=[of_lni.cons(), of_lno.prod(), f_nrq, f_add2] + ([f_add3] if G.DOWN_SPLIT else []),
+                          tile=Tile(0, 3), stack_size=0x1800)]
+    elif G.NORM_SPLIT:
         # The norm helper streams (open_kernels/ln_split.py): at HID 5120 the fused form's
         # five 10 KB input elements do not fit the norm core's 64 KB.
         if G.DOWN_SPLIT:
@@ -752,8 +839,8 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
         workers = [Worker(ln_body3, fn_args=[of_lni.cons(), of_lno.prod(), f_nr, f_lny, f_lnx, f_add3],
                           tile=Tile(0, 3), stack_size=0x1800)]
     else:
-        workers = [Worker(ln_body, fn_args=[of_lni.cons(), of_lno.prod(), f_nr, f_lny, f_lnx] + ([f_nr32] if G.SANDWICH else [])
-                          + mode_args(N_CORES), tile=Tile(0, 3), stack_size=0x1800)]
+        workers = [Worker(ln_body, fn_args=[of_lni.cons(), of_lno.prod(), f_nr, f_lny, f_lnx] + ([f_nr32] if G.SANDWICH else []),
+                          tile=Tile(0, 3), stack_size=0x1800)]
     for c in range(N_CORES):
         workers.append(Worker(main_body, fn_args=[of_w[c].cons(), of_x.cons(), of_y[c].prod(),
                                                    Buffer(tab_ty, name=f"tab{c}"), Buffer(ms_ty, name=f"ms{c}")]
@@ -769,7 +856,7 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
     bcons = (lambda: [of_abias.cons()]) if QKVB else (lambda: [])
     kwc = (lambda c: [of_kw[KW_GROUPS.index(KVB[c])].cons()]) if KVSL else (lambda c: [])
     # rows 4 and 5 are idle in dx; at two cores a kv head the pair shares a column
-    att_tile = ((lambda c: Tile(c // 2, 4 + c % 2)) if KVC == 2 else (lambda c: Tile(c, 4)) if KVC
+    att_tile = ((lambda c: Tile(c // 2, 4 + c % 2)) if KVC == 2 else (lambda c: Tile(c % 8, 4 + c // 8)) if KVC or AWIDE
                 else (lambda c: Tile(2 + c, 3)))
     workers.append(Worker(attn_body, fn_args=[of_ain.cons()] + kwc(0) + bcons() + [of_aout.prod(), of_og[0].prod()] + abufs(0) + afns(0),
                           tile=att_tile(0), stack_size=ASTACK))
@@ -778,15 +865,17 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
         workers.append(Worker(make_attn_body(c), fn_args=[of_ain.cons()] + kwc(c) + bcons() + [of_og[c].prod()] + abufs(c) + afns(c),
                               tile=att_tile(c), stack_size=ASTACK))
 
-    BB_H, BB_Q, BB_F = (role_band_bytes("attn", HID), role_band_bytes("attn", QW),
-                        role_band_bytes("ffn", FF))
+    BB_H, BB_Q, BB_F = (role_band_bytes("attn_q", HID), role_band_bytes("attn_output", QW),
+                        role_band_bytes("ffn_down", FF))
+    BB_V = role_band_bytes("attn_v", HID)
+    assert not G.KVJOIN or (BB_V == BB_H and L.POOL_V == L.POOL_K + KVW // BAND_ROWS * BB_H), "dx.py: KVJOIN needs k, v adjacent"
     BB_UG = role_band_bytes("ffn", HID)          # the FFN's up | gate bands (K = HID)
     YB = BAND_ROWS * 4
 
     def set_mode(head):
         for c in range(N_CORES + 1):
             modes[c][0] = 0 if head else 1
-            modes[c][1] = NB_HEAD if head else G.Q_PC + 2 * G.KV_PC
+            modes[c][1] = NB_HEAD if head else QKV_PC
         for c in range(N_CORES + 1):
             bars[c].set(1)
 
@@ -814,18 +903,29 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
             set_mode(False)
         # 1. layer-entry norm: xn -> act
         tg_ln = TaskGroup()
-        lni.fill(c_xres, tap=bt(HID, 0, HID), wait=True, group=tg_ln)
-        lni.fill(a_consts, tap=bt(L.CD_BYTES, L.CD_LNW, ELN), wait=True, group=tg_ln)
+        if NORM_Q:                                       # [w0 x0 x1 x2 x3 w1] (ln_split.quarter_norm)
+            lni.fill(a_consts, tap=bt(L.CD_BYTES, L.CD_LNW, ELQ), wait=True, group=tg_ln)
+            lni.fill(c_xres, tap=bt(HID, 0, HID), wait=True, group=tg_ln)
+            lni.fill(a_consts, tap=bt(L.CD_BYTES, L.CD_LNW + ELQ, ELQ), wait=True, group=tg_ln)
+        else:
+            lni.fill(c_xres, tap=bt(HID, 0, HID), wait=True, group=tg_ln)
+            lni.fill(a_consts, tap=bt(L.CD_BYTES, L.CD_LNW, ELN), wait=True, group=tg_ln)
         lno.drain(a_act, tap=bt(L.AD_BYTES, L.AD_XN, ELN), wait=True, group=tg_ln)
         # 2. q | k | v: weights now, xn after the norm
         pw, py = Pipeline(3), Pipeline(3)
         for c in range(N_CORES):
             pw.fill(w_prods[c], a_pool, bt(L.POOL_BYTES, L.POOL_Q + c * G.Q_PC * BB_H, G.Q_PC * BB_H))
-            pw.fill(w_prods[c], a_pool, bt(L.POOL_BYTES, L.POOL_K + c * G.KV_PC * BB_H, G.KV_PC * BB_H))
-            pw.fill(w_prods[c], a_pool, bt(L.POOL_BYTES, L.POOL_V + c * G.KV_PC * BB_H, G.KV_PC * BB_H))
+            if G.KVJOIN:                                  # band c of [k | v]: contiguous in the pool and in act
+                pw.fill(w_prods[c], a_pool, bt(L.POOL_BYTES, L.POOL_K + c * QKV_KVB * BB_H, QKV_KVB * BB_H))
+            else:
+                pw.fill(w_prods[c], a_pool, bt(L.POOL_BYTES, L.POOL_K + c * G.KV_PC * BB_H, G.KV_PC * BB_H))
+                pw.fill(w_prods[c], a_pool, bt(L.POOL_BYTES, L.POOL_V + c * G.KV_PC * BB_V, G.KV_PC * BB_V))
             py.drain(y_conss[c], a_act, bt(L.AD_BYTES, L.AD_Q + c * G.Q_PC * YB, G.Q_PC * YB))
-            py.drain(y_conss[c], a_act, bt(L.AD_BYTES, L.AD_KVN + c * G.KV_PC * YB, G.KV_PC * YB))
-            py.drain(y_conss[c], a_act, bt(L.AD_BYTES, L.AD_KVN + KVW * 4 + c * G.KV_PC * YB, G.KV_PC * YB))
+            if G.KVJOIN:
+                py.drain(y_conss[c], a_act, bt(L.AD_BYTES, L.AD_KVN + c * QKV_KVB * YB, QKV_KVB * YB))
+            else:
+                py.drain(y_conss[c], a_act, bt(L.AD_BYTES, L.AD_KVN + c * G.KV_PC * YB, G.KV_PC * YB))
+                py.drain(y_conss[c], a_act, bt(L.AD_BYTES, L.AD_KVN + KVW * 4 + c * G.KV_PC * YB, G.KV_PC * YB))
         tg_ln.finish()                                            # xn is in DDR
         tg_x = TaskGroup()
         x_prod.fill(a_act, tap=bt(L.AD_BYTES, L.AD_XN, G.XN_ELEMS * ELEM), wait=True, group=tg_x)
@@ -854,7 +954,7 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
         pa_out, pa_in = Pipeline(3), Pipeline(3)
         pa_out.drain(aout_c, a_kv, bt(L.KV_BYTES, L.KV_ROW, L.KV_ROW))          # [k' | v'] -> row pos (attnpos)
 
-        if KVC:                                                             # the joined og rows
+        if KVC or AWIDE:                                                    # the joined og rows
             for j, cs in enumerate(OGJ):
                 pa_out.drain(og_cs[j], a_act, bt(L.AD_BYTES, L.AD_OG + CORE_H0[cs[0]] * G.HD * 2,
                                                  sum(CORE_NHL[c] for c in cs) * G.HD * 2))
@@ -914,6 +1014,26 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
             lni.fill(a_act, tap=bt(L.AD_BYTES, L.AD_T, HID * 4), wait=True, group=tg_ln2)
             lno.drain(a_act, tap=bt(L.AD_BYTES, L.AD_RES, HID * 4), wait=True, group=tg_ln2)
             lno.drain(a_act, tap=bt(L.AD_BYTES, L.AD_XM, ELN), wait=True, group=tg_ln2)
+        elif NORM_Q:
+            # The quarter helper: res = x + out a quarter at a time, res to DDR, then
+            # [w0 res0..3 w1] -> xm by halves.
+            # Shim tile (0, 0) has 16 BDs for lni, lno, w0 and y0 together: the drain goes first and the
+            # eight fills through a 3-deep pipeline (a fill completes once it lands in the 5-deep fifo).
+            py.finish()                                           # out is in DDR
+            tg_ln2b = TaskGroup()
+            pln = Pipeline(3)
+            qq = HID // 4
+            lno.drain(a_act, tap=bt(L.AD_BYTES, L.AD_RES, HID * 4), wait=True, group=tg_ln2)
+            for i in range(4):
+                pln.fill(lni, c_xres, bt(HID, i * qq, qq))
+                pln.fill(lni, a_act, bt(L.AD_BYTES, L.AD_OUT + i * ELQ, ELQ))
+            pln.finish()
+            tg_ln2.finish()                                       # res is in DDR
+            lno.drain(a_act, tap=bt(L.AD_BYTES, L.AD_XM, ELN), wait=True, group=tg_ln2b)
+            lni.fill(a_consts, tap=bt(L.CD_BYTES, L.CD_POSTLN, ELQ), wait=True, group=tg_ln2b)
+            lni.fill(a_act, tap=bt(L.AD_BYTES, L.AD_RES, HID * 4), wait=True, group=tg_ln2b)
+            lni.fill(a_consts, tap=bt(L.CD_BYTES, L.CD_POSTLN + ELQ, ELQ), wait=True, group=tg_ln2b)
+            tg_ln2b.finish()                                      # xm is in DDR
         elif G.NORM_SPLIT:
             # The streaming norm helper (open_kernels/ln_split.py): the residual add goes
             # half by half (ln_add2), the sum goes to DDR, and the norm reads it back.
@@ -958,14 +1078,17 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
         if G.DOWN_SPLIT:
             # The down GEMV in K pieces (recipes/dense.py down_split): each piece's h
             # elements, its strided slice of every band, and its own output region.
+            # A piece fills whole x elements: the core acquires roundup(k * 4, ELEM) / ELEM of them
+            # and its prep stops at k. Equal to k * 4 unless the last piece ends inside an element
+            # (recipes/qwen36moe.py down_split `partial`); h's act region is whole elements either way.
             k0 = 0
             for k, dst in zip(G.DOWN_SPLIT, (L.AD_OUT2, L.AD_OUT2B)):
-                x_prod.fill(a_act, tap=bt(L.AD_BYTES, L.AD_H + k0 * 4, k * 4), wait=True, group=tg_x)
+                x_prod.fill(a_act, tap=bt(L.AD_BYTES, L.AD_H + k0 * 4, roundup(k * 4, ELEM)), wait=True, group=tg_x)
                 for c in range(N_CORES):
                     pw.fill(w_prods[c], a_pool,
                             piece_tap(L.POOL_BYTES,
-                                      L.POOL_DOWN + c * G.DOWN_PC * BB_F + role_band_bytes("ffn", k0),
-                                      BB_F, role_band_bytes("ffn", k), G.DOWN_PC, CH))
+                                      L.POOL_DOWN + c * G.DOWN_PC * BB_F + role_band_bytes("ffn_down", k0),
+                                      BB_F, role_band_bytes("ffn_down", k), G.DOWN_PC, CH))
                     py.drain(y_conss[c], a_act, bt(L.AD_BYTES, dst + c * G.DOWN_PC * YB, G.DOWN_PC * YB))
                 k0 += k
         else:
@@ -986,6 +1109,19 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
             lni.fill(a_consts, tap=bt(L.CD_BYTES, L.CD_POSTFFN, ELN), wait=True, group=tg_ln3)   # unused w
             lni.fill(a_act, tap=bt(L.AD_BYTES, L.AD_T2, HID * 4), wait=True, group=tg_ln3)
             lno.drain(c_xres, tap=bt(HID, 0, HID), wait=True, group=tg_ln3)
+        elif NORM_Q:
+            # xres = res + out2 (+ out2b), a quarter at a time: the quarter helper's close. out2 is
+            # read only once it is in DDR; the drain goes first and the twelve fills through a
+            # 3-deep pipeline (shim tile (0, 0)'s 16 BDs, as stage 5).
+            py.finish()                                           # out2, out2b are in DDR
+            lno.drain(c_xres, tap=bt(HID, 0, HID), wait=True, group=tg_ln3)
+            pln = Pipeline(3)
+            for i in range(4):
+                pln.fill(lni, a_act, bt(L.AD_BYTES, L.AD_RES + i * ELQ, ELQ))
+                pln.fill(lni, a_act, bt(L.AD_BYTES, L.AD_OUT2 + i * ELQ, ELQ))
+                if G.DOWN_SPLIT:
+                    pln.fill(lni, a_act, bt(L.AD_BYTES, L.AD_OUT2B + i * ELQ, ELQ))
+            pln.finish()
         elif G.NORM_SPLIT:
             # xres = res + out2 (+ out2b), half by half: the streaming helper's close.
             for i in range(2):
@@ -1050,7 +1186,7 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
                             of_x.prod(tile=Tile(1, 0)),
                             [of_y[c].cons(tile=Tile(c, 0)) for c in range(N_CORES)],
                             of_ain.prod(tile=Tile(2, 0))] + bprod + [of_aout.cons(tile=Tile(1, 0)),
-                            ([of_ogj[j].cons(tile=Tile(2 + j, 0)) for j in range(len(OGJ))] if KVC else
+                            ([of_ogj[j].cons(tile=Tile(2 + j, 0)) for j in range(len(OGJ))] if KVC or AWIDE else
                              [of_og[c].cons(tile=Tile(2 + c, 0)) for c in range(ACORES)])]
                  + ([[of_kw[g].prod(tile=Tile(KW_COLS[g], 0)) for g in range(len(KW_GROUPS))]] if KVSL else []))
     return Program(iron.get_current_device(), rt, workers=workers).resolve_program()

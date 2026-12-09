@@ -109,6 +109,13 @@ def quant_for(spec: ModelSpec, model_dir: Path):
         return "q4_1"
     sizes, dtypes = container_chunk_bytes(model_dir, with_dtypes=True)
     if not sizes:
+        # a GGUF-only model: the family may read its projections' types (qwen35: an i-quant
+        # GGUF streams every role at q8, OPEN-FAMILY-SALUKI); otherwise the spec's default
+        from .families import for_spec
+        hook = getattr(for_spec(spec), "quant_for_gguf", None)
+        gguf = Path(model_dir) / "model.gguf"
+        if hook and gguf.is_file():
+            return hook(spec, gguf) or spec.quant
         return spec.quant
     from .families import for_spec
     can = getattr(for_spec(spec), "Q8_ROLES", frozenset())
@@ -117,11 +124,60 @@ def quant_for(spec: ModelSpec, model_dir: Path):
     return m or "q4_1"
 
 
+def granite_gguf_config(cfg: dict) -> dict:
+    """OPEN-GGUF-GRANITE-FOLD for a GGUF model dir's HF config.json: the engine folds the GGUF's
+    multipliers at load, so the spec is the folded model's. Same rule as spec.granite_gguf_folds."""
+    import math
+    from .spec import SpecError
+    hd = cfg.get("head_dim") or cfg["hidden_size"] // cfg["num_attention_heads"]
+    want = {"attention_multiplier": float(cfg.get("attention_multiplier", 1.0)) * math.sqrt(hd),
+            "embedding_multiplier": float(cfg.get("embedding_multiplier", 1.0)),
+            "residual_multiplier": float(cfg.get("residual_multiplier", 1.0)),
+            "logits_scaling": 1.0 / float(cfg.get("logits_scaling", 1.0))}
+    for k, f in want.items():
+        if not (f > 0 and math.frexp(f)[0] == 0.5):
+            raise SpecError(f"granite: folding {k} needs a power-of-two factor, and it would take {f}")
+    return dict(cfg, attention_multiplier=hd ** -0.5, embedding_multiplier=1.0, residual_multiplier=1.0,
+                logits_scaling=1.0)
+
+
+def prism_gguf_config(cfg: dict, gguf: Path) -> dict:
+    """OPEN-CONVERT-PRISM-TERNARY for a GGUF model dir: PrismML's prism.hadamard.* metadata as the
+    prism_hadamard block q4nx-build used to write. The engine folds the other signs at load."""
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from gguf_pool import read_gguf
+    md, _, _ = read_gguf(str(gguf))
+    if "prism.hadamard.block_size" not in md:
+        return cfg
+    a = md["general.architecture"]
+    hidden, ffn = md[f"{a}.embedding_length"], md[f"{a}.feed_forward_length"]
+    values, off, og = md["prism.hadamard.sign_values"], 0, None
+    for w in md["prism.hadamard.sign_widths"]:
+        if w not in (hidden, ffn):
+            og = values[off:off + w]
+        off += w
+    return dict(cfg, prism_hadamard={"block_size": md["prism.hadamard.block_size"], "og_signs": og,
+                                     "lm_head": "rotated", "embedding": "unrotated"})
+
+
 def spec_from_model_dir(model_dir: Path) -> ModelSpec:
     cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+    if (cfg.get("model_type") == "granite" and (model_dir / "model.gguf").is_file()
+            and not (model_dir / "model.q4nx").is_file()):
+        cfg = granite_gguf_config(cfg)
+    if (model_dir / "model.gguf").is_file() and not (model_dir / "model.q4nx").is_file() and "prism_hadamard" not in cfg:
+        cfg = prism_gguf_config(cfg, model_dir / "model.gguf")
     rv = tokenizer_vocab(model_dir / "tokenizer.json")
     spec = ModelSpec.from_hf_config(cfg, real_vocab=rv)
     spec = dataclasses.replace(spec, quant=quant_for(spec, Path(model_dir)))
+    if spec.hadamard and os.environ.get("OFLM_TERNARY_FORMAT", "t2") == "t2":
+        # OPEN-QUANT-T2: a rotated-basis ternary container (exact q4_1 on disk) runs its
+        # projections from 2-bit chunks the engine packs at load. OFLM_TERNARY_FORMAT=q4_1
+        # keeps the q4_1 kernels (the same weights, 2.35x the bytes) for comparison.
+        if spec.quant != "q4_1":
+            raise ValueError(f"{model_dir}: a ternary container whose projections are not all q4_1 ({spec.quant})")
+        spec = dataclasses.replace(spec, quant="t2")
     spec.extra["model"] = Path(model_dir).name
     return spec
 

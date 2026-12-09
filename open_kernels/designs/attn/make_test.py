@@ -36,7 +36,6 @@ HERE = Path(__file__).parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT))
 from recipes import dense as D  # noqa: E402
-from recipes.families import for_spec  # noqa: E402
 from recipes.load import load_spec  # noqa: E402
 from designs.attn import attn_reference as REF  # noqa: E402
 
@@ -59,34 +58,16 @@ def main() -> int:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     spec = load_spec(Path(a.spec))
-    # dx.py reads the geometry off the family module (G4_KIND for gemma4's two layer
-    # types); the gate must too, or it tests a worker that is not the one that ships.
-    G = for_spec(spec).geometry(spec)
+    G = D.geometry(spec)
     nh, kvh, hd, rot = G.NH, G.KVH, G.HD, G.ROT
-    # Gemma 4 rides build-new-spec's G4_KIND contract with dx.py: the probe builds
-    # the family's geometry, so the geometry carries the layer type's own RoPE law
-    # (sliding: full theta, denom ROT; global: proportional, theta full and a quarter
-    # of the head rotated) and its knobs.
-    gemma4_local = spec.family == "gemma4" and G.WINDOW > 0
-    gemma4 = spec.family == "gemma4"
     e_a, nptab = G.KVW * 2, G.PTAB_ELEMS
     if a.rows < 1:
         raise SystemExit("make_test: --rows must be at least 1")
-    if G.QKVB:
-        raise SystemExit("make_test: a family with a q/k/v bias is not covered by this gate")
 
     rng = np.random.default_rng(a.seed)
     qn = rng.uniform(0.8, 1.2, (hd,)).astype(bfloat16)      # the q/k norm weights
     kn = rng.uniform(0.8, 1.2, (hd,)).astype(bfloat16)
-    if gemma4:
-        # the host's record from the same table the engine plays (pools.cpp's ptab
-        # records are this law for this family: sliding layers full, global layers
-        # proportional with the head dim as denominator)
-        inv = np.asarray(spec.rope_inv_freq(local=gemma4_local), np.float64)
-        ang = a.rows * inv
-        cs = np.concatenate([np.cos(ang), np.sin(ang)]).astype(np.float32)
-    else:
-        cs = REF.cos_sin(a.rows, rot, spec.rope_theta).astype(np.float32)        # the position record's cos / sin
+    cs = REF.cos_sin(a.rows, rot, spec.rope_theta)            # the position record's cos / sin
 
     meta = np.zeros((1 + nptab) * e_a, np.uint8)
     meta[:hd * 2] = qn.view(np.uint8)
@@ -100,10 +81,16 @@ def main() -> int:
     (out / "poison-new.bin").write_bytes(np.full(2 * G.KVW, np.nan, bfloat16).tobytes() + GUARD)
     (out / "poison-og.bin").write_bytes(np.full(nh * hd, np.nan, bfloat16).tobytes() + GUARD)
 
+    # A q/k/v-bias family adds one bf16 bias per channel to q, k and v before
+    # the norm and the rotation. The kernel streams them in head-major order
+    # q | k | v, the same layout dx.py packs from consts.
+    bias_bytes = (nh * hd + 2 * kvh * hd) * 2 if G.QKVB else 0
     cfg = ["device", "xclbin a final.xclbin", "kernelx a a insts.bin",
            f"buf meta {len(meta)}", f"buf qg {nh * hd * 4}", f"buf kvn {2 * G.KVW * 4}",
-           f"buf cache {a.rows * 2 * G.KVW * 2}", f"buf new {new_bytes + len(GUARD)}",
-           f"buf og {og_bytes + len(GUARD)}"]
+           f"buf cache {a.rows * 2 * G.KVW * 2}"]
+    if G.QKVB:
+        cfg.append(f"buf bias {bias_bytes}")
+    cfg += [f"buf new {new_bytes + len(GUARD)}", f"buf og {og_bytes + len(GUARD)}"]
     files = ["final.xclbin", "insts.bin", "poison-new.bin", "poison-og.bin"]
     cases = []
 
@@ -113,16 +100,23 @@ def main() -> int:
         kvn = np.ascontiguousarray(np.concatenate([k, v], 0), np.float32)
         ck = np.ascontiguousarray(cache_k, bfloat16)
         cv = np.ascontiguousarray(cache_v, bfloat16)
+        if G.QKVB:
+            bq = rng.uniform(-0.8, 0.8, (nh, hd)).astype(bfloat16)
+            bk = rng.uniform(-0.8, 0.8, (kvh, hd)).astype(bfloat16)
+            bv = rng.uniform(-0.8, 0.8, (kvh, hd)).astype(bfloat16)
+            # the core widens the bf16 bias into f32 and adds it to the raw
+            # projection, BEFORE the q/k norm and the rotation
+            q, k, v = (q + bq.astype(np.float64), k + bk.astype(np.float64),
+                       v + bv.astype(np.float64))
         new, og = REF.decode(q, k, v, qn, kn, cs, ck, cv, nh=nh, kvh=kvh, hd=hd,
                              eps=spec.norm_eps, qk_norm=spec.qk_norm,
-                             post=bool(G.QKNORM_POST),
-                             interleaved=bool(spec.rope_interleaved),
-                             pair=(G.ROPE_PAIR if gemma4 else None),
-                             v_norm=bool(getattr(G, "VNORM", 0)),
-                             attn_scale=(G.SCALE if gemma4 else None))
+                             post=bool(G.QKNORM_POST))
         cache = np.concatenate([ck, cv], 1)               # [rows, 2, KVH, HD]
-        for prefix, data in (("meta", meta), ("qg", qg), ("kvn", kvn),
-                             ("ref-new", new), ("ref-og", og.astype(np.float32))):
+        data_out = [("meta", meta), ("qg", qg), ("kvn", kvn),
+                    ("ref-new", new), ("ref-og", og.astype(np.float32))]
+        if G.QKVB:
+            data_out.append(("bias", np.concatenate([bq.ravel(), bk.ravel(), bv.ravel()]).view(np.uint8)))
+        for prefix, data in data_out:
             f = out / f"{prefix}{i}.bin"
             data.tofile(f)
             files.append(f.name)
@@ -130,8 +124,11 @@ def main() -> int:
         f.write_bytes(cache.tobytes() + GUARD)
         files.append(f.name)
         cfg.extend([f"load cache cache{i}.bin", f"load meta meta{i}.bin", f"load qg qg{i}.bin",
-                    f"load kvn kvn{i}.bin", "load new poison-new.bin", "load og poison-og.bin",
-                    "run a meta qg kvn cache new og",
+                    f"load kvn kvn{i}.bin"])
+        if G.QKVB:
+            cfg.append(f"load bias bias{i}.bin")
+        cfg.extend(["load new poison-new.bin", "load og poison-og.bin",
+                    "run a meta qg kvn cache" + (" bias" if G.QKVB else "") + " new og",
                     f"dump new new{i}.bin {new_bytes + len(GUARD)}",
                     f"dump og og{i}.bin {og_bytes + len(GUARD)}"])
         cases.append({"name": name})

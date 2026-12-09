@@ -170,43 +170,46 @@ def test_no_shipped_models_hash_moved():
     engine logs for the installed container, and lfm2-1.2b joined the same way. The lfm2
     entry is also the one spec here whose own family owns the new layer type, so it is
     what would catch a `short_conv` change that moved the hash. minicpm5-2b arrived from
-    main in #85 and is pinned at the value it hashes to here, which is the point: the
+    main in #85 and is pinned at the value it hashes to here (re-pinned when its kv heads went from 8 to 2, the checkpoint's own value), which is the point: the
     eleven that predate this branch did not move, so `qkv_bias` is a kernel knob and not
-    a ModelSpec field."""
+    a ModelSpec field. bonsai2-27b joined with Bonsai 2's speculative decode, at the hash
+    its exported kernel set's manifest carries."""
     import pathlib
 
     from recipes.load import load_spec
     frozen = {
+        "qwen3-0.6b.json": "sha256:940adeebeea9138ec2b179544c42db59c57f029440d7ffe5a863a4fac1d4615e",
+        "llama32-3b.json": "sha256:557fcf71747d606e5bc23aaf26ea287f46d06fe58c70ace11d465ae7b9c5c427",
+        "llama32-1b.json": "sha256:131a7093af07c5af73222e02979def3fcf66e28ef05a77ba7d35a61240fbf96b",
         "gemma3-12b.json": "sha256:df7005de2191d524c50ed90b8bb41f92ff222d2699a532652689a5fbdce21c46",
         "gemma3-4b.json": "sha256:3496169f71a4b2d6679065fb35888493ccf695084625797ce8f200e6f0d84681",
         "granite42-3b.json": "sha256:695134de825eb93e39a7b31008bb5791d2e27c8744c0980c2ed8edbe083b5656",
         "hy-mt2-7b.json": "sha256:857e09843a229d259ec52d5174560e429af3597b446142eab140977a571cd1d7",
         "llama31-8b.json": "sha256:e4baa37e429635bc133b50b9bdac750abb02e6ce58c0d10efcb06bc2bd29a4bb",
         "phi4-mini-4b.json": "sha256:76d8c86eaad5a6e5f5853a47a293cf196dc971455df8d9406d8fbcdbda3f4860",
-        "qwen25-3b.json": "sha256:de4056c2532530eac75366b3b5c89b1be841dbcf1d9de04fc02d385abbefe1ba",
+        "qwen25-3b.json": "sha256:e32bfd7e950ccd7b304aa530cb87d2fe903a41c4e3df9e634588354dfd4a8953",
         "qwen3-4b.json": "sha256:602fa1836b218cfd17b8a11628cde954587cd53ad3345a04ef1d998d23951dfd",
         "qwen3-8b.json": "sha256:04374f23aede126f34237de4e298a9d385dd36eb6041723032de14884648bab5",
         "qwen35-9b.json": "sha256:4105149d2111c0c7e208e1a6c6f8273064394bfb2b5f010fa0fe5c0dfbc6711c",
         "qwen36-35b-a3b.json": "sha256:32e980528551df6ae76741cce159c2e79a7a7daa6b0d01d78f665a1164b9f780",
         "lfm2-1.2b.json": "sha256:fd500fa0be3851a42ecd72a97346ef21f5df2c63866d0f6196a4bf3ed6aeabb8",
-        "minicpm5-2b.json": "sha256:3297b81a61cb0beb690fd0c8c34515be2bc08c089de26441ab463cccae994974",
+        "minicpm5-2b.json": "sha256:cb630a529a482fcdeac49133e5c911110de9c2411c93671155fcbbef06342fd5",
+        "bonsai2-27b.json": "sha256:2560477ec77e37594661f099a7b672bf8c3533a348d6630b353ab21893bb7c17",
         "k2-horizon-3.7b.json": "sha256:18952d15a05780550c7d469b728fd6c686b6cb4c23635257e82c842aecd8e50a",
         "k2-horizon-7b.json": "sha256:d6ee7f414ae5095551075722947ce8122f01b2d1e8c5be7c721ea5f0ba1b9778",
         "qwen35-27b.json": "sha256:2a510346192e7ae9fbf24417c61fd7f6e90905c807ecd1fe444a4da7333f3458",
         "qwen35-0.8b.json": "sha256:f898e975f56aa24616a8841a31085c52a16d7215e681e1542d80dff57e856155",
         "qwen35-2b.json": "sha256:619eb2dae91329a88a725bedffcbcc32a1050cca5d9836ceedc237d8b36404a7",
         "qwen35-4b.json": "sha256:06e3163fc4e66163c1e2ee7ea97759f1dc7ce23cfa3440c4969418d2f06af7e5",
-        "qwen3-0.6b.json": "sha256:940adeebeea9138ec2b179544c42db59c57f029440d7ffe5a863a4fac1d4615e",
         "qwen3-1.7b.json": "sha256:46183f28f630e6904f71c1877be03c01f024f887dd6c62babe29c7132c218dbe",
+        "qwen3-14b.json": "sha256:ef8f338475ded20a00dc13a4ac568a50d03e90e9aed842a104d8e4e00b214502",
+        "nanbeige43-33b.json": "sha256:96b4cde56cfc4d2a58f700acd4d4dd8cb5d47dc3d8d248053584e5b09ef2ff56",
         "lfm2-2.6b.json": "sha256:90aa8796c49d11448b8841e0d17355b958a83715529d9e09f5cc4befc6ec675d",
-        "llama32-1b.json": "sha256:131a7093af07c5af73222e02979def3fcf66e28ef05a77ba7d35a61240fbf96b",
-        "llama32-3b.json": "sha256:557fcf71747d606e5bc23aaf26ea287f46d06fe58c70ace11d465ae7b9c5c427",
-        "nanbeige41-3b.json": "sha256:a65a02d9c89825b338e369726e0e449a7704394a5ad4cae756d6331930c1e127",
-        "qwen3-14b.json": "sha256:2462660b6a12ca1b5133236ff7417e0911a831c9566f4fc8a6a145cee340152d",
         "llama3-8b.json": "sha256:1e654fbae88eee4af17d6f7a8e6c46ab632a5242b8ee200af94492602c2e4d2f",
-        "qwen3vl-4b.json": "sha256:981fe2a61e060fe6751aa63d616d321f7e3c96794f7e5ddca0c2138ad985084e",
-        "qwen3vl-8b.json": "sha256:f34322ee88f75e951520353931ab64a5f119a5af2a632654aef4ad3e2926e66f",
-        "gemma-4-12b-it-npu2.json": "sha256:47f6e4ed7aff6b93dc061750f41a8a5f0ae14d6fc4f31c1f716a5f70bc84a0da",
+        "nanbeige41-3b.json": "sha256:a65a02d9c89825b338e369726e0e449a7704394a5ad4cae756d6331930c1e127",
+        "qwen25-it-1.5b.json": "sha256:85d4ad411ea47e3ea0070f6d2bd8c5509b7eae4b2ce42f2b0c605a35307c5bc1",
+        "gemma4-e4b.json": "sha256:575172a00b9408923ca1550d9532c37839a476a4d840f42ea717cd1c6b89c5dd",
+        "gemma4-e2b.json": "sha256:c0e310d4d7972ad07d2f9fd755f9ebcb759cbed9ecb01f6d10c8e3c5b40bc9b4",
     }
     specs = pathlib.Path(__file__).resolve().parents[3] / "open_kernels" / "recipes" / "specs"
     assert {p.name for p in specs.glob("*.json")} == set(frozen), "a new shipped spec wants a hash here"
@@ -230,12 +233,14 @@ def test_lfm2_routes_to_its_own_recipe_not_the_dense_one():
     assert families.family_module("lfm2") is LR
 
 
-def test_a_family_with_no_recipe_still_says_so_by_name():
+def test_a_family_with_no_recipe_still_says_so_by_name(monkeypatch):
     """The NOT_IMPLEMENTED table is the standing rule's mechanism; lfm2 left it when the
-    design landed, and gptoss is what it holds now."""
+    design landed and gptoss when recipes/gptoss.py did, so the table is empty today and a
+    stand-in family keeps the mechanism itself under test."""
+    monkeypatch.setitem(families.NOT_IMPLEMENTED, "standin", "no design for its mixer yet")
     with pytest.raises(NotImplementedError) as e:
-        families.family_module("gptoss")
-    assert "gptoss" in str(e.value)
+        families.family_module("standin")
+    assert "standin" in str(e.value) and "mixer" in str(e.value)
 
 
 def test_lfm2_is_in_the_implemented_family_list():

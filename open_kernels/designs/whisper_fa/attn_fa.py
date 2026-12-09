@@ -109,6 +109,7 @@ from aie.iron import (
     Runtime,
     TaskGroup,
     Worker,
+    WorkerRuntimeBarrier,
 )
 from aie.iron.controlflow import range_
 from aie.iron.device import Tile, from_name
@@ -253,6 +254,12 @@ def flash_attn(
     num_heads_per_unroll: CompileTime[int],
     num_cascade_stages: CompileTime[int],
     valid_len: CompileTime[int],
+    attention_scale_one: CompileTime[bool] = False,
+    row_major_output: CompileTime[bool] = False,
+    zero_padded_queries: CompileTime[bool] = False,
+    packed_qk: CompileTime[bool] = False,
+    runtime_valid_len: CompileTime[bool] = False,
+    native_bf16: CompileTime[bool] = False,
 ):
     NQ = 4  # q-tile columns per head-group -- fixed, matches attn_npu2.py main()
     NS = num_cascade_stages
@@ -262,10 +269,14 @@ def flash_attn(
     assert num_heads % H == 0
     num_head_groups = num_heads // H
 
+    assert not row_major_output or zero_padded_queries
+    if packed_qk:
+        assert row_major_output and (lqp // NQ, lkp, dk) == (64, 64, 64)
     assert lq % lqp == 0
     assert lk % lkp == 0
     assert lk % (lkp * NS) == 0
     tile_size_q = lqp // NQ  # == attn_npu2.cc's `lqp` macro
+    assert lqp == NQ * lkp, "shared Q/K FIFO requires equally sized Q and K tiles"
     assert dk == lkp, "this port assumes dk_chunks == 1 (dk == lkp)"
     assert dv == lkp, "this port assumes dv_chunks == 1 (dv == lkp)"
     num_lq_iters = lq // lqp
@@ -274,27 +285,19 @@ def flash_attn(
     lk_per_stage = lkp * chunks_per_stage
     g_flat = tile_size_q * lkp
 
-    # L1 budget check (CLAUDE.md trap 3), worst case (row 2, s=0: has BOTH
-    # the GP_l1l2 output leg and gp_c merge scratch). Fixed from an earlier
-    # version of this port that summed ELEMENT counts and called them bytes
-    # (off by the bf16 dtype's 2 B/elem) and did not count the QK_l1/V_l1/
-    # GP_l1l2 fifo buffers at all -- compile_attempt12.log's real allocation
-    # dump (~84 KB at one core) is what caught both mistakes; the fifo legs
-    # are now depth=1 (see the QK_l1/GP_l1l2 comments) specifically so this
-    # sum fits. AIR's own analytic estimate for this exact shape, "~49-50
-    # KiB of 63" (task report, Part 5), lines up with a bottom/mid row
-    # (no GP_l1l2 leg) at these single-buffered sizes.
-    BF = 2  # bytes/elem, bf16
-    per_core_bytes = BF * (
-        tile_size_q * lkp  # QK_l1 (Q-broadcast/K, depth=1)
-        + lkp * dv  # V_l1 (depth=1)
-        + tile_size_q * dv  # GP_l1l2 (depth=1; only on row 2, counted anyway)
-        + tile_size_q * lkp  # q_saved
-        + tile_size_q * lkp  # g
-        + tile_size_q * dv  # gp
-        + tile_size_q * dv  # gp_c (merge scratch; present on ty != NS-1)
+    # The score tile is reused for the incoming cascade partial after PV.
+    # Its shape matches GP because dv == lkp. The top stage has an output
+    # FIFO in place of the second V buffer used by the other stages.
+    qk_l1_depth = 2
+    per_core_bytes = 2 * (
+        qk_l1_depth * tile_size_q * lkp  # Q/K FIFO
+        + max(lkp * dv + tile_size_q * dv, 2 * lkp * dv)  # V and optional GP FIFO
+        + 2 * tile_size_q * lkp  # saved Q and scores
+        + tile_size_q * dv  # local partial
     )
-    assert per_core_bytes < 64512, f"L1 budget exceeded: {per_core_bytes} B"
+    # Native BF16 matrix products use a larger shared MAC frame.
+    stack_size = 4096 if native_bf16 else 2048
+    assert per_core_bytes + stack_size < 65536, f"L1 budget exceeded: {per_core_bytes} B plus stack"
 
     # ------------------------------------------------------------- kernels
     # Compile attn_npu2.cc ONCE (bound to one symbol); every other symbol
@@ -309,10 +312,16 @@ def flash_attn(
         f"-Ddv={dv}",
         f"-Ddv_full={dv}",
         f"-Dvalid_len={valid_len}",
+        f"-DFA_RUNTIME_VALID_LEN={int(runtime_valid_len)}",
         "-DFP32_STATE=1",
-        "-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16",
         "-DROUND_CONV_EVEN",
     ]
+    if packed_qk:
+        compile_flags.append("-DWHISPER_FA_PACKED_QK")
+    if not native_bf16:
+        compile_flags.append("-DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16")
+    if attention_scale_one:
+        compile_flags.append("-DFA_ATTENTION_SCALE_ONE")
 
     def bf(n):
         return np.ndarray[(n,), np.dtype[BF16]]
@@ -326,7 +335,10 @@ def flash_attn(
     # bookkeeping only, trap 8, but Kernel._validate_arg enforces it, so it
     # must agree with what acquire() returns rather than with the .cc
     # signature).
-    qk_ty = np.ndarray[(tile_size_q, lkp), np.dtype[BF16]]
+    # Q and K use the same FIFO. A packed 64x64 tile contains 64
+    # 72-byte block vectors, filled from the projection's padded rows.
+    qk_ty = (np.ndarray[(1152,), np.dtype[np.uint32]] if packed_qk
+             else np.ndarray[(tile_size_q, lkp), np.dtype[BF16]])
     v_ty = np.ndarray[(lkp, dv), np.dtype[BF16]]
     g_ty = np.ndarray[(tile_size_q, lkp), np.dtype[BF16]]
     gp_ty = np.ndarray[(tile_size_q, dv), np.dtype[BF16]]
@@ -352,20 +364,23 @@ def flash_attn(
     # -- cascade.py's own top-level int-dtype EF call happens to dodge this
     # because its dtypes (`i16`/`i32`) round-trip through `str()` cleanly;
     # bf16 does not. Filed for the report, not fixed upstream here.
+    copy_symbol = "copy_tile_packed_qk" if packed_qk else "copy_tile"
     _copy_tile_ef = ExternalFunction(
-        "copy_tile",
+        copy_symbol,
         source_file=KERNEL_SRC,
         arg_types=[qk_ty, qk_ty],
         compile_flags=compile_flags,
     )
     obj = _copy_tile_ef.object_file_name
-    copy_tile = Kernel("copy_tile", obj, [qk_ty, qk_ty])
+    copy_tile = Kernel(copy_symbol, obj, [qk_ty, qk_ty])
 
-    matmul_a_b = Kernel("matmul_a_b_bf16", obj, [qk_ty, qk_ty, g_ty])
+    qk_and_max = Kernel("whisper_qk_and_max", obj, [qk_ty, qk_ty, g_ty, state_bf_ty])
     matmul_g_b = Kernel("matmul_g_b_bf16", obj, [g_ty, v_ty, gp_ty])
-    zero_fill_gp = Kernel("zero_fill_gp_bf16", obj, [gp_ty])
-    zero_fill_g = Kernel("zero_fill_g_bf16", obj, [g_ty])
-    neg_inf_fill_up = Kernel("neg_inf_fill_up_bf16", obj, [state_bf_ty])
+    first_matmul_g_b = Kernel("whisper_first_matmul_g_b", obj, [g_ty, v_ty, gp_ty])
+    softmax_args = [g_ty, state_bf_ty, state_bf_ty, state_bf_ty, np.int32]
+    if runtime_valid_len:
+        softmax_args.append(np.int32)
+    first_softmax = Kernel("whisper_first_softmax", obj, softmax_args)
     maximum_up_u = Kernel("maximum_up_u_bf16", obj, [state_bf_ty, state_bf_ty])
     exp_up_minus_u = Kernel(
         "exp_up_minus_u", obj, [state_bf_ty, state_bf_ty, state_bf_ty]
@@ -375,10 +390,7 @@ def flash_attn(
     vector_copy = Kernel(
         "vector_copy_32elems", obj, [np.int32, state_bf_ty, state_bf_ty]
     )
-    apply_length_mask = Kernel("apply_length_mask", obj, [g_ty, np.int32])
-    fused_softmax = Kernel(
-        "fused_softmax", obj, [g_ty, state_bf_ty, state_bf_ty, state_bf_ty]
-    )
+    fused_softmax = Kernel("whisper_softmax_with_max", obj, softmax_args)
 
     zero_fill_sp_f32 = Kernel("zero_fill_sp_f32", obj, [state_f32_ty])
     widen_bf16_to_f32 = Kernel("widen_bf16_to_f32", obj, [state_bf_ty, state_f32_ty])
@@ -388,7 +400,9 @@ def flash_attn(
     accum_sp_r_s_f32 = Kernel(
         "accum_sp_r_s_f32", obj, [state_f32_ty, state_bf_ty, state_f32_ty]
     )
-    div_gp_sp_f32 = Kernel("div_gp_sp_f32", obj, [state_f32_ty, gp_ty])
+    normalize_output = Kernel(
+        "whisper_normalize_output", obj, [state_f32_ty, gp_ty, gp_ty, np.int32]
+    )
 
     # Cascade-port transfer -- see attn_cascade_wrap.cc / the KERNEL_SRC
     # comment above. Order matches attn_npu2.py's merge(): gp/gp_c (bf16),
@@ -411,18 +425,20 @@ def flash_attn(
     # them without changing any call site inside local_compute/merge/
     # make_*_fn, which keep using the closure-captured names directly.
     ALL_KERNELS = [
-        copy_tile, matmul_a_b, matmul_g_b, zero_fill_gp, zero_fill_g,
-        neg_inf_fill_up, maximum_up_u, exp_up_minus_u, mul_r_gp, add_gp_g,
-        vector_copy, apply_length_mask, fused_softmax, zero_fill_sp_f32,
-        widen_bf16_to_f32, vector_copy_f32, accum_sp_r_s_f32, div_gp_sp_f32,
+        copy_tile, qk_and_max, matmul_g_b, first_matmul_g_b,
+        first_softmax, maximum_up_u, exp_up_minus_u, mul_r_gp, add_gp_g,
+        vector_copy, fused_softmax, zero_fill_sp_f32,
+        widen_bf16_to_f32, vector_copy_f32, accum_sp_r_s_f32, normalize_output,
         cascade_get3, cascade_put3,
     ]
 
     # -------------------------------------------------------------- tensors
     # Flat L3 tensors, matching attn_npu2.py's own q_flat/k_flat/v_flat/gp_flat
     # (num_kv_heads == num_heads: Whisper's encoder attention has no GQA).
-    Q_ty = np.ndarray[(num_heads * lq * dk,), np.dtype[BF16]]
-    K_ty = np.ndarray[(num_heads * lk * dk,), np.dtype[BF16]]
+    qk_dma_dtype = np.uint32 if packed_qk else BF16
+    qk_row_words = dk // 2 if packed_qk else dk
+    Q_ty = np.ndarray[(num_heads * lq * qk_row_words,), np.dtype[qk_dma_dtype]]
+    K_ty = np.ndarray[(num_heads * lk * qk_row_words,), np.dtype[qk_dma_dtype]]
     V_ty = np.ndarray[(num_heads * lk * dv,), np.dtype[BF16]]
     GP_ty = np.ndarray[(num_heads * lq * dv,), np.dtype[BF16]]
 
@@ -481,7 +497,7 @@ def flash_attn(
                 tile=Tile(h * NQ + s, 1),
                 obj_type=qk_ty,
                 name=f"QK_L2L1_h{h}_s{s}",
-                dims_to_stream=_block_dims(lkp, dk),
+                dims_to_stream=None if packed_qk else _block_dims(lkp, dk),
             )
             for s in range(NS)
         ]
@@ -491,21 +507,12 @@ def flash_attn(
     # at row 2+s, column h*NQ+tx -- NQ handles per (h, s), all reading the
     # SAME bytes (Q selective-capture + shared K), channel 0 (trap 3b: 2 in
     # per compute core, V takes the other).
-    # depth=1 (not the ObjectFifo default of 2): compile_attempt12.log hit
-    # "allocated buffers exceeded available memory" at ~84 KB/core once
-    # placement got far enough to allocate real buffers -- double-buffering
-    # QK_l1 + V_l1 + GP_l1l2 on top of the six ~8 KiB persistent buffers the
-    # trap-3 budget above already counts (q_saved/g/gp/gp_c) blows well past
-    # 63 KiB. AIR's own L1 allocs (`qk`/`v_l1` in attn_npu2.py) are single,
-    # not ObjectFifo-managed double buffers, and "L1 estimated ~49-50 KiB of
-    # 63" (task report, Part 5) only reconciles against the real per-buffer
-    # byte counts (8192 B here, not the element counts the trap-3 assert
-    # above uses) if these three legs are single-buffered too -- matching
-    # AIR exactly costs pipelining overlap on this leg, not correctness.
+    # Double buffering lets DMA stage the next Q/K tile while the core runs
+    # matmul. V also double buffers where there is no GP output FIFO.
     QK_l1 = [
         [
             [
-                QK_fwd[h][s].cons(tile=Tile(h * NQ + tx, 2 + s), channel=0, depth=1)
+                QK_fwd[h][s].cons(tile=Tile(h * NQ + tx, 2 + s), channel=0, depth=qk_l1_depth)
                 for tx in range(NQ)
             ]
             for s in range(NS)
@@ -543,7 +550,7 @@ def flash_attn(
     V_l1 = [
         [
             [
-                V_fwd[h][s].cons(tile=Tile(h * NQ + tx, 2 + s), channel=1, depth=1)
+                V_fwd[h][s].cons(tile=Tile(h * NQ + tx, 2 + s), channel=1, depth=1 if s == 0 else 2)
                 for tx in range(NQ)
             ]
             for s in range(NS)
@@ -603,8 +610,12 @@ def flash_attn(
     # below are plain lists in a FIXED order, unpacked by position; a list
     # (not a dict) because fn_args nesting only flattens
     # lists/tuples for registration (Worker.__init__'s own comment).
+    length_regs = {}
+    length_barriers = {}
+    length_ty = np.ndarray[(1,), np.dtype[np.int32]]
+
     def make_local_bufs(c, s):
-        return [
+        buffers = [
             Buffer(qk_ty, name=f"q_saved_{c}_{s}"),
             Buffer(g_ty, name=f"g_{c}_{s}"),
             Buffer(gp_ty, name=f"gp_{c}_{s}"),
@@ -614,10 +625,18 @@ def flash_attn(
             Buffer(state_bf_ty, name=f"r_tmp_{c}_{s}"),
             Buffer(state_f32_ty, name=f"s_tmp_f32_{c}_{s}"),
         ]
+        if runtime_valid_len:
+            length = Buffer(length_ty, name=f"key_length_{c}_{s}",
+                            initial_value=np.zeros(1, dtype=np.int32), use_write_rtp=True)
+            barrier = WorkerRuntimeBarrier()
+            length_regs[c, s] = length
+            length_barriers[c, s] = barrier
+            buffers.extend([length, barrier])
+        return buffers
 
-    def make_merge_bufs(c, s):
+    def make_merge_bufs(c, s, score_buffer):
         return [
-            Buffer(gp_ty, name=f"gp_c_{c}_{s}"),
+            score_buffer,
             Buffer(state_bf_ty, name=f"up_c_{c}_{s}"),
             Buffer(state_f32_ty, name=f"sp_c_{c}_{s}"),
             Buffer(state_bf_ty, name=f"up_s_{c}_{s}"),
@@ -661,7 +680,7 @@ def flash_attn(
         a correctness fix: previously only the last lx's result could ever
         reach the cascade or the output at all.
         """
-        q_saved, g, gp, up, sp, s_tmp, r_tmp, s_tmp_f32 = lb
+        q_saved, g, gp, up, sp, s_tmp, r_tmp, s_tmp_f32 = lb[:8]
 
         # Q selective capture (attn_npu2.py herd body, verbatim mechanism):
         # qk_in is this stage's broadcast fifo -- NQ Q elements (one per
@@ -682,29 +701,38 @@ def flash_attn(
                 copy_tile(qe, q_saved)
             qk_in.release(1)
 
-        zero_fill_gp(gp)
-        zero_fill_sp_f32(sp)
-        neg_inf_fill_up(up)
+        # The first tile initializes the local state directly. Its previous
+        # output and running sum are zero and its row maximum is -infinity.
+        # Return each input FIFO as soon as its matrix multiply is complete.
+        ke = qk_in.acquire(1)
+        qk_and_max(q_saved, ke, g, r_tmp)
+        qk_in.release(1)
+        if runtime_valid_len:
+            first_softmax(g, up, s_tmp, r_tmp, s * chunks_per_stage, lb[-2][0])
+        else:
+            first_softmax(g, up, s_tmp, r_tmp, s * chunks_per_stage)
+        ve = v_in.acquire(1)
+        first_matmul_g_b(g, ve, gp)
+        v_in.release(1)
+        widen_bf16_to_f32(s_tmp, sp)
 
-        # K/V: chunks_per_stage acquires against the SAME (shared,
-        # broadcast) fifos -- unchanged cadence from before the broadcast
-        # restructuring.
-        for chunk in range_(chunks_per_stage):
+        for chunk in range_(1, chunks_per_stage):
             ke = qk_in.acquire(1)
-            ve = v_in.acquire(1)
-            zero_fill_g(g)
-            matmul_a_b(q_saved, ke, g)
+            qk_and_max(q_saved, ke, g, r_tmp)
+            qk_in.release(1)
 
             kv_block = s * chunks_per_stage + chunk
-            apply_length_mask(g, kv_block)
-            fused_softmax(g, up, s_tmp, r_tmp)
+            if runtime_valid_len:
+                fused_softmax(g, up, s_tmp, r_tmp, kv_block, lb[-2][0])
+            else:
+                fused_softmax(g, up, s_tmp, r_tmp, kv_block)
             mul_r_gp(r_tmp, gp)
+            ve = v_in.acquire(1)
             matmul_g_b(g, ve, gp)
+            v_in.release(1)
             widen_bf16_to_f32(s_tmp, s_tmp_f32)
             accum_sp_r_s_f32(sp, r_tmp, s_tmp_f32)
             vector_copy_f32(0, s_tmp_f32, sp)
-            qk_in.release(1)
-            v_in.release(1)
 
         return gp, up, sp
 
@@ -744,6 +772,8 @@ def flash_attn(
         """ty == NS - 1 (physical row 5): put_only -- no neighbour yet."""
 
         def fn(qk_in, v_in, _kernels, lb):
+            if runtime_valid_len:
+                lb[-1].wait_for_value(1)
             for _ in range_(num_head_groups):
                 for _ in range_(num_lq_iters):
                     gp, up, sp = local_compute_one(tx, s, qk_in, v_in, lb)
@@ -755,6 +785,8 @@ def flash_attn(
         """0 < ty < NS - 1: put_get -- merge, forward the merged partial."""
 
         def fn(qk_in, v_in, _kernels, lb, mb):
+            if runtime_valid_len:
+                lb[-1].wait_for_value(1)
             for _ in range_(num_head_groups):
                 for _ in range_(num_lq_iters):
                     gp, up, sp = local_compute_one(tx, s, qk_in, v_in, lb)
@@ -767,23 +799,15 @@ def flash_attn(
         """ty == 0 (physical row 2): get_only -- merge, normalise, drain."""
 
         def fn(qk_in, v_in, gp_out, _kernels, lb, mb):
+            if runtime_valid_len:
+                lb[-1].wait_for_value(1)
             for _ in range_(num_head_groups):
-                for _ in range_(num_lq_iters):
+                for lx in range_(num_lq_iters):
                     gp, up, sp = local_compute_one(tx, s, qk_in, v_in, lb)
                     gp_c, sp_c = merge(s, gp, up, sp, mb)
-                    div_gp_sp_f32(sp_c, gp_c)
                     elem = gp_out.acquire(1)
-                    # A scalar per-element Python loop here would lower to one
-                    # store instruction per element (4096 for this shape) --
-                    # CLAUDE.md trap 5/10, both program-memory (trap 9) and
-                    # cycle cost. copy_tile is a vectorised 32-lane bf16 copy;
-                    # its compile-time size (lqp*dk in attn_npu2.cc, i.e.
-                    # tile_size_q*dk in this port's naming) matches
-                    # tile_size_q*dv only because dk == dv == lkp is asserted
-                    # above -- if that assumption is ever relaxed this call
-                    # needs its own appropriately-sized copy kernel instead of
-                    # reusing copy_tile by coincidence.
-                    copy_tile(gp_c, elem)
+                    first_row = lx * lqp + tx * tile_size_q if zero_padded_queries else -1
+                    normalize_output(sp_c, gp_c, elem, first_row)
                     gp_out.release(1)
 
         return fn
@@ -800,20 +824,20 @@ def flash_attn(
                     fn_args += [ALL_KERNELS, lb]
                 elif s == 0:
                     fn = make_top_fn(tx, s)
-                    mb = make_merge_bufs(c, s)
+                    mb = make_merge_bufs(c, s, lb[1])
                     fn_args.append(GP_l1l2[c].prod())
                     fn_args += [ALL_KERNELS, lb, mb]
                 else:
                     fn = make_mid_fn(tx, s)
-                    mb = make_merge_bufs(c, s)
+                    mb = make_merge_bufs(c, s, lb[1])
                     fn_args += [ALL_KERNELS, lb, mb]
                 # ROUND 4 ATTEMPT 37: same stack_size=2048 fix as attempt
                 # 33/round-4-step-1, applied to the COMPLETE full design
-                # (attempt 22's, WITH div_gp_sp_f32 -- unlike the round-3
+                # (attempt 22's, WITH FP32-state normalization -- unlike the round-3
                 # debug ladder scripts (attempts 29-32, 21_attempt30...),
                 # which never re-added the final normalisation dropped by
                 # fa_iron4 attempt 17's debug bypass).
-                workers[h][tx][s] = Worker(fn, fn_args, tile=Tile(c, 2 + s), stack_size=2048)
+                workers[h][tx][s] = Worker(fn, fn_args, tile=Tile(c, 2 + s), stack_size=stack_size)
 
     # Cascade edges: ty = NS-1 (bottom, row 2+NS-1) -> ... -> ty = 0 (top,
     # row 2). Same direction/shape as cascade.py's row (n_aie_rows-1) -> row
@@ -845,6 +869,10 @@ def flash_attn(
     GP_conses = [GP_l2l3[c].cons(tile=Tile(c, 0)) for c in range(n_cols)]
 
     def sequence(Q, K, V, GP, qk_hs, v_hs, gp_hs):
+        for length in length_regs.values():
+            length[0] = valid_len
+        for barrier in length_barriers.values():
+            barrier.set(1)
         # RuntimeData (Q/K/V/GP here) is not Python-sliceable (compile_attempt7
         # .log: "'RuntimeData' object is not subscriptable") -- fill()/drain()
         # take offset/sizes/strides (or an equivalent `tap=`) directly instead.
@@ -867,6 +895,10 @@ def flash_attn(
         # the mem tile's ping-pong buffer streams them one at a time to the
         # NQ downstream acquire()s in local_compute's Q-capture loop, same
         # idiom this file already used for K's chunks_per_stage elements.
+        # Queue the next block before waiting on the preceding output drain.
+        # Each shim carries Q, K, V and output tasks, so keep only two
+        # blocks outstanding while the L2 FIFOs stage the next inputs.
+        pending = None
         for ly in range(num_head_groups):
             for lx in range(num_lq_iters):
                 tg = TaskGroup()
@@ -876,16 +908,29 @@ def flash_attn(
                     k_base = head_idx * (lk * dk)
                     v_base = head_idx * (lk * dv)
                     for s in range(NS):
-                        qk_hs[h][s].fill(
-                            Q, offset=q_base, sizes=[NQ, tile_size_q, dk],
-                            strides=[tile_size_q * dk, dk, 1], group=tg,
-                        )
-                        qk_hs[h][s].fill(
-                            K,
-                            offset=k_base + s * chunks_per_stage * lkp * dk,
-                            sizes=[chunks_per_stage, lkp, dk],
-                            strides=[lkp * dk, dk, 1], group=tg,
-                        )
+                        if packed_qk:
+                            # Each 16-row pair holds nine payload rows for
+                            # each 32-channel half-head. Skip the padding.
+                            qk_hs[h][s].fill(
+                                Q, offset=q_base // 2, sizes=[NQ * 4, 2, 9, 16],
+                                strides=[512, 16, 32, 1], group=tg,
+                            )
+                            qk_hs[h][s].fill(
+                                K, offset=k_base // 2 + s * chunks_per_stage * 2048,
+                                sizes=[chunks_per_stage * 4, 2, 9, 16],
+                                strides=[512, 16, 32, 1], group=tg,
+                            )
+                        else:
+                            qk_hs[h][s].fill(
+                                Q, offset=q_base, sizes=[NQ, tile_size_q, dk],
+                                strides=[tile_size_q * dk, dk, 1], group=tg,
+                            )
+                            qk_hs[h][s].fill(
+                                K,
+                                offset=k_base + s * chunks_per_stage * lkp * dk,
+                                sizes=[chunks_per_stage, lkp, dk],
+                                strides=[lkp * dk, dk, 1], group=tg,
+                            )
                         v_hs[h][s].fill(
                             V,
                             offset=v_base + s * chunks_per_stage * lkp * dv,
@@ -894,16 +939,24 @@ def flash_attn(
                         )
                     for tx in range(NQ):
                         c = h * NQ + tx
-                        out_off = (
-                            head_idx * (lq * dv)
-                            + lx * (lqp * dv)
-                            + tx * (tile_size_q * dv)
-                        )
-                        gp_hs[c].drain(
-                            GP, offset=out_off, sizes=[tile_size_q * dv],
-                            strides=[1], wait=True, group=tg,
-                        )
-                tg.finish()
+                        row = lx * lqp + tx * tile_size_q
+                        if row_major_output:
+                            width = num_heads * dv
+                            gp_hs[c].drain(
+                                GP, offset=row * width + head_idx * dv,
+                                sizes=[tile_size_q, dv], strides=[width, 1],
+                                wait=True, group=tg,
+                            )
+                        else:
+                            gp_hs[c].drain(
+                                GP, offset=(head_idx * lq + row) * dv,
+                                sizes=[tile_size_q * dv], strides=[1], wait=True, group=tg,
+                            )
+                if pending is not None:
+                    pending.finish()
+                pending = tg
+        if pending is not None:
+            pending.finish()
 
     rt = Runtime(
         sequence,
@@ -935,6 +988,12 @@ SPECIALIZE = dict(
     num_heads_per_unroll=int(os.environ.get("FA_HEADS_PER_UNROLL", 2)),
     num_cascade_stages=int(os.environ.get("FA_CASCADE_STAGES", 4)),
     valid_len=int(os.environ.get("FA_VALID_LEN", 1500)),
+    attention_scale_one=bool(int(os.environ.get("FA_SCALE_ONE", "0"))),
+    row_major_output=bool(int(os.environ.get("FA_ROW_MAJOR_OUTPUT", "0"))),
+    zero_padded_queries=bool(int(os.environ.get("FA_ZERO_PADDED_QUERIES", "0"))),
+    packed_qk=bool(int(os.environ.get("FA_PACKED_QK", "0"))),
+    runtime_valid_len=bool(int(os.environ.get("FA_RUNTIME_VALID_LEN", "0"))),
+    native_bf16=bool(int(os.environ.get("FA_NATIVE_BF16", "0"))),
 )
 
 

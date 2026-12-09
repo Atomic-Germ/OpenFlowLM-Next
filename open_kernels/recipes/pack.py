@@ -134,8 +134,13 @@ def bf16_of_q8(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
     return _bf16_rne(codes.astype(np.float32) * s)
 
 
+def bf16_of_q4_1(chunks, rows: int, cols: int) -> np.ndarray:
+    """q4_1 chunks in the same raster -> bf16 bits [rows, cols] of m + n * d, rounded once as the q4_1 GEMM's mac does."""
+    return _bf16_rne(f32_of_q4_1(chunks, rows, cols))
+
+
 def f32_of_q4_1(chunks, rows: int, cols: int) -> np.ndarray:
-    """q4_1 chunks in the same raster -> f32 [rows, cols] of m + n * d, as pools.cpp q4_1_value computes it."""
+    """q4_1 chunks in the same raster -> float32 [rows, cols] of m + n * d, unrounded."""
     if rows % 32 or cols % 256:
         raise ValueError(f"q4_1 [{rows}, {cols}] is not whole 32 x 256 chunks")
     nr, nc = rows // 32, cols // 256
@@ -149,27 +154,11 @@ def f32_of_q4_1(chunks, rows: int, cols: int) -> np.ndarray:
     return (scale(mn) + q * scale(d)).astype(np.float32)
 
 
-def bf16_of_q4_1(chunks, rows: int, cols: int) -> np.ndarray:
-    """The same, as bf16 bits rounded once as the q4_1 GEMM's mac does."""
-    return _bf16_rne(f32_of_q4_1(chunks, rows, cols))
-
-
 def _gemm_bfp16_pack():
     import importlib.util
     from pathlib import Path
     spec = importlib.util.spec_from_file_location(
         "gemm_bfp16_pack", Path(__file__).resolve().parents[1] / "designs" / "gemm_bfp16" / "pack.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _dit_pack():
-    # dit_gemm's own packer, so the bytes the engine packs at load are the ones its tests check
-    import importlib.util
-    from pathlib import Path
-    p = Path(__file__).resolve().parent.parent / "designs" / "dit_gemm" / "pack.py"
-    spec = importlib.util.spec_from_file_location("dit_gemm_pack", p)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -191,6 +180,16 @@ def pack_bfp16_gemm(w: np.ndarray, row0: int, n_total: int, dst: np.ndarray) -> 
         out[g % bp.COLS, g // bp.COLS] = bp.pack_b_group(w[gl * n:(gl + 1) * n], bp.TILE_K).reshape(nk, tile)
 
 
+def bfp16_split3(w: np.ndarray) -> np.ndarray:
+    """float32 [rows, K] -> [rows, 3 K] = [w | w | lo], lo = w - its bfp16 value: encoded, the hi | hi | lo weight of
+    OPEN-PREFILL-BFP16-QKV (w, not its value, twice: re-encoding a value with mantissa -128 changes its exponent)."""
+    bp = _gemm_bfp16_pack()
+    rows, k = w.shape
+    w = np.asarray(w, np.float32)
+    hi = bp.decode_blocks(bp.encode_blocks(w.reshape(rows, k // 8, 8))).reshape(rows, k)
+    return np.concatenate([w, w, (w - hi).astype(np.float32)], axis=1)
+
+
 def pack_bfp16_gemm_glu(w: np.ndarray, half: str, n_total: int, dst: np.ndarray) -> None:
     """float32 [ff, K] gate or up rows into their glu_row rows of the gate|up operand in `dst` (OPEN-PREFILL-BFP16-FFN)."""
     bp = _gemm_bfp16_pack()
@@ -205,8 +204,6 @@ def pack_bfp16_gemm_glu(w: np.ndarray, half: str, n_total: int, dst: np.ndarray)
     rr = (r % n)[:, None]
     idx = tile * n * kb + ((rr // 16) * kb + cb[None, :] % kb) * 16 + rr % 16
     dst.reshape(-1, bp.BLOCK_BYTES)[idx] = bp.encode_blocks(w.reshape(ff, K // 8, 8))
-
-
 def pack_bfp16_dit(w: np.ndarray) -> np.ndarray:
     """f32 [N, K] projection -> dit_gemm's B for B = w^T, bfp16ebs8 in its streaming order (pools.cpp bfp16_dit_pack)."""
     return _dit_pack().pack_b(np.ascontiguousarray(np.asarray(w, np.float32).T))
@@ -241,13 +238,20 @@ def requant_q4_1(chunks) -> np.ndarray:
     code = np.ascontiguousarray(src[:, 512:]).view(np.int8)                          # [n, 8192]
     v = (code[:, _CODE_IDX].astype(np.float32)
          * sc[:, _META_IDX].astype(np.float32)).reshape(n, BLOCK, NBLOCK, BLOCK)
+    return pack_q4_1_tiles(v)
+
+
+def pack_q4_1_tiles(values: np.ndarray) -> np.ndarray:
+    """Quantize float tiles [tile, row, 32-channel group, channel] to Q4_1."""
+    v = np.asarray(values, np.float32).reshape(-1, BLOCK, NBLOCK, BLOCK)
+    n = len(v)
     mn = v.min(-1)
     mx = v.max(-1)
     m_u = _bf16_floor(mn)
     m = _bf16_to_f32(m_u).astype(np.float32)
     d_u = _bf16_ceil(((mx - m).astype(np.float32) / np.float32(15)).astype(np.float32))
     d = _bf16_to_f32(d_u).astype(np.float32)
-    inv = np.where(d > np.float32(0), np.float32(1) / d, np.float32(0)).astype(np.float32)
+    inv = np.divide(np.float32(1), d, out=np.zeros_like(d), where=d > 0)
     t = ((v - m[..., None]).astype(np.float32) * inv[..., None]).astype(np.float32) + np.float32(0.5)
     nib = np.clip(t.astype(np.int32), 0, 15).astype(np.uint8)
     out = np.zeros((n, CH), np.uint8)
@@ -669,15 +673,7 @@ def _scalar(m, name: str) -> float:
 
 def _div_running(op: dict, m, layer: int) -> float:
     """put's div_running: the product, in double, of a per-layer scalar over the layers
-    before this one (Gemma 4's layer_output_scale), as pools.cpp computes it.
-
-    The point of dividing in double and rounding ONCE at the end is that a folded
-    scale costs no extra rounding; anything weaker and the container's norm stops
-    being the model it claims to be. This fold is direction-exact under RMSNorm
-    (the engine carries the residual divided by the same product, see
-    recipes/gemma4.py's comment on the layer_output_scale run) and is NOT what
-    llama.cpp computes (it multiplies the layer output instead) -- the two differ
-    by one huge positive scalar on the residual stream and nothing else."""
+    before this one (Gemma 4's layer_output_scale), as pools.cpp computes it."""
     div = 1.0
     if op.get("div_running"):
         for j in range(layer):
@@ -766,10 +762,13 @@ def apply_op(op: dict, m, layer: int, dst: np.ndarray) -> None:
         sel = q4_chunks_of(m, name, _raw(m, name), c0, op["nch"])
         if sel.shape[0] != op["nch"]:
             raise ValueError(f"{op['tensor']}: too few chunks, need {c0 + op['nch']}")
-        n_bytes = op["n_total"] * op["in_dim"] // 8 * 9
+        n_bytes = op["n_total"] * op.get("ksplit", 1) * op["in_dim"] // 8 * 9
         if op["dst"] + n_bytes > len(dst):
             raise ValueError(f"{kind} {name}: {n_bytes} B at dst {op['dst']} runs past the {len(dst)} B buffer")
-        if op.get("glu"):
+        if op.get("ksplit", 1) == 3:
+            pack_bfp16_gemm(bfp16_split3(f32_of_q4_1(sel, rows, op["in_dim"])), op.get("row0", 0), op["n_total"],
+                            dst[op["dst"]:op["dst"] + n_bytes])
+        elif op.get("glu"):
             pack_bfp16_gemm_glu(f32_of_q4_1(sel, rows, op["in_dim"]), op["glu"], op["n_total"],
                                 dst[op["dst"]:op["dst"] + n_bytes])
         else:
@@ -981,3 +980,14 @@ def ptab(rows: int, rotary_dim: int, theta: float, ptab_row: int = 1024, inv_fre
     t[:, 512:512 + 4 * half] = (scale * np.cos(ang)).astype(np.float32).view(np.uint8)
     t[:, 512 + 4 * half:512 + 8 * half] = (scale * np.sin(ang)).astype(np.float32).view(np.uint8)
     return t.reshape(-1)
+
+
+def _dit_pack():
+    # dit_gemm's own packer, so the bytes the engine packs at load are the ones its tests check
+    import importlib.util
+    from pathlib import Path
+    p = Path(__file__).resolve().parent.parent / "designs" / "dit_gemm" / "pack.py"
+    spec = importlib.util.spec_from_file_location("dit_gemm_pack", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod

@@ -118,6 +118,117 @@ def dequant_q8_0(raw: np.ndarray) -> np.ndarray:
     return v.astype(np.float32) * np.repeat(d, BLK, axis=1)
 
 
+# llama.cpp's iq4_nl codebook: the sixteen values a 4-bit code indexes. iq4_xs uses
+# the same table (a finer-grained scale on top of it).
+IQ4_NL_VALUES = np.array([-127, -104, -83, -65, -49, -35, -22, -10,
+                           1, 13, 25, 38, 53, 69, 89, 113], dtype=np.int8)
+# One int16 for each packed byte: the value of its low nibble in the low byte, of its high nibble in the high
+# byte (designs/inkling2/iq4_lut.h, IQ4_PAIR_LUT). An AIE2P four-access lookup reads two copies from each bank,
+# and the copies alternate every 32 bytes: 16 entries, then the same 16 again. The 16-entry nibble table of two
+# back-to-back copies is that layout too.
+def iq4_nl_pairs():
+    pairs = ((IQ4_NL_VALUES[np.arange(256) >> 4].astype(np.int16) << 8)
+             | (IQ4_NL_VALUES[np.arange(256) & 15].astype(np.int16) & 0xFF)).astype(np.int16)
+    return np.repeat(pairs.reshape(16, 16), 2, axis=0).ravel()
+
+
+IQ4_NL_PAIRS = iq4_nl_pairs()
+IQ4_NL_BYTES = 18        # fp16 d, 16 nibble bytes
+IQ4_XS_BYTES = 136      # fp16 d, 2 B of 2-bit scale highs, 4 B of 4-bit scale lows, 128 code bytes
+
+
+def get_scale_min_k4(scales: np.ndarray):
+    """The eight 6-bit scale/min pairs of a k-quant super-block: [..., 12] -> ([..., 8], [..., 8]).
+
+    The same law as the reader's get_scale_min_k4: the first four pairs are the
+    low six bits of bytes 0..3 (scale) and 4..7 (min); the last four split a
+    byte's high two bits (scale) and high two bits (min) with the top bits of
+    the earlier bytes.
+    """
+    q = scales.astype(np.uint16)
+    out_d = np.empty(q.shape[:-1] + (8,), np.int32)
+    out_m = np.empty_like(out_d)
+    for j in range(8):
+        if j < 4:
+            out_d[..., j] = q[..., j] & 63
+            out_m[..., j] = q[..., j + 4] & 63
+        else:
+            out_d[..., j] = (q[..., j + 4] & 0xF) | ((q[..., j - 4] >> 6) << 4)
+            out_m[..., j] = (q[..., j + 4] >> 4) | ((q[..., j] >> 6) << 4)
+    return out_d, out_m
+
+
+def dequant_q5_k(raw: np.ndarray) -> np.ndarray:
+    """GGUF Q5_K blocks uint8[n, nb, 176] -> f32[n, nb*256].
+
+    A super-block of 256 values: fp16 d, fp16 dmin, 12 bytes of 6-bit scales
+    (eight scale/min pairs over eight groups of 32 values), 32 bytes of the
+    FIFTH bit (byte v%32 holds the bits of the values v, v+32, v+64, ...), then
+    128 bytes of 4-bit codes. The value is d*scale*(nibble | fifth<<4) - dmin*min.
+    """
+    n, nb, _ = raw.shape
+    d = np.ascontiguousarray(raw[..., 0:2]).view(np.float16).reshape(n, nb).astype(np.float32)
+    dmin = np.ascontiguousarray(raw[..., 2:4]).view(np.float16).reshape(n, nb).astype(np.float32)
+    sc, m = get_scale_min_k4(raw[..., 4:16])
+    qh = raw[..., 16:48]
+    qs = raw[..., 48:176]
+
+    # the 4-bit codes: per 64-value half, the low nibbles of 32 bytes then the high ones
+    ql = np.empty((n, nb, 256), np.uint8)
+    for h in range(4):
+        ql[..., h * 64:h * 64 + 32] = qs[..., h * 32:h * 32 + 32] & 0xF
+        ql[..., h * 64 + 32:h * 64 + 64] = qs[..., h * 32:h * 32 + 32] >> 4
+    # the fifth bit: byte (v % 32) holds the bits of the values v, v+32, v+64, ...
+    fifth = ((qh[..., :, None] >> np.arange(8, dtype=np.uint8)) & 0x01)            # [n, nb, 32, 8]
+    fifth = fifth.transpose(0, 1, 3, 2).reshape(n, nb, 256)                      # bit-major -> value order
+    q = (ql | (fifth << 4)).astype(np.float32).reshape(n, nb, 8, 32)
+    d = (d[..., None] * sc.astype(np.float32))[..., None]    # [n, nb, 8, 1]: a scale per group of 32
+    dm = (dmin[..., None] * m.astype(np.float32))[..., None]
+    return (d * q - dm).reshape(n, nb * 256)
+
+
+def dequant_iq4_nl(raw: np.ndarray) -> np.ndarray:
+    """GGUF IQ4_NL blocks uint8[n, nb, 18] -> f32[n, nb*32].
+
+    Each 4-bit code indexes a sixteen-entry codebook (llama.cpp's iq4_nl), scaled by
+    the block's fp16 d.
+    """
+    n, nb, _ = raw.shape
+    d = np.ascontiguousarray(raw[..., 0:2]).view(np.float16).reshape(n, nb).astype(np.float32)
+    qs = raw[..., 2:18]
+    q = np.concatenate([qs & 0xF, qs >> 4], axis=-1)
+    return (d[:, :, None] * IQ4_NL_VALUES[q]).reshape(n, nb * 32)
+
+
+def dequant_iq4_xs(raw: np.ndarray) -> np.ndarray:
+    """GGUF IQ4_XS blocks uint8[n, nb, 136] -> f32[n, nb*256].
+
+    A super-block of 256 values: fp16 d, two bytes of 2-bit scale highs, four bytes
+    of 4-bit scale lows, then 128 bytes of 4-bit codes. Eight groups of 32 values,
+    each with a signed 6-bit scale (the low nibble | the high two bits << 4, minus
+    32) times d; the codes index the iq4_nl codebook.
+    """
+    n, nb, _ = raw.shape
+    d = np.ascontiguousarray(raw[..., 0:2]).view(np.float16).reshape(n, nb).astype(np.float32)
+    sh = np.ascontiguousarray(raw[..., 2:4]).view(np.uint16).reshape(n, nb)
+    sl = raw[..., 4:8]
+    qs = raw[..., 8:136]
+
+    # the eight group scales: the low nibble of scales_l (two per byte) | the high two
+    # bits of scales_h << 4, as a signed 6-bit value
+    # the low nibbles and the high ones INTERLEAVE (byte 0 low, byte 0 high, byte 1 low, ...)
+    lo = np.stack([sl & 0xF, sl >> 4], axis=-1).reshape(n, nb, 8).astype(np.int16)
+    hi = ((sh[:, :, None] >> np.arange(8, dtype=np.uint16) * 2) & 0x3).astype(np.int16)
+    scales = (lo | (hi << 4)) - 32
+    dl = (d[:, :, None] * scales.astype(np.float32))[:, :, :, None]     # [n, nb, 8, 1]
+
+    # the codes: 16 bytes per group of 32 values -- the sixteen low nibbles first,
+    # then the sixteen high ones
+    q = qs.reshape(n, nb, 8, 16)
+    q = np.concatenate([q & 0xF, q >> 4], axis=-1).reshape(n, nb, 8, 32)
+    return (dl * IQ4_NL_VALUES[q].astype(np.float32)).reshape(n, nb * 256)
+
+
 def chunk_geometry(n: int, k: int, rs: int):
     """(nch, per_band, rows0[nch], cols0[nch]) for the pool order (q4_1_pack)."""
     assert k % 256 == 0 and n % (32 * rs) == 0
@@ -181,10 +292,12 @@ def q4_chunk_bytes(raw: np.ndarray, r0: int, c0: int, gguf_type: str = "Q4_1") -
 
 def q8_chunk_bytes(raw: np.ndarray, r0: int, c0: int) -> np.ndarray:
     """One 9216 B f32-scale q8 chunk covering rows r0..r0+31, cols c0..c0+255."""
-    v = unpack_q8_0(raw)[1]
+    first_block, offset = divmod(c0, BLK)
+    last_block = (c0 + 255) // BLK + 1
+    _, v = unpack_q8_0(raw[r0:r0 + 32, first_block:last_block])
     out = np.empty(CH_Q8, np.uint8)
     out[0:1024] = _chunk_d32(raw, r0, c0)
-    out[1024:] = _codes_to_int8(v, r0, c0)
+    out[1024:] = _codes_to_int8(v, 0, offset)
     return out
 
 
@@ -213,6 +326,39 @@ def pack_q4_pool(raw: np.ndarray, rs: int, gguf_type: str = "Q4_1") -> np.ndarra
     return out.reshape(-1)
 
 
+def pack_q4_expert_stripes(up: np.ndarray, gate: np.ndarray, gguf_type: str = "Q4_1") -> np.ndarray:
+    """Pack GGUF expert up/gate tensors as [expert][up stripe][gate stripe].
+
+    Inputs are raw GGUF blocks [experts, ff, hidden//32, block_bytes]. A stripe
+    covers 128 output rows; inside it the ordinary rs=4 chunk order is used.
+    The result is pool bytes, not a converted model file.
+    """
+    if up.shape != gate.shape or up.ndim != 4 or up.shape[1] % 128:
+        raise ValueError("expert up/gate need matching [E, FF, K//32, B] shapes and 128-row FF")
+    experts, ff, nb, _ = up.shape
+    if nb * BLK % 256:
+        raise ValueError("expert input width must be a multiple of 256")
+    stripes = ff // 128
+    stripe_bytes = 128 * nb * BLK // (32 * 256) * CH_Q4
+    out = np.empty((experts, stripes, 2, stripe_bytes), np.uint8)
+    for e in range(experts):
+        out[e, :, 0] = pack_q4_pool(up[e], 4, gguf_type).reshape(stripes, stripe_bytes)
+        out[e, :, 1] = pack_q4_pool(gate[e], 4, gguf_type).reshape(stripes, stripe_bytes)
+    return out.reshape(-1)
+
+
+def pack_q4_expert_down(raw: np.ndarray, gguf_type: str = "Q4_1") -> np.ndarray:
+    """Pack GGUF down experts in the rs=4 pool order, one expert at a time."""
+    if raw.ndim != 4 or raw.shape[1] % 128 or raw.shape[2] * BLK % 256:
+        raise ValueError("expert down needs [E, hidden, FF//32, B] with 128-row and 256-column tiles")
+    experts, rows, nb, _ = raw.shape
+    one_bytes = rows * nb * BLK // (32 * 256) * CH_Q4
+    out = np.empty((experts, one_bytes), np.uint8)
+    for e in range(experts):
+        out[e] = pack_q4_pool(raw[e], 4, gguf_type)
+    return out.reshape(-1)
+
+
 def pack_q8_pool(raw: np.ndarray, rs: int) -> np.ndarray:
     """GGUF Q8_0 raw blocks uint8[n, nb, 34] -> pool chunk bytes uint8[nch*9216]
     in the q4 band law (expert / dense-GEMV shapes use this when a q8 tensor
@@ -228,41 +374,23 @@ def pack_q8_pool(raw: np.ndarray, rs: int) -> np.ndarray:
 
 
 def pack_q8_pool_lmhead(raw: np.ndarray) -> np.ndarray:
-    """GGUF Q8_0 raw blocks uint8[n, nb, 34] -> the lm_head pool's supertile
-    order (pools.cpp lmhead_q8): pool chunk k <- file chunk
-    (4*(k//32) + (k%4))*8 + ((k%32)//4) -- a band is 32 pool chunks = 128 rows
-    x 2048 K, quarter = k%4 (rows), k-tile = k//4."""
-    n, nb, _ = raw.shape
-    k = nb * BLK
-    assert k % 256 == 0 and n % 128 == 0
-    ncol = k // 256
-    nch = n * k // (32 * 256)
-    file_chunks = np.empty((nch, CH_Q8), np.uint8)
-    for f in range(nch):
-        file_chunks[f] = q8_chunk_bytes(raw, 32 * (f // ncol), 256 * (f % ncol))
-    out = np.empty((nch, CH_Q8), np.uint8)
-    for p in range(nch):
-        s, r = divmod(p, 32)
-        fch = (4 * s + r % 4) * 8 + r // 4
-        out[p] = file_chunks[fch]
-    return out.reshape(-1)
+    """Pack 128-row bands as four 32-row chunks for each successive 256-wide K tile."""
+    return pack_q8_pool(raw, rs=4)
 
 
 def dequant_pool_lmhead(pool: np.ndarray, n: int, k: int, scale_dtype=None) -> np.ndarray:
     """Supertile-order 9216 B chunks -> f32[n, k]. scale_dtype narrows the f32
     scales (bfloat16 = what the kernel's RNE convert sees)."""
-    nch = len(pool) // CH_Q8
+    nch, _, rows, cols = chunk_geometry(n, k, rs=4)
     chunks = np.frombuffer(pool, np.uint8).reshape(nch, CH_Q8)
-    ncol = k // 256
     w = np.empty((n, k), np.float32)
-    for p in range(nch):
-        s, r = divmod(p, 32)
-        fch = (4 * s + r % 4) * 8 + r // 4
-        b = chunks[p].copy()          # pool chunk p holds file chunk fch
+    for p, (row, col) in enumerate(zip(rows, cols)):
+        b = chunks[p]
         if scale_dtype is not None:
+            b = b.copy()
             narrow = b[0:1024].view(np.float32).astype(scale_dtype).astype(np.float32)
             b[0:1024] = narrow.view(np.uint8).reshape(1024)
-        w[32 * (fch // ncol):32 * (fch // ncol) + 32, 256 * (fch % ncol):256 * (fch % ncol) + 256] = dequant_q8_chunk(b)
+        w[row:row + 32, col:col + 256] = dequant_q8_chunk(b)
     return w
 
 
@@ -319,22 +447,38 @@ def dequant_pool(raw: np.ndarray, n: int, k: int, rs: int, gguf_type: str) -> np
 _GGUF_MAGIC = 0x46554747  # "GGUF" little-endian
 
 
-def read_gguf(path: str):
-    """-> (metadata dict, {name: {type, dims, offset, nbytes}})."""
+def read_gguf(source):
+    """Read the metadata and tensor inventory from a path or a binary stream."""
+    if hasattr(source, "read"):
+        return _read_gguf(source, getattr(source, "name", "GGUF stream"))
+    with open(source, "rb") as stream:
+        return _read_gguf(stream, source)
+
+
+def _read_gguf(f, path):
     GGUF_T = {0: ("u8", 1), 1: ("i8", 1), 2: ("u16", 2), 3: ("i16", 2),
               4: ("u32", 4), 5: ("i32", 4), 6: ("f32", 4), 7: ("bool", 1),
               8: ("str", None), 9: ("arr", None), 10: ("u64", 8), 11: ("i64", 8),
               12: ("f64", 8)}
-    GGUF_W = {0: 32, 1: 32, 2: 16, 3: 32, 4: 32, 5: 32, 6: 16, 7: 8, 8: 16,
-              9: 32, 10: 64, 12: 32, 13: 8, 14: 4, 15: 8, 16: 20, 17: 18,
-              18: 34, 19: 34, 20: 66, 21: 210, 22: 164, 23: 144, 30: 34,
-              31: 36, 32: 84}  # superblock types (Q2/Q3/Q4/Q5/Q6_K, IQ) get 0
+    # The ggml type numbers (gguf/constants.py, the same table
+    # src/open_qwen36/gguf_file.hpp carries): type -> (values per block, bytes per block).
+    # The k- and i-quants' BYTES are what the reader needs to walk a tensor; the older
+    # table here had the "_S/_M" names of a since-merged ggml and no byte sizes for
+    # the superblock types at all.
+    GGUF_W = {0: 4, 1: 2, 2: 18, 3: 20, 6: 22, 7: 24, 8: 34, 9: 40,
+              10: 84, 11: 110, 12: 144, 13: 176, 14: 210, 15: 292,
+              16: 66, 17: 74, 18: 98, 19: 50, 20: 18, 21: 110, 22: 82, 23: 136,
+              24: 1, 25: 2, 26: 4, 27: 8, 28: 8, 29: 56, 30: 2, 142: 34}
+    GGUF_BLK = {2: 32, 3: 32, 6: 32, 7: 32, 8: 32, 9: 32, 10: 256, 11: 256, 12: 256,
+                13: 256, 14: 256, 15: 256, 16: 256, 17: 256, 18: 256, 19: 256,
+                20: 32, 21: 256, 22: 256, 23: 256, 29: 256, 142: 128}
     QNAME = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1",
-             8: "Q8_0", 9: "Q8_1", 10: "Q2_K", 11: "Q3_K_S", 12: "Q3_K_M",
-             13: "Q3_K_L", 14: "Q4_K_S", 15: "Q4_K_M", 16: "Q5_K_S",
-             17: "Q5_K_M", 18: "Q6_K", 24: "Q8_K", 28: "IQ4_NL", 30: "BF16"}
+             8: "Q8_0", 9: "Q8_1", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K",
+             14: "Q6_K", 15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS",
+             19: "IQ1_S", 20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS",
+             24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64", 29: "IQ1_M",
+             30: "BF16", 142: "PQ2_0"}
 
-    f = open(path, "rb")
     magic, ver, ntensors, nkv = struct.unpack("<IIQQ", f.read(24))
     if magic != _GGUF_MAGIC:
         raise ValueError(f"{path}: not a GGUF file")
@@ -373,15 +517,14 @@ def read_gguf(path: str):
         (off,) = struct.unpack("<Q", f.read(8))
         tensors[name] = {"type": QNAME.get(t, f"type{t}"), "gguf_type": t,
                          "dims": list(dims), "offset": off,
-                         "nbytes": int(np.prod(dims, dtype=np.int64)) * GGUF_W.get(t, 0)
-                         if t in GGUF_W else 0}
+                         "nbytes": (int(np.prod(dims, dtype=np.int64)) // GGUF_BLK[t]
+                                    * GGUF_W[t]) if t in GGUF_BLK else 0}
     if ver == 2:
         (align,) = struct.unpack("<I", f.read(4))    # v3 removed it; fixed at 32
     else:
         align = 32
     data_base = f.tell()
     data_base += (align - data_base % align) % align
-    f.close()
     return meta, tensors, data_base
 
 

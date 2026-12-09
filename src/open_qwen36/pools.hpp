@@ -51,6 +51,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 #include "open_qwen36/manifest.hpp"
 #include "open_qwen36/weight_file.hpp"
@@ -60,6 +62,9 @@ namespace pools {
 
 /// One op of a plan into `dst` (a buffer of `dst_bytes`).
 void apply(const PackOp& op, const WeightFile& m, int layer, uint8_t* dst, size_t dst_bytes, size_t chunk_bytes);
+/// The byte ranges of a `bytes`-long buffer that none of `ops` writes, which the caller zeroes: the
+/// row groups no op covers when every op is a whole-group bfp16_gemm; otherwise all of it.
+std::vector<std::pair<size_t, size_t>> unwritten(const std::vector<PackOp>& ops, size_t bytes);
 
 /// `nch` q8 chunks (8704 B each) -> `nch` q4_1 chunks (5120 B each), block for block, in
 /// the SAME chunk order (both formats are 32 rows x 256 K, so no permutation happens here).
@@ -84,14 +89,16 @@ void bf16_gemm_pack(const uint8_t* src, bool q8, size_t rows, size_t cols, uint1
 /// q4_1 chunks ([rows, cols], 32-row blocks major) -> rows [row0, row0 + rows) of the B operand of gemm_bfp16, an
 /// `n_total`-row weight in bfp16ebs8 (bfp16.hpp; twin: open_kernels/designs/gemm_bfp16/pack.py). Rows it does not
 /// write stay as `dst` holds them: zero blocks are a zero weight.
-/// glu "gate" | "up": the rows go where bfp16_glu_row puts that half (n_total = 2 ff, row0 0)
+/// glu "gate" | "up": the rows go where bfp16_glu_row puts that half (n_total = 2 ff, row0 0; OPEN-PREFILL-BFP16-FFN)
+/// ksplit 3: a 3 cols-wide B operand, each row [hi | hi | lo] (OPEN-PREFILL-BFP16-QKV)
 void bfp16_gemm_pack(const uint8_t* src, size_t rows, size_t cols, size_t row0, size_t n_total, uint8_t* dst,
-                     const std::string& glu = "");
-
-/// q4_1 chunks of a [rows, cols] projection -> dit_gemm's bfp16ebs8 B for its transpose (twin: pack.py pack_b)
-void bfp16_dit_pack(const uint8_t* src, size_t rows, size_t cols, uint8_t* dst);
+                     const std::string& glu = "", size_t ksplit = 1);
 /// Bytes `op` writes at its dst: `nch` chunks of the pool's format, or of the GEMM pool it builds.
+void bfp16_dit_pack(const uint8_t* src, size_t rows, size_t cols, uint8_t* dst);
+
 uint64_t op_bytes(const PackOp& op, size_t chunk_bytes);
+/// A put / q35 const's values in the container's layout, the q35 row maps applied.
+std::vector<float> const_values(const PackOp& op, const WeightFile& m, int layer);
 /// `nch` Q4_K chunks (4736 B each) -> `nch` q4_1 chunks (5120 B each), in the SAME chunk
 /// order. Both formats hold a 32-row x 256-column tile with one (scale, min) pair per
 /// (row, 32-column group) at the SAME meta index `g*32 + r`, so nothing is re-quantized:
@@ -116,6 +123,46 @@ void q4_0_to_q4_1_chunks(const uint8_t* src, size_t nch, uint8_t* dst);
 /// exactly 4096 codes, so the codes are a verbatim slice and only the scales are gathered;
 /// `recipes/pack.py q8_half_tiles` is the same permutation in NumPy.
 void q8_half_tile(const uint8_t* chunk, unsigned half, uint8_t* dst);
+/// One Inkling 2 expert plane in band order. Shapes pad only along K.
+/// IQ4_NL uses the compact 2,560-byte tile with its original lookup indices;
+/// Q8_0 uses the 5,120-byte tile. Both round GGUF's block scales to BF16.
+void pack_inkling2_expert(const uint8_t* src, bool iq4_nl, size_t rows, size_t cols, size_t cols_pad, uint8_t* dst);
+namespace inkling2_block {
+inline constexpr size_t tile_m = 16, tile_n = 96, tile_k = 32, array_cols = 8;
+inline constexpr size_t decode_tile_m = 4, worker_rows = 4;
+inline size_t weight_bytes(bool iq4, size_t n, size_t k, bool split_scale = false) {
+    return n * (k / tile_k) * ((iq4 ? 18 : 34) + (split_scale ? 2 : 0));
+}
+inline size_t input_bytes(size_t m, size_t k) { return m * (k / tile_k) * (tile_k + 8) * sizeof(int16_t); }
+/// Expert gate/up planes [gate | up] with paired = true put matching gate and up tiles on one core:
+/// core r's bands are gate 3r, up 3r, gate 3r+1, ... (recipes/inkling2_routed.py `paired-v1`).
+size_t paired_band(size_t group, size_t groups, size_t core_rows);
+void pack_weights(const uint8_t* src, bool iq4, size_t n, size_t k, uint8_t* dst, bool split_scale = false,
+                  bool paired = false);
+void pack_input(const float* src, size_t rows, size_t m, size_t k, uint8_t* dst, bool from_fp32 = false);
+void unpack_output(const float* src, size_t rows, size_t m, size_t n, float* dst);
+void unpack_grouped_output(const float* src, const size_t* counts, size_t slots, size_t slot_rows,
+                           size_t core_rows, size_t n, float* dst, bool paired = false);
+/// Integer sums of grouped prefill (manifest prefill_expert_sums, block_expert.cc apply_int): the core keeps
+/// sum[row][output] += (dot * M) >> down with M = round(scale * 2^weight shift). A row's codes are
+/// round(x * 2^(shift + boost)): one shift a row, and one boost for each K tile of a pair of rows, so a tile
+/// far below the row's peak keeps its bits. down = sum_shift + boost - gain, where the pair's gain is the
+/// headroom of its largest possible sum below 2^31. A value is sum * 2^(sum_shift - row shift - weight shift)
+/// with the gain counted in the row shift.
+inline constexpr int sum_shift = 18;
+/// The shift that puts the largest block scale of one GGUF expert matrix just below 2^15.
+int scale_shift(const uint8_t* src, bool iq4, size_t n, size_t k);
+/// m rows (tile_m a tile) as int16 codes; writes the m row shifts (0 for a zero or unused row). The header of
+/// every K tile takes the weight shift in word 0 and `down` of each pair of rows in words 8 to 8 + tile_m / 2.
+void pack_input_rows(const float* src, size_t rows, size_t m, size_t k, int weight_shift, uint8_t* dst,
+                     int* row_shifts);
+void unpack_grouped_sums(const float* src, const size_t* counts, size_t slots, size_t core_rows, size_t n,
+                         const int* row_shifts, const int* weight_shifts, float* dst, bool paired = false);
+void unpack_output_sums(const float* src, size_t rows, size_t m, size_t n, const int* row_shifts, int weight_shift,
+                        float* dst);
+}  // namespace inkling2_block
+/// Q8_0 rows to 9,216-byte f32-scale logits tiles, with zero padding up to rows_pad.
+void pack_q8_head_tiles(const uint8_t* src, size_t rows, size_t cols, size_t rows_pad, uint8_t* dst);
 /// [rows, cols] of `elem`-byte values -> [cols, dst_rows], the columns past `rows` zeroed.
 /// dst_rows == rows is the plain transpose; a wider one pads a 16-head DeltaNet's alpha /
 /// beta out to dn_glue's 32-lane accumulator.

@@ -2,6 +2,9 @@
 /// \brief GGUF parsing and the per-token embedding dequant (see gguf_file.hpp).
 #include "gguf/gguf_file.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 
@@ -19,6 +22,8 @@
 namespace open_qwen36 {
 
 namespace {
+
+constexpr size_t nvfp4_values = 64, nvfp4_bytes = 36, nvfp4_group = 16;
 
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error("gguf: " + what); }
 
@@ -46,7 +51,13 @@ std::string rd_str(const uint8_t*& p, const uint8_t* end) {
 
 // One metadata value, recorded as its string form (the config derivation's
 // view); arrays and other composite values are skipped wholesale.
-void rd_value(uint32_t t, const uint8_t*& p, const uint8_t* end, std::string& out) {
+void rd_value(uint32_t t, const uint8_t*& p, const uint8_t* end, std::string& out, double* num = nullptr) {
+    if (num && (t == 6 || t == 12)) {
+        // std::to_string keeps six decimals, so a float's exact value is kept beside its string
+        if (end - p < (t == 6 ? 4 : 8)) fail("truncated float metadata");
+        if (t == 6) { float v; std::memcpy(&v, p, 4); *num = v; }
+        else std::memcpy(num, p, 8);
+    }
     switch (t) {
         case 0: out = std::to_string(rd_u8(p)); break;
         case 1: out = std::to_string(static_cast<int8_t>(rd_u8(p))); break;
@@ -93,14 +104,16 @@ uint64_t gguf_type_bytes(uint32_t t, uint64_t values) {
     switch (t) {
         case 0: return values * 4;                        // f32
         case 1: case 30: return values * 2;               // f16 / bf16
-        case 2: return values / 32 * 18;                  // q4_0
+        case 2: case 20: return values / 32 * 18;         // q4_0 / iq4_nl
         case 3: return values / 32 * 20;                  // q4_1
         case 8: return values / 32 * 34;                  // q8_0
         case 12: return values / 256 * 144;               // q4_k
         case 14: return values / 256 * 210;               // q6_k
-        case 13: return values / 256 * 176;               // q5_k
-        case 20: return values / 32 * 18;                 // iq4_nl
         case 23: return values / 256 * 136;               // iq4_xs
+        case 39: return values / 32 * 17;                 // mxfp4 (e8m0 exponent + 16 nibble bytes; GPT-OSS's experts)
+        case 13: return values / 256 * 176;               // q5_k
+        case 40: return values / nvfp4_values * nvfp4_bytes;
+        case 142: return values / 128 * 34;              // PrismML pq2_0: fp16 s + 128 2-bit codes
         default: return 0;                                // unsupported
     }
 }
@@ -147,7 +160,8 @@ const char* GgufFile::type_name(Type t) {
         case Type::IQ4_NL: return "IQ4_NL"; case Type::IQ3_S: return "IQ3_S"; case Type::IQ2_S: return "IQ2_S";
         case Type::IQ4_XS: return "IQ4_XS"; case Type::I8: return "I8"; case Type::I16: return "I16";
         case Type::I32: return "I32"; case Type::I64: return "I64"; case Type::F64: return "F64";
-        case Type::IQ1_M: return "IQ1_M"; case Type::BF16: return "BF16";
+        case Type::IQ1_M: return "IQ1_M"; case Type::BF16: return "BF16"; case Type::MXFP4: return "MXFP4"; case Type::PQ2_0: return "PQ2_0";
+        case Type::NVFP4: return "NVFP4";
     }
     return "type?";
 }
@@ -189,8 +203,11 @@ GgufFile::GgufFile(const std::string& path) : path_(path) {
             const std::string key = rd_str(q, end);
             const uint32_t t = rd_u32(q);
             std::string v;
-            rd_value(t, q, end, v);
+            double num = 0.0;
+            if (t == 9) arrays_[key] = static_cast<size_t>(q - map_);
+            rd_value(t, q, end, v, &num);
             meta_[key] = v;
+            if (t == 6 || t == 12) num_[key] = num;
         }
         for (uint64_t i = 0; i < ntensors; ++i) {
             const std::string name = rd_str(q, end);
@@ -201,8 +218,6 @@ GgufFile::GgufFile(const std::string& path) : path_(path) {
             const uint32_t ty = rd_u32(q);
             t.type = static_cast<Type>(ty);
             t.offset = rd_u64(q);
-            const uint64_t nb = gguf_type_bytes(ty, t.nvalues());
-            if (nb && t.offset + nb > map_size_) fail("tensor " + name + " runs past EOF in " + path);
             tensors_.emplace(name, std::move(t));
         }
         sandwich_ = tensors_.count("blk.0.post_ffw_norm.weight") != 0;
@@ -231,6 +246,15 @@ GgufFile::GgufFile(const std::string& path) : path_(path) {
                  std::to_string(align) + ")");
         data_base_ = static_cast<size_t>(q - map_);
         data_base_ += static_cast<size_t>((align - data_base_ % align) % align);
+        for (const auto& [name, tensor] : tensors_) {
+            if (tensor.type == Type::NVFP4 &&
+                (tensor.dims.empty() || !tensor.dims.front() || tensor.dims.front() % nvfp4_values))
+                fail(name + " has an incomplete NVFP4 row");
+            const uint64_t bytes = gguf_type_bytes(static_cast<uint32_t>(tensor.type), tensor.nvalues());
+            if (data_base_ > map_size_ || tensor.offset > map_size_ - data_base_ ||
+                bytes > map_size_ - data_base_ - tensor.offset)
+                fail("tensor " + name + " runs past EOF in " + path);
+        }
     } catch (...) {
 #ifdef _WIN32
         if (map_) UnmapViewOfFile(map_);
@@ -446,7 +470,7 @@ namespace {
 std::vector<float> gguf_dequant_all(const GgufFile& g, const std::string& name) {
     const GgufFile::TensorInfo& t = g.tensor(name);
     const size_t cols = static_cast<size_t>(t.dims[0]);
-    const size_t nrows = t.dims.size() >= 2 ? static_cast<size_t>(t.dims[1]) : 1;
+    const size_t nrows = static_cast<size_t>(t.nrows());
     std::vector<float> out(cols * nrows);
     for (size_t r = 0; r < nrows; ++r) g.embed_row(name, r, cols, out.data() + r * cols);
     return out;
@@ -500,6 +524,23 @@ uint64_t GgufFile::kv_u64(const std::string& key) const {
     }
 }
 
+std::vector<uint32_t> GgufFile::kv_u32_array(const std::string& key) const {
+    const auto it = arrays_.find(key);
+    if (it == arrays_.end()) fail("no array metadata key " + key + " in " + path_);
+    const uint8_t* p = map_ + it->second;
+    const uint32_t type = rd_u32(p);
+    const uint64_t length = rd_u64(p);
+    if (type != 4 && type != 5 && type != 7) fail("expected a 32-bit integer or bool array for " + key);
+    const size_t width = type == 7 ? 1 : 4;
+    if (length > static_cast<uint64_t>(map_ + map_size_ - p) / width) fail("truncated array " + key);
+    std::vector<uint32_t> result(static_cast<size_t>(length));
+    for (auto& value : result) {
+        value = type == 7 ? (rd_u8(p) != 0) : rd_u32(p);
+        if (type == 5 && value > INT32_MAX) fail("negative value in array " + key);
+    }
+    return result;
+}
+
 double GgufFile::kv_f64(const std::string& key) const {
     try {
         return std::stod(kv_str(key));
@@ -550,6 +591,20 @@ void GgufFile::dequant_row(const TensorInfo& t, size_t row, size_t dim, float* o
             std::memcpy(out, base + row * dim * 4, dim * 4);
             break;
         }
+        case Type::PQ2_0: {
+            const uint8_t* p = base + row * (dim / 128) * 34;
+            for (size_t b = 0; b < dim / 128; ++b, p += 34) {
+                uint16_t h;
+                std::memcpy(&h, p, 2);
+                const float sc = fp16_to_f32(h);
+                for (size_t i = 0; i < 128; ++i) {
+                    uint32_t w;
+                    std::memcpy(&w, p + 2 + 4 * (i / 16), 4);
+                    out[b * 128 + i] = sc * static_cast<float>((w >> (2 * (i % 16))) & 3u) - sc;
+                }
+            }
+            break;
+        }
         case Type::BF16: {
             const uint8_t* p = base + row * dim * 2;
             for (size_t i = 0; i < dim; ++i) {
@@ -589,6 +644,36 @@ void GgufFile::dequant_row(const TensorInfo& t, size_t row, size_t dim, float* o
                 for (size_t j = 0; j < 16; ++j) {
                     out[b * 32 + j] = d * (static_cast<int>(p[2 + j] & 0xF) - 8);
                     out[b * 32 + 16 + j] = d * (static_cast<int>(p[2 + j] >> 4) - 8);
+                }
+            }
+            break;
+        }
+        case Type::NVFP4: {
+            // Four UE4M3 scales, followed by four groups of E2M1 nibbles.
+            // Decode the block scales here. Expert projection scales belong to the model graph.
+            static constexpr float codes[]{0, 0.5f, 1, 1.5f, 2, 3, 4, 6,
+                                           0, -0.5f, -1, -1.5f, -2, -3, -4, -6};
+            static const auto scales = [] {
+                std::array<float, 256> result{};
+                for (unsigned code = 0; code < result.size(); ++code) {
+                    if (code == 0x7f) continue; // Match GGML's reserved-code handling.
+                    const int exp = (code >> 3) & 15, mantissa = code & 7;
+                    result[code] = exp ? std::ldexp(1.0f + mantissa / 8.0f, exp - 7)
+                                       : std::ldexp(static_cast<float>(mantissa), -9);
+                }
+                return result;
+            }();
+            const uint8_t* p = base + row * (dim / nvfp4_values) * nvfp4_bytes;
+            constexpr size_t groups = nvfp4_values / nvfp4_group, half = nvfp4_group / 2;
+            for (size_t i = 0; i < dim; i += nvfp4_values, p += nvfp4_bytes) {
+                for (size_t group = 0; group < groups; ++group) {
+                    const float scale = scales[p[group]];
+                    const uint8_t* qs = p + groups + group * half;
+                    float* dst = out + i + group * nvfp4_group;
+                    for (size_t j = 0; j < half; ++j) {
+                        dst[j] = scale * codes[qs[j] & 15];
+                        dst[j + half] = scale * codes[qs[j] >> 4];
+                    }
                 }
             }
             break;
@@ -751,14 +836,143 @@ void GgufFile::dequant_row(const TensorInfo& t, size_t row, size_t dim, float* o
         default:
             fail(std::string("the embedding is ") + type_name(t.type) +
                  "; this reader dequantizes F32/F16/BF16/Q4_0/Q4_1/Q8_0/Q4_K/Q5_K/Q6_K/"
-                 "IQ4_NL/IQ4_XS rows "
+                 "IQ4_NL/IQ4_XS/NVFP4 rows "
                  "(convert the model with q4nx-build, or quantize the embedding to a supported type)");
     }
+
+}
+
+double GgufFile::kv_float(const std::string& key) const {
+    auto it = num_.find(key);
+    if (it == num_.end()) fail("no float metadata key " + key + " in " + path_);
+    return it->second;
+}
+
+void GgufFile::set_fold(const std::string& tensor, float factor) {
+    int e = 0;
+    if (!(factor > 0.0f) || std::frexp(factor, &e) != 0.5f)
+        fail("a fold of " + std::to_string(factor) + " into " + tensor + " is not a power of two, so it would not be exact");
+    if (factor == 1.0f) folds_.erase(tensor);
+    else folds_[tensor] = factor;
+}
+
+std::string GgufFile::stem(const std::string& name) const {
+    std::string n = gguf_name(name, sandwich_);
+    if (n.rfind("blk.", 0) == 0) {
+        const auto dot = n.find('.', 4);
+        if (dot != std::string::npos) n = n.substr(dot + 1);
+    }
+    return n;
+}
+
+float GgufFile::fold(const std::string& name) const {
+    if (folds_.empty()) return 1.0f;
+    auto it = folds_.find(stem(name));
+    return it == folds_.end() ? 1.0f : it->second;
+}
+
+const std::vector<float>* GgufFile::col_signs(const std::string& name) const {
+    if (col_signs_.empty()) return nullptr;
+    auto it = col_signs_.find(stem(name));
+    return it == col_signs_.end() ? nullptr : &it->second;
+}
+
+const std::vector<float>* GgufFile::row_signs(const std::string& name) const {
+    if (row_signs_.empty()) return nullptr;
+    auto it = row_signs_.find(stem(name));
+    return it == row_signs_.end() ? nullptr : &it->second;
+}
+
+std::vector<int32_t> GgufFile::kv_i32_array(const std::string& key) const {
+    const auto it = arrays_.find(key);
+    if (it == arrays_.end()) fail("no array metadata key " + key + " in " + path_);
+    const uint8_t* p = map_ + it->second;
+    const uint32_t type = rd_u32(p);
+    const uint64_t length = rd_u64(p);
+    if (type != 1 && type != 4 && type != 5) fail("expected an int8 / int32 array for " + key);
+    const size_t width = type == 1 ? 1 : 4;
+    if (length > static_cast<uint64_t>(map_ + map_size_ - p) / width) fail("truncated array " + key);
+    std::vector<int32_t> result(static_cast<size_t>(length));
+    for (auto& value : result) value = type == 1 ? static_cast<int8_t>(rd_u8(p)) : static_cast<int32_t>(rd_u32(p));
+    return result;
+}
+
+// The NPU kernels apply a plain H / sqrt(B) to every projection input and the 6144-wide signs
+// themselves; the hidden-wide signs go into the norms' gains and alpha / beta's columns, the
+// ffn-wide ones into ffn_up's rows, and the embedding is un-rotated (q4nx-build's prism.py rules).
+bool GgufFile::prism_setup() {
+    if (!kv_has("prism.hadamard.block_size")) return false;
+    const size_t block = static_cast<size_t>(kv_u64("prism.hadamard.block_size"));
+    if (block != 1024) fail("prism.hadamard.block_size " + std::to_string(block) + ": only 1024 is implemented");
+    if (kv_has("prism.hadamard.sign_mode") && kv_str("prism.hadamard.sign_mode") != "explicit")
+        fail("prism.hadamard.sign_mode must be explicit");
+    const auto widths = kv_u32_array("prism.hadamard.sign_widths");
+    const auto values = kv_i32_array("prism.hadamard.sign_values");
+    const std::string a = kv_str("general.architecture");
+    const size_t hidden = kv_u64(a + ".embedding_length"), ffn = kv_u64(a + ".feed_forward_length");
+    std::map<size_t, std::vector<float>> signs;
+    size_t off = 0;
+    for (uint32_t w : widths) {
+        if (off + w > values.size() || w % block) fail("prism.hadamard: bad sign vector of width " + std::to_string(w));
+        std::vector<float> v(w);
+        for (size_t i = 0; i < w; ++i) {
+            const int32_t x = values[off + i];
+            if (x != 1 && x != -1) fail("prism.hadamard: a sign is not +-1");
+            v[i] = static_cast<float>(x);
+        }
+        signs[w] = std::move(v);
+        off += w;
+    }
+    if (off != values.size() || !signs.count(hidden) || !signs.count(ffn) || signs.size() != 3)
+        fail("prism.hadamard: expected sign vectors for the hidden, ffn and attention-output widths");
+    for (const auto& [w, v] : signs)
+        if (w != hidden && w != ffn) prism_og_ = v;
+    for (const char* n : {"attn_norm.weight", "post_attention_norm.weight", "output_norm.weight",
+                          "ssm_alpha.weight", "ssm_beta.weight"})
+        col_signs_[n] = signs[hidden];
+    row_signs_["ffn_up.weight"] = signs[ffn];
+    prism_inverse_ = signs[hidden];
+    prism_block_ = block;
+    return true;
+}
+
+std::map<std::string, float> granite_folds(const GgufFile& g) {
+    const std::string a = g.kv_str("general.architecture");
+    const std::string scale = a + ".attention.scale";
+    if (!g.kv_has(scale))
+        fail("granite: the GGUF does not state the attention multiplier (" + scale + "), and it is not optional");
+    const double hd = g.kv_has(a + ".attention.key_length")
+                          ? static_cast<double>(g.kv_u64(a + ".attention.key_length"))
+                          : static_cast<double>(g.kv_u64(a + ".embedding_length") / g.kv_u64(a + ".attention.head_count"));
+    auto opt = [&](const std::string& k) { return g.kv_has(a + "." + k) ? g.kv_float(a + "." + k) : 1.0; };
+    // attn.h scales by 1/sqrt(hd); the GGUF's multiplier replaces it, so q_proj carries the ratio.
+    const double q = g.kv_float(scale) * std::sqrt(hd), res = opt("residual_scale");
+    const std::map<std::string, double> want = {
+        {"attn_q.weight", q},
+        {"attn_output.weight", res},
+        {"ffn_down.weight", res},
+        {"token_embd.weight", opt("embedding_scale")},
+        {"output.weight", 1.0 / opt("logit_scale")},
+    };
+    std::map<std::string, float> out;
+    for (const auto& [t, f] : want) {
+        int e = 0;
+        if (!(f > 0.0) || std::frexp(f, &e) != 0.5)
+            fail("granite: folding the GGUF's multipliers needs a power-of-two factor, and " + t + " would take " +
+                 std::to_string(f) + "; convert the model with q4nx-build");
+        if (f != 1.0) out[t] = static_cast<float>(f);
+    }
+    return out;
 }
 
 void GgufFile::embed_row(const std::string& name, size_t row, size_t dim, float* out) const {
     const TensorInfo& t = tensor(name);
     const uint64_t cols = t.dims[0];               // fastest dim: the hidden size
+    if (cols < dim) {
+        embed_row(name, row, static_cast<size_t>(cols), out);
+        std::fill(out + cols, out + dim, 0.0f);
+        return;
+    }
     if (cols != dim) fail(name + " has " + std::to_string(cols) + " cols, the row wants " + std::to_string(dim));
     // A row index is a FLAT row of the tensor: for a 2-D [rows, cols] it is dims[1], but a
     // MoE expert tensor is 3-D ([in, n, experts]) and its rows are n * experts. Counting
@@ -766,6 +980,29 @@ void GgufFile::embed_row(const std::string& name, size_t row, size_t dim, float*
     const uint64_t nrows = cols ? t.nvalues() / cols : 0;
     if (row >= nrows) fail("row " + std::to_string(row) + " past " + name);
     dequant_row(t, row, dim, out);
+    const float f = fold(name);
+    if (f != 1.0f)
+        for (size_t i = 0; i < dim; ++i) out[i] *= f;
+    if (prism_block_) {
+        if (t.type == Type::PQ2_0 && name == "token_embd.weight") {
+            // e = s * H(row) / sqrt(B), blockwise
+            const size_t B = prism_block_;
+            const float norm = 1.0f / std::sqrt(static_cast<float>(B));
+            for (size_t b0 = 0; b0 < dim; b0 += B) {
+                float* y = out + b0;
+                for (size_t h = 1; h < B; h *= 2)
+                    for (size_t i = 0; i < B; i += 2 * h)
+                        for (size_t j = i; j < i + h; ++j) {
+                            const float u = y[j], v = y[j + h];
+                            y[j] = u + v;
+                            y[j + h] = u - v;
+                        }
+            }
+            for (size_t i = 0; i < dim; ++i) out[i] *= norm * prism_inverse_[i];
+        } else if (const auto* cs = col_signs(name); cs && cs->size() == dim) {
+            for (size_t i = 0; i < dim; ++i) out[i] *= (*cs)[i];
+        }
+    }
 }
 
 std::vector<float> GgufFile::f32_all(const std::string& name) const {

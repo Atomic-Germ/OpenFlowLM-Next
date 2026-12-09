@@ -45,6 +45,40 @@
 
 #include "gemv_tab.h"   // the activation's int16 block table (shared with lm_head_q8)
 
+// Q4 GEMV integer dot product, ported from LLMNpuTest. Lanes hold the even
+// output rows followed by the odd rows. The odd nibble carries a 16x factor.
+template <typename Partial = int32_t>
+__attribute__((always_inline)) static inline aie::vector<Partial, 32>
+gemv_q4_dot_block(const int16_t *xi, const uint8_t *nib0, const uint8_t *nib1,
+                  unsigned even_shift = 0, unsigned odd_shift = 0) {
+  aie::vector<Partial, 8> ve[2], vo[2];
+#pragma clang loop unroll(full)
+  for (unsigned rb = 0; rb < 2; ++rb) {
+    const uint8_t *__restrict src = rb == 0 ? nib0 : nib1;
+    aie::mmul<4, 8, 8, int16_t, uint8_t> Ce, Co;
+#pragma clang loop unroll(full)
+    for (unsigned oc = 0; oc < 4; ++oc) {
+      const aie::vector<int16_t, 32> A =
+          aie::load_v<8>(xi + oc * 8).template grow_replicate<32>();
+      const aie::vector<uint8_t, 64> q = aie::load_v<64>(src + oc * 64);
+      const aie::vector<uint8_t, 64> e = aie::bit_and((uint8_t)0x0F, q);
+      const aie::vector<uint8_t, 64> o = aie::bit_and((uint8_t)0xF0, q);
+      if (oc == 0) {
+        Ce.mul(A, e);
+        Co.mul(A, o);
+      } else {
+        Ce.mac(A, e);
+        Co.mac(A, o);
+      }
+    }
+    ve[rb] = Ce.template to_vector<Partial>(even_shift).template extract<8>(0);
+    vo[rb] = Co.template to_vector<Partial>(odd_shift).template extract<8>(0);
+  }
+  // [rb0 evens | rb1 evens | rb0 odds | rb1 odds] = [evens 0..30 | odds 1..31]
+  return aie::concat(ve[0], ve[1], vo[0], vo[1]);
+}
+
+#ifndef GEMV_Q4_DOT_ONLY
 static constexpr unsigned kRows = 32;         // output rows per chunk
 static constexpr unsigned kBandRows = 64;     // output rows per pool band
 static constexpr unsigned kKBlocks = 8;       // 32-wide K blocks per chunk
@@ -199,33 +233,10 @@ __attribute__((noinline)) inline void gemv_q4_tile(const uint8_t *__restrict til
       aie::concat(aie::broadcast<int16_t, 16>((int16_t)0x3F80),
                   aie::broadcast<int16_t, 16>((int16_t)0x3D80)).template cast_to<bfloat16>();
 
+
 #pragma clang loop unroll(disable)
   for (unsigned kb = 0; kb < kKBlocks; ++kb) {
-    aie::vector<int32_t, 8> ve[2], vo[2];
-#pragma clang loop unroll(full)
-    for (unsigned rb = 0; rb < 2; ++rb) {
-      const uint8_t *__restrict src = (rb == 0 ? nib0 : nib1) + kb * 256;
-      aie::mmul<4, 8, 8, int16_t, uint8_t> Ce, Co;
-#pragma clang loop unroll(full)
-      for (unsigned oc = 0; oc < 4; ++oc) {
-        const aie::vector<int16_t, 32> A =
-            aie::load_v<8>(xi + kb * kKInBlock + oc * 8).template grow_replicate<32>();
-        const aie::vector<uint8_t, 64> q = aie::load_v<64>(src + oc * 64);
-        const aie::vector<uint8_t, 64> e = aie::bit_and((uint8_t)0x0F, q);
-        const aie::vector<uint8_t, 64> o = aie::bit_and((uint8_t)0xF0, q);
-        if (oc == 0) {
-          Ce.mul(A, e);
-          Co.mul(A, o);
-        } else {
-          Ce.mac(A, e);
-          Co.mac(A, o);
-        }
-      }
-      ve[rb] = Ce.template to_vector<int32_t>().template extract<8>(0);
-      vo[rb] = Co.template to_vector<int32_t>().template extract<8>(0);
-    }
-    // [rb0 evens | rb1 evens | rb0 odds | rb1 odds] = [evens 0..30 | odds 1..31]
-    const aie::vector<int32_t, kRows> vi = aie::concat(ve[0], ve[1], vo[0], vo[1]);
+    const auto vi = gemv_q4_dot_block(xi + kb * kKInBlock, nib0 + kb * 256, nib1 + kb * 256);
     aie::accum<accfloat, kRows> part;
     part.from_vector(aie::to_float<float>(vi, sh[kb]));
     const aie::vector<bfloat16, kRows> hi = part.template to_vector<bfloat16>();
@@ -339,3 +350,5 @@ static inline void gemv_q4_pool_group_rt(const uint8_t *__restrict chunks,
 #define GEMV_Q4_GROUP_ENTRY__(PFX, P, B, R) GEMV_Q4_GROUP_ENTRY___(PFX, P, B, R)
 #define GEMV_Q4_GROUP_ENTRY_(P, B, R) GEMV_Q4_GROUP_ENTRY__(GEMV_Q4_PREFIX, P, B, R)
 #define GEMV_Q4_GROUP_ENTRY() GEMV_Q4_GROUP_ENTRY_(GEMV_PER_CALL, GEMV_PER_BAND, GEMV_ROWSPLIT)
+
+#endif  // GEMV_Q4_DOT_ONLY

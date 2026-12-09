@@ -103,11 +103,11 @@ def module_text(devices: list[str], cfg_sets: list[str]) -> str:
 
 # ----------------------------------------------------------------------------- builds
 
-def _aiecc(work: Path, text: str, objs: list[Path]) -> Path:
+def _aiecc(work: Path, text: str, objs: list[Path], flags=FLAGS) -> Path:
     """aiecc FLAGS on `text` in `work`, unless the kept build has the same input. Returns
     the project directory holding the PDIs, control code and full_elf_config.json."""
     work.mkdir(parents=True, exist_ok=True)
-    stamp = hashlib.sha256((text + "\0" + " ".join(FLAGS) + "\0" +
+    stamp = hashlib.sha256((text + "\0" + " ".join(flags) + "\0" +
                             "".join(hashlib.sha256(o.read_bytes()).hexdigest() for o in objs))
                            .encode()).hexdigest()
     prj = work / "prj"
@@ -119,7 +119,7 @@ def _aiecc(work: Path, text: str, objs: list[Path]) -> Path:
     for o in objs:
         shutil.copy2(o, work / o.name)
     (work / "aie.mlir").write_text(text)
-    r = subprocess.run(["aiecc", *FLAGS, "--tmpdir", "prj", "aie.mlir"], cwd=work,
+    r = subprocess.run(["aiecc", *flags, "--tmpdir", "prj", "aie.mlir"], cwd=work,
                        capture_output=True, text=True)
     if r.returncode or not (prj / "full_elf_config.json").is_file():
         err = [ln for ln in (r.stdout + r.stderr).splitlines() if "error" in ln.lower()]
@@ -235,21 +235,17 @@ def cfg_variants(code: bytes, empties: tuple[int, int]) -> tuple[bytes, bytes]:
     return out[0], out[1]
 
 
-def build_elf(kdir: Path, jobs: int = 6, log=print) -> Path:
-    t0 = time.time()
-    streams = set_streams(kdir)
-    prjs = {(s, n): kdir / SET_DIRS[s] / "build" / n / "final.prj" for s, ns in streams.items() for n in ns}
-    has_vl = VL_STREAM in streams.get("fa", [])
-    if has_vl:
-        prjs[("fa", VL_PROBE_STREAM)] = kdir / "fa" / "build" / VL_PROBE_STREAM / "final.prj"
+def _build_configured_streams(prjs, work: Path, jobs: int, flags, log):
+    t0 = time.monotonic()
     for k, p in prjs.items():
         if not (p / "aie.mlir").is_file():
             raise SystemExit(f"{p / 'aie.mlir'} is missing: rebuild stream {k[1]} of set {k[0]}")
-    work = kdir / "elf_build"
-    sets = list(streams)
+    sets = list(dict.fromkeys(s for s, _ in prjs))
+    first = {}
+    for family, stream in prjs:
+        first.setdefault(family, stream)
 
     # the configuration build: every set's PDI and cfg code under one numbering
-    first = {s: streams[s][0] for s in sets}
     cfg_text = module_text([device_text(prjs[(s, first[s])], s, first[s]) for s in sets], sets)
     cfg_objs = sorted({o for s in sets for o in _objs(prjs[(s, first[s])])}, key=lambda o: o.name)
     names = [o.name for o in cfg_objs]
@@ -262,15 +258,15 @@ def build_elf(kdir: Path, jobs: int = 6, log=print) -> Path:
 
     def one(key):
         s, n = key
-        return key, _aiecc(work / s / n, module_text([device_text(prjs[key], s, n)], [s]), _objs(prjs[key]))
+        return key, _aiecc(work / s / n, module_text([device_text(prjs[key], s, n)], [s]), _objs(prjs[key]), flags)
 
-    log(f"compose_elf: {sum(len(v) for v in streams.values())} streams in {len(sets)} sets, "
+    log(f"compose_elf: {len(prjs)} streams in {len(sets)} sets, "
         f"{jobs} builds at a time -> {work}")
     with ThreadPoolExecutor(jobs) as ex:
-        cfg_f = ex.submit(_aiecc, work / "_config", cfg_text, cfg_objs)
+        cfg_f = ex.submit(_aiecc, work / "_config", cfg_text, cfg_objs, flags)
         built = dict(ex.map(one, prjs))
         cfg_prj = cfg_f.result()
-    log(f"  built in {time.time() - t0:.0f} s")
+    log(f"  built in {time.monotonic() - t0:.0f} s")
 
     cfg = json.loads((cfg_prj / "full_elf_config.json").read_text())
     kernels = {k["name"]: k for k in cfg["xrt-kernels"]}
@@ -278,6 +274,13 @@ def build_elf(kdir: Path, jobs: int = 6, log=print) -> Path:
         raise SystemExit(f"configuration build has kernels {sorted(kernels)}, expected main + {sets}")
     pdis = kernels["main"]["PDIs"]
     empties = tuple(sorted(p["id"] for p in pdis if Path(p["PDI_file"]).stem.startswith("empty")))
+    if len(sets) == len(empties) == 1:
+        # A single-family export still needs two numeric reset IDs. Both load
+        # the same empty device before the decoder's register writes.
+        empty = next(p for p in pdis if p["id"] == empties[0])
+        alternate = max(p["id"] for p in pdis) + 1
+        pdis = [*pdis, dict(empty, id=alternate)]
+        empties = (empties[0], alternate)
     if len(empties) != 2:
         raise SystemExit(f"the configuration build has {len(empties)} empty devices, expected 2")
     cfg_dir = work / "cfg"
@@ -291,15 +294,58 @@ def build_elf(kdir: Path, jobs: int = 6, log=print) -> Path:
                 f.write_bytes(code)
             cfg_inst.append({"TXN_ctrl_code_file": str(f.resolve()), "id": name})
 
-    def args(n):
-        return [{"name": f"arg_{i}", "offset": hex(8 * i), "type": "char *"} for i in range(n)]
+    return built, pdis, kernels["main"]["arguments"], cfg_inst
 
-    def ctrl(key):
-        s, n = key
-        f = built[key] / f"npu_insts_full_elf_{s}_{n}.bin"
-        if not f.is_file():
-            raise SystemExit(f"{f} is missing")
-        return f
+
+def _stream_args(count: int):
+    return [{"name": f"arg_{i}", "offset": hex(8 * i), "type": "char *"} for i in range(count)]
+
+
+def _stream_control(built, key):
+    family, name = key
+    path = built[key] / f"npu_insts_full_elf_{family}_{name}.bin"
+    if not path.is_file():
+        raise SystemExit(f"{path} is missing")
+    return path
+
+
+def _link_elf(elf: Path, config: Path, kernels):
+    config.write_text(json.dumps({"xrt-kernels": kernels}, indent=2))
+    tmp = elf.with_suffix(".elf.tmp")
+    tmp.unlink(missing_ok=True)
+    result = subprocess.run(["aiebu-asm", "-t", "aie2_config", "-j", str(config), "-o", str(tmp)],
+                            capture_output=True, text=True)
+    if result.returncode or not tmp.is_file():
+        raise SystemExit(f"aiebu-asm failed:\n{result.stdout[-3000:]}\n{result.stderr[-3000:]}")
+    tmp.replace(elf)
+
+
+def build_configured_elf(elf: Path, work: Path, prjs, jobs: int = 2) -> None:
+    """Link every named stream and two configure variants per family."""
+    from aie.utils.config import peano_install_dir
+
+    flags = [*FLAGS, f"--peano={peano_install_dir()}", "-j", "2"]
+    built, pdis, arguments, configurations = _build_configured_streams(prjs, work, jobs, flags, print)
+    kernels = [{"name": "main", "PDIs": pdis, "arguments": arguments, "instance": configurations}]
+    for family in dict.fromkeys(family for family, _ in prjs):
+        keys = [key for key in prjs if key[0] == family]
+        instances = [{"id": key[1], "TXN_ctrl_code_file": str(_stream_control(built, key).resolve())}
+                     for key in keys]
+        args = _stream_args(max(arg_count(prjs[key]) for key in keys))
+        kernels.append({"name": family, "PDIs": pdis, "arguments": args, "instance": instances})
+    _link_elf(elf, work / "full_elf_config.json", kernels)
+
+
+def build_elf(kdir: Path, jobs: int = 6, log=print) -> Path:
+    t0 = time.time()
+    streams = set_streams(kdir)
+    prjs = {(s, n): kdir / SET_DIRS[s] / "build" / n / "final.prj" for s, ns in streams.items() for n in ns}
+    has_vl = VL_STREAM in streams.get("fa", [])
+    if has_vl:
+        prjs[("fa", VL_PROBE_STREAM)] = kdir / "fa" / "build" / VL_PROBE_STREAM / "final.prj"
+    work = kdir / "elf_build"
+    sets = list(streams)
+    built, pdis, arguments, cfg_inst = _build_configured_streams(prjs, work, jobs, FLAGS, log)
 
     vl_dir = work / "vl"
 
@@ -311,8 +357,8 @@ def build_elf(kdir: Path, jobs: int = 6, log=print) -> Path:
     vl_inst = []
     if has_vl:
         # te_attn = its valid_len head for the prompt's length, then the shared tail
-        base = ctrl(("fa", VL_STREAM)).read_bytes()
-        words = valid_len_words(base, ctrl(("fa", VL_PROBE_STREAM)).read_bytes())
+        base = _stream_control(built, ("fa", VL_STREAM)).read_bytes()
+        words = valid_len_words(base, _stream_control(built, ("fa", VL_PROBE_STREAM)).read_bytes())
         head, tail = split_valid_len(base, words)
         vl_dir.mkdir(parents=True, exist_ok=True)
         vl_inst.append({"TXN_ctrl_code_file": str(write(vl_dir / f"{VL_STREAM}.bin", tail).resolve()),
@@ -340,26 +386,20 @@ def build_elf(kdir: Path, jobs: int = 6, log=print) -> Path:
         missing = [f"{s}:{n}" for s, ns in used.items() for n in ns if n not in streams[s]]
         if missing:
             raise SystemExit(f"the {R} schedule runs streams this kernel directory lacks: {missing}")
-        out_kernels = [{"name": "main", "PDIs": pdis, "arguments": kernels["main"]["arguments"],
+        out_kernels = [{"name": "main", "PDIs": pdis, "arguments": arguments,
                         "instance": cfg_inst}]
         for s in sets:
-            inst = [{"TXN_ctrl_code_file": str(ctrl((s, n)).resolve()), "id": n}
+            inst = [{"TXN_ctrl_code_file": str(_stream_control(built, (s, n)).resolve()), "id": n}
                     for n in used[s] if not (s == "fa" and n == VL_STREAM)]
             if s == "fa" and VL_STREAM in used[s]:
                 inst += vl_inst
             if not inst:
                 continue
             n_args = max(arg_count(prjs[(s, n)]) for n in used[s])
-            out_kernels.append({"name": s, "PDIs": pdis, "arguments": args(n_args), "instance": inst})
+            out_kernels.append({"name": s, "PDIs": pdis, "arguments": _stream_args(n_args), "instance": inst})
         cfg_json = work / f"full_elf_config_r{R}.json"
-        cfg_json.write_text(json.dumps({"xrt-kernels": out_kernels}, indent=2))
         elf = kdir / elf_name(R)
-        tmp = kdir / (elf_name(R) + ".tmp")
-        r = subprocess.run(["aiebu-asm", "-t", "aie2_config", "-j", str(cfg_json), "-o", str(tmp)],
-                           capture_output=True, text=True)
-        if r.returncode or not tmp.is_file():
-            raise SystemExit(f"aiebu-asm failed:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
-        tmp.replace(elf)
+        _link_elf(elf, cfg_json, out_kernels)
         elfs[str(R)] = elf.name
         used_by[str(R)] = used
         log(f"  {elf} ({elf.stat().st_size / 2**20:.1f} MiB)")

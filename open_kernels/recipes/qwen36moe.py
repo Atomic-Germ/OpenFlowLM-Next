@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 
 from . import gguf as GGUF
 from .catalogue import LIMITS, OpRangeError, check_buffer_args, require
-from .attnknobs import knobs as attn_knobs, probe_env as _attn_probe_env
+from .attnknobs import knobs as attn_knobs, probe_env as _attn_probe_env, qwen35_ax_kvslice, qwen35_dux_kvslice, dux_acores
 from .spec import FULL, LINEAR, QUANT_FORMATS, ModelSpec
 
 
@@ -40,9 +40,61 @@ def one_context() -> bool:
 
 def merged_image(spec: ModelSpec) -> bool:
     """Whether this spec's layer kernels are the merged image. It needs both layer types, and
-    no q8 projection role: ux.py's main-core program has room for ONE GEMV entry (the main
-    cores sit at 16256 of 16384 bytes), so a q8 model of the family keeps lx/ax."""
-    return one_context() and spec.has_linear and spec.has_full and not spec.q8_roles
+    ONE projection GEMV entry on the main core: ux.py's main-core program has room for one (the
+    main cores sit at 16256 of 16384 bytes). No q8 role, or every projection role at q8
+    (OPEN-DECODE-ONE-CONTEXT-Q8: the q8 entry serves both stages; `OPEN_LAYER_MERGED_Q8=0` keeps lx/ax);
+    a mix keeps lx/ax."""
+    q8 = set(spec.q8_roles) if spec.q8_roles else set()
+    one_entry = not q8 or ({"attn", "linear", "linear_out"} <= q8 and os.environ.get("OPEN_LAYER_MERGED_Q8", "1") != "0")
+    return one_context() and spec.has_linear and spec.has_full and one_entry
+
+
+# OPEN-DECODE-STREAM-UX: the kernel geometries the merged image's stream changes below were
+# measured on (bit-identical gates + timing), hence on by default. The 35B-A3B geometry: the
+# reference Qwen3.6-35B-A3B spec and every GGUF of it (KAT Coder, Ornith, Nex, Clover) share it.
+STREAM_MEASURED_KERNELS: tuple[str, ...] = (
+    "sha256:2a3631c0cf5f0265bd639a08350990a24d86f92e9fda2f6c7cd748c3acbe61ad",
+    # Unsloth's Qwen3.6-35B-A3B UD-Q4_K_S at q8 projections on the merged q8 image (OPEN-DECODE-ONE-CONTEXT-Q8):
+    # 79.0 -> 73.5 ms a step with all four knobs, logits byte-identical (2026-11-26)
+    "sha256:9a635603a58ef7634a48b0645aefd7d38ab23bb3aa0a7827e497746f6dbd3404",
+)
+WRING_DEPTH = 16
+
+
+def _measured(spec: ModelSpec | None) -> bool:
+    return spec is not None and spec.kernel_hash() in STREAM_MEASURED_KERNELS
+
+
+def stream_knobs(spec: ModelSpec | None = None) -> tuple[int, bool]:
+    """OPEN-DECODE-STREAM-UX on the merged layer image (designs/layer_x/ux.py): (memtile ring depth
+    of each main core's weight stream in 10 KB elements, 0 = shim straight to the core; the MoE
+    parts' down fills, and the linear part's out-projection fills, issued ahead of the wait in front
+    of them). On for a measured geometry; `UX_WRING=<n>` / `UX_WORDER=0|1` at export force either
+    (both in the build key, probe_env)."""
+    on = _measured(spec)
+    ring = int(os.environ.get("UX_WRING", str(WRING_DEPTH) if on else "0"))
+    order = os.environ.get("UX_WORDER", "1" if on else "0") == "1"
+    return ring, order
+
+
+def seq_order(spec: ModelSpec | None = None) -> bool:
+    """The merged image's part 0 in dux.py's issue order (xlayer.py linear_sequence_seq /
+    full_sequence_seq) and its MoE parts fetching a slot's up | gate halves in one transfer
+    (xcommon.moe_sequence ug_bd). Same bytes per channel. On for a measured geometry; `UX_SEQ=0|1`
+    at export forces it (in the build key)."""
+    return os.environ.get("UX_SEQ", "1" if _measured(spec) else "0") == "1"
+
+
+def router_split(spec: ModelSpec | None = None) -> bool:
+    """The merged image's norm helper taking the router's 1 MB W over two shim channels
+    (designs/layer_x/ux.py UX_RSPLIT), not one. On for a measured geometry; `UX_RSPLIT=0|1` at
+    export forces it (in the build key)."""
+    return os.environ.get("UX_RSPLIT", "1" if _measured(spec) else "0") == "1"
+
+
+# Timing-only ablations of the layer_x main cores (xcommon.py): outputs are garbage, the DMA
+# is unchanged. In the build key so a probe set never shares a key with a real one.
+_LAYER_PROBE_VARS = ("UX_WRING", "UX_WORDER", "UX_RSPLIT", "UX_SEQ", "LX_NULL_GEMV", "LX_NULL_DN", "X_WRING", "X_WORDER", "X_SEQ", "X_SEQ_FULL", "X_WRING_AX", "X_WUG", "QWEN36MOE_MB_NT", "QWEN36MOE_LMHEAD_Q6", "QWEN36MOE_LMHEAD_Q6_SPLIT")
 
 
 def probe_env() -> dict[str, str]:
@@ -53,12 +105,24 @@ def probe_env() -> dict[str, str]:
     e = dict(_attn_probe_env())
     if one_context():
         e["OPEN_LAYER_ONE_CTX"] = "1"
+    if os.environ.get("OPEN_LAYER_MERGED_Q8"):
+        e["OPEN_LAYER_MERGED_Q8"] = os.environ["OPEN_LAYER_MERGED_Q8"]
+    if os.environ.get("OPEN_VERIFY_ONE_CTX"):
+        e["OPEN_VERIFY_ONE_CTX"] = os.environ["OPEN_VERIFY_ONE_CTX"]
+    for k in _LAYER_PROBE_VARS:
+        if os.environ.get(k):
+            e[k] = os.environ[k]
     return e
 
 # ---- the q4_1 / q8 pool chunk formats (gemv_q4.h, lm_head_q8.h): format constants, not model ones
 CHUNK = 5120                 # q4_1: 32 rows x 256 K (8192 values) + bf16 d, m per 32-block
 CHUNK_F32 = 6144             # GGUF-direct (spec.quant "q4_1_f32"): the same tile, the fp16
-                             # block scales/mins widened EXACTLY to f32 (open_kernels/gguf_pool.py)
+                             # block scales/mins widened EXACTLY to f32 (open_kernels/gguf_pool/gguf_pool.py)
+CHUNK_Q40 = 4608             # GGUF-direct Q4_0 (spec.quant "q4_0"): the same codes and the bf16 d
+                             # plane alone; the cores take m = -8 d (gemv_q4.h GEMV_Q4_0_NATIVE)
+# The quants a GGUF-direct view (the manifest's "gguf" section) is built at: its pools are
+# packed from the GGUF by std_perm_gguf, whatever the chunk law.
+GGUF_QUANTS = ("q4_1_f32", "q4_0")
 CHUNK_VALUES = 8192
 CHUNK_ROWS = 32
 CHUNK_COLS = CHUNK_VALUES // CHUNK_ROWS   # 256: the k-tile the band law and std_perm both count in
@@ -68,6 +132,16 @@ ELEM = 4096                  # one act / x-stream element
 BAND_ROWS = 64               # rows per GEMV band (one y element of 64 floats)
 PER_CALL = 2                 # chunks per w element
 CALL_BYTES = PER_CALL * CHUNK
+# t2 (OPEN-QUANT-T2): 32 rows x 256 K of 2-bit ternary codes + a bf16 scale per (row, 128 K),
+# 2176 B, unpadded, streamed ONE per w element. Two per element halved the core program's GEMV
+# trip counts and overflowed the 27B's lx main core (LLVM unrolled the loops; then the second
+# call per element cost 1.3 KB of argument setup). One per element keeps the q4_1 loop shapes,
+# and probe 0a measured 2176 B elements at the same DMA floor. 2176 is not a whole number of
+# 512 B DeltaNet state rows, so the S slices are 4 rows (2048 B) at a 2048 B stride inside the
+# 2176 B elements (`dn_slice_bytes`; xcommon.dn_sequence's overlapping tap). It was padded to
+# 2560 (5 rows) until 2026-10-03: 15% of every layer's weight stream was zeros.
+T2_CHUNK = 2176
+T2_PER_CALL = 1
 MB = 1 << 20
 POOL_BYTES = 512 * MB        # one layer's weight pool (fixed BO size; the recipe checks it fits)
 PTAB_ROW = 1024              # the position record: [i32 pos | i32 nf | ... cos @512 | sin @640]
@@ -80,14 +154,22 @@ AB_LANES = 32                # dn_glue.h's kV: the lanes of one alpha/beta W row
                              # W element stays 64 rows x 32 bf16 = 4 KB (see glue_ab_tile).
 
 
+def gguf_direct(quant: str) -> bool:
+    """A GGUF-direct pool law (packed from the GGUF by std_perm_gguf)."""
+    return quant in GGUF_QUANTS
+
+
 def chunk_bytes(quant: str) -> int:
-    """The q4 pool chunk bytes for a scale layout: q4nx bf16 (5120) or GGUF-direct f32 (6144)."""
-    if quant in ("q4_1", "q4_1_gguf"):     # q4_1_gguf: GGUF-reading ops, same chunk law
+    """The q4 pool chunk bytes for a scale layout: q4nx bf16 (5120), GGUF-direct f32 (6144) or
+    GGUF-direct Q4_0 (4608, no min plane)."""
+    if quant == "q4_1":
         return CHUNK
     if quant == "q4_1_f32":
         return CHUNK_F32
+    if quant == "q4_0":
+        return CHUNK_Q40
     raise OpRangeError(f"quant={quant!r}: no open q4 pool chunk layout "
-                       f"(have q4_1, q4_1_f32)")
+                       f"(have q4_1, q4_1_f32, q4_0)")
 
 
 def q8_chunk_bytes(quant: str) -> int:
@@ -99,15 +181,16 @@ def q8_chunk_bytes(quant: str) -> int:
     raise OpRangeError(f"quant={quant!r}: no open q8 pool chunk layout")
 
 
-# The MoE family's GGUF-direct twin. The expert weights are 3-D tensors
-# ([in, n, experts], llama.cpp's ffn_{up,gate,down}_exps), where a container holds
-# one flattened [E*n, k] tensor per projection. The pack ops therefore have a GGUF
-# source form (`expert_stripes_gguf`, `expert_down_gguf`, pools.cpp) that reads the
-# 3-D raster a row at a time and requantizes to the same q4_1 chunks; the
-# DESTINATION stripe / down layout, and every kernel that reads it, is unchanged.
-# The shared expert is an ordinary projection (std_perm_gguf) and the router needs
-# the transpose the container's conversion bakes in.
+# The MoE family's GGUF-direct view (OPEN-FAMILY-QWEN36MOE-GGUF): a llama.cpp GGUF (arch
+# qwen35moe) packed by the runtime's q35_* ops (upstream-patches/qwen35moe-gguf-runtime.patch)
+# into the q4_1 law's 5120-B chunks, so the view runs the q4_1 kernels and block prefill route
+# this manifest already names. Q4_0 / Q4_1 / Q4_K blocks keep their codes and their scale pair
+# (bf16 RNE, which is what the f32-scale kernels narrow it to on the core); other types are
+# requantized to the same law. `gguf_view` builds the section; `finalize_gguf_manifest` adds it.
+# The f32-scale twin (GGUF.section / twin_builds) stays off for this family: its pool does not
+# fit the block prefill GEMM's chunk law, and the q4_1-law view needs no second kernel set.
 GGUF_EXPERT_OPS_READY = True
+GGUF_F32_TWIN = False
 
 
 def pool_quant(spec: ModelSpec) -> str:
@@ -116,7 +199,9 @@ def pool_quant(spec: ModelSpec) -> str:
     for role in ("attn", "ffn", "linear", "linear_out", "experts", "shared"):
         q = spec.quant_of(role)
         if q != "q8":
-            return q
+            # Ternary packing retains q4_1-sized logical pool slots; only the
+            # streamed tile is T2_CHUNK. GGUF twins instead change the pool law.
+            return "q4_1" if q == "t2" else q
     return "q4_1"
 
 
@@ -175,7 +260,7 @@ def role_bytes(spec: ModelSpec, role: str, rows: int, cols: int) -> int:
     q = spec.quant_of(role)
     if q == "q8":
         return q4_bytes(rows, cols) * 2
-    return q4_bytes(rows, cols, q)
+    return q4_bytes(rows, cols, "q4_1" if q == "t2" else q)      # t2 counts its q4_1 source chunks
 
 
 def role_chunks(spec: ModelSpec, role: str, rows: int, cols: int) -> int:
@@ -183,7 +268,7 @@ def role_chunks(spec: ModelSpec, role: str, rows: int, cols: int) -> int:
     q = spec.quant_of(role)
     if q == "q8":
         return q4_chunks(rows, cols) * 2
-    return q4_chunks(rows, cols, q)
+    return q4_chunks(rows, cols, "q4_1" if q == "t2" else q)
 
 
 def quant_check(spec: ModelSpec, who: str) -> None:
@@ -211,31 +296,43 @@ def mixed_check(spec: ModelSpec, who: str, roles) -> None:
                            f"Set ffn back to q4_1, or every role to q8")
 
 
+def is_t2(spec: ModelSpec) -> bool:
+    """Every projection at t2 (the only t2 form there is: one GEMV body per main core)."""
+    return any(f == "t2" for f in spec.quant_map.values())
+
+
+def t2_check(spec: ModelSpec, who: str, roles) -> None:
+    if not is_t2(spec):
+        return
+    if any(spec.quant_of(r) != "t2" for r in roles):
+        raise OpRangeError(f"{who}: quant t2 on some projections only -- the main core holds one GEMV "
+                           f"body, so t2 is every projection or none")
+    if not spec.hadamard:
+        raise OpRangeError(f"{who}: quant t2 without spec.hadamard -- the t2 preps are the rotated-basis "
+                           f"ones (OPEN-HADAMARD); no unrotated ternary model has been brought up")
+
+
 def proj_op(spec: ModelSpec, role: str, tensor: str, dst: int, rows: int, cols: int,
-            in_dim: int, chunk0: int | None = None, qgate: str | None = None) -> dict:
+            in_dim: int, chunk0: int | None = None) -> dict:
     """The pack op for one weight projection: `std_perm` at q4_1 (unchanged), `q8_perm` at
     q8 (twice the pool elements, 16-row half-tiles). `chunk0` is a SOURCE file-chunk offset
-    in either format, so the fused [q | gate] split reads the same way.
-
-    `qgate` ("q" | "gate") marks one half of a FUSED q|gate projection read from a GGUF,
-    where llama.cpp orders the rows PER HEAD -- [q_head0 | gate_head0 | q_head1 | ...] --
-    while the pool wants [all q | all gate]. A container is already in the pool's order,
-    so the flag is only emitted for a GGUF source."""
+    in either format, so the fused [q | gate] split reads the same way."""
     q = spec.quant_of(role)
-    if q in ("q4_1_f32", "q4_1_gguf"):    # both read a GGUF source; the chunk law differs
+    if gguf_direct(q):
         pop = "std_perm_gguf"
     elif q == "q8":
         pop = "q8_perm"
+    elif q == "t2":
+        pop = "t2_perm"
     else:
         pop = "std_perm"
     op: dict = {"op": pop, "tensor": tensor, "dst": dst}
     if chunk0 is not None:
         op["chunk0"] = chunk0
-    if qgate and pop == "std_perm_gguf":
-        op["qgate_rows"] = spec.head_dim          # rows per head-half: the interleave step
-        op["qgate_gate"] = qgate == "gate"
     op["nch"] = role_chunks(spec, role, rows, cols)
     op["in_dim"] = in_dim
+    if q == "t2":
+        op["chunk_bytes"] = T2_CHUNK      # the pool stride pools.cpp packs at: the kernels' w element
     return op
 
 
@@ -244,6 +341,8 @@ def require_gemv(spec: ModelSpec, role: str, K: int, rows_per_core: int, pc: int
     exactly what it always asked; a q8 one asks the gemv_q8 template at rs 4."""
     if spec.quant_of(role) == "q8":
         require("gemv_q8", K=K, rs=4, rows_per_core=rows_per_core, per_call=pc)
+    elif spec.quant_of(role) == "t2":
+        require("gemv_t2", K=K, rs=rs, rows_per_core=rows_per_core, per_call=pc)
     else:
         require("gemv_q4", K=K, rs=rs, rows_per_core=rows_per_core, per_call=pc)
 
@@ -397,19 +496,19 @@ class Linear:
     XN_F32: bool = False
     CONV_F32: bool = False
     FACTORED_READOUT: bool = False
-    # Wide dense Q4 output keeps post-normalization/gating values in FP32.
-    POST_F32: bool = False
 
 
 def paired_attention(spec: ModelSpec) -> bool:
     """The validated wide dense Qwen attention geometry uses paired KV and FP32 OG."""
-    return (spec.family == "qwen35" and spec.hidden == 5120 and
+    return (not spec.hadamard and not is_t2(spec) and
+            spec.family == "qwen35" and spec.hidden == 5120 and
             (spec.num_heads, spec.num_kv_heads, spec.head_dim, spec.rotary_dim) == (24, 4, 256, 64))
 
 
 def linear_fp32(spec: ModelSpec) -> bool:
     """Validated wide dense DeltaNet entry and conv-history storage."""
-    return (spec.family == "qwen35" and spec.hidden == 5120 and
+    return (not spec.hadamard and not is_t2(spec) and
+            spec.family == "qwen35" and spec.hidden == 5120 and
             (spec.lin_key_heads, spec.lin_value_heads, spec.lin_key_dim,
              spec.lin_value_dim, spec.conv_kernel) == (16, 48, 128, 128, 4) and
             norm_split(spec) and bool(down_split(spec)))
@@ -430,11 +529,6 @@ def factored_recurrence(spec: ModelSpec) -> bool:
 def consistent_q4_sum(spec: ModelSpec) -> bool:
     """Validated full-lx Q4 affine terms use the same quantized FP32 activation."""
     return factored_recurrence(spec) and attention_entry_fp32(spec)
-
-
-def linear_post_fp32(spec: ModelSpec) -> bool:
-    """FP32 post/output preparation on the validated wide dense Q4 geometry."""
-    return consistent_q4_sum(spec)
 
 
 @dataclass(frozen=True)
@@ -461,6 +555,7 @@ class Attn:
     BLOCK: int = 0                       # 1: attn.h ATTN_BLOCK_ONLY -- no single-row kernel is built,
                                          # and the driver pads the streamed row count to a whole
                                          # number of blocks (stream_patch::attn_apply, manifest `rb`)
+    KVSLICE: int = 0                     # > 0: ax's per-core window fills (OPEN-ATTN-KVSLICE), rows an element
 
 
 @dataclass(frozen=True)
@@ -500,10 +595,6 @@ def _check(spec: ModelSpec) -> None:
     if spec.quant_of("experts") == "q8":
         raise OpRangeError("qwen36moe: a q8 routed expert -- the expert stripe and down laws are q4_1 "
                            "only, and no published model ships one")
-    if spec.quant_of("shared") == "q8":
-        raise OpRangeError("qwen36moe: a q8 shared expert -- it rides the routed experts' call sites "
-                           "(one nine-slot loop, for program memory), so it runs at the routed format; "
-                           "the packer re-quantizes it, as it did before OPEN-QUANT-Q8")
     if spec.num_experts == 0 or spec.shared_expert_intermediate == 0:
         raise OpRangeError("qwen36moe: a dense model or one without a shared expert is not this recipe")
     n = LIMITS["n_cols"]
@@ -543,7 +634,14 @@ DN_SCRATCH_FLOATS = 1280               # `ds` (dnx.h)
 FFN_MS_FLOATS = 2 * BAND_ROWS          # `ms` for the dense tail: u[64] | g[64]
 
 
-def core_l1(tab: int, ms_floats: int, ds_floats: int, pc: int = PER_CALL,
+def xh_l1(spec: ModelSpec) -> int:
+    """A rotated-basis (Hadamard) model's extra main-core L1: wht.h's fp32 scratch block and
+    the attention output's sign bits (gen_kernels.xh_signs_h). 0 for every other model."""
+    hd = spec.hadamard
+    return 0 if not hd else 1024 * 4 + len(hd["og_signs"]) // 8
+
+
+def core_l1(tab: int, ms_floats: int, ds_floats: int, pc: int = PER_CALL, extra: int = 0,
             chunk: int = CHUNK, stack: int = STACK) -> int:
     """A main core's L1 bytes for a given scratch layout.
 
@@ -559,7 +657,7 @@ def core_l1(tab: int, ms_floats: int, ds_floats: int, pc: int = PER_CALL,
     chunk and a 5 KB stack); the MoE tail has one of each.
     """
     return (tab + ms_floats * 4 + ds_floats * 4
-            + 2 * pc * chunk + 2 * ELEM + 2 * BAND_ROWS * 4 + stack)
+            + 2 * pc * chunk + 2 * ELEM + 2 * BAND_ROWS * 4 + stack + extra)
 
 
 def per_call(spec: ModelSpec, ffn: str = "moe") -> int:
@@ -571,8 +669,13 @@ def per_call(spec: ModelSpec, ffn: str = "moe") -> int:
         return PER_CALL
     wide = kwide(spec, ffn)
     ds = DN_SCRATCH_FLOATS if spec.has_linear else 0
+    if is_t2(spec):
+        if core_l1(tab_bytes(wide), FFN_MS_FLOATS, ds, T2_PER_CALL, xh_l1(spec), T2_CHUNK) <= L1_BUDGET:
+            return T2_PER_CALL
+        raise OpRangeError(f"qwen35 t2: two {T2_CHUNK} B chunks per w element do not fit a core's L1 "
+                           f"beside a {wide}-wide table")
     for pc in (2, 1):
-        if core_l1(tab_bytes(wide), FFN_MS_FLOATS, ds, pc) <= L1_BUDGET:
+        if core_l1(tab_bytes(wide), FFN_MS_FLOATS, ds, pc, xh_l1(spec)) <= L1_BUDGET:
             return pc
     raise OpRangeError(f"qwen35: a {wide}-wide activation table does not leave room for the streams "
                        f"in a core's L1 ({tab_bytes(wide)} B of table, {L1_BUDGET} B budget)")
@@ -590,7 +693,7 @@ def kwide(spec: ModelSpec, ffn: str = "moe") -> int:
     return max(wide, *(down_split(spec) or (spec.intermediate,)))
 
 
-def down_split(spec: ModelSpec, chunk: int = CHUNK, stack: int = STACK) -> tuple[int, ...]:
+def down_split(spec: ModelSpec, chunk: int = CHUNK, stack: int = STACK, partial: bool = False) -> tuple[int, ...]:
     """The dense down GEMV's K pieces, or () when FF's table fits a main core whole.
 
     The down GEMV reduces over FF, and its activation table is 2.25 FF bytes. At the 27B's
@@ -607,6 +710,12 @@ def down_split(spec: ModelSpec, chunk: int = CHUNK, stack: int = STACK) -> tuple
     pieces and the budget they are measured against live in one place. `chunk` and `stack`
     are the build's own (the dense f32-scale build's chunk is 6 KB), so the decision and
     the budget agree.
+
+    `partial` (the dense recipe only, whose dx.py fills a piece by whole elements and whose
+    prep stops at the piece's width): the LAST piece may end inside an f32 element of h, so an
+    FF that is a whole number of 256-wide k-tiles but not of 1024-value elements (Nanbeige4.3's
+    22016 = 21.5 elements) still splits -- the first piece stays a whole number of elements, so
+    the second starts on an element boundary. Off, the refusal is what it always was.
     """
     if not spec.intermediate:
         return ()
@@ -614,12 +723,12 @@ def down_split(spec: ModelSpec, chunk: int = CHUNK, stack: int = STACK) -> tuple
                spec.attn_q_width if spec.has_full else 0)
     ds = DN_SCRATCH_FLOATS if spec.has_linear else 0
     ff = spec.intermediate
-    if core_l1(tab_bytes(max(base, ff)), FFN_MS_FLOATS, ds, 1, chunk, stack) <= L1_BUDGET:
+    if core_l1(tab_bytes(max(base, ff)), FFN_MS_FLOATS, ds, 1, xh_l1(spec), chunk, stack) <= L1_BUDGET:
         return ()
     e = ELEM // 4
     k0 = ff // 2 // e * e
     pieces = (k0, ff - k0)
-    if not k0 or ff % e or any(core_l1(tab_bytes(max(base, k)), FFN_MS_FLOATS, ds, 1, chunk, stack) > L1_BUDGET
+    if not k0 or ff % (CHUNK_COLS if partial else e) or any(core_l1(tab_bytes(max(base, k)), FFN_MS_FLOATS, ds, 1, xh_l1(spec), chunk, stack) > L1_BUDGET
                                for k in pieces):
         raise OpRangeError(f"dense: an FF of {ff} does not fit a main core's L1 in two pieces of "
                            f"whole f32 elements ({pieces}); a three-way split is not implemented")
@@ -706,10 +815,25 @@ def common(spec: ModelSpec, ffn: str = "moe") -> Common:
     )
 
 
+def dn_slice_bytes(C: Common) -> int:
+    """The bytes of S one streamed slice carries: DN_ROWS whole rows. Equal to the w element
+    for every q4_1 / q8 element size (10 KB, 5 KB); smaller for t2's 2176 B element, whose
+    4.25 rows round down to 4. Then the slices sit at this stride in the state buffer and each
+    element also carries the next slice's first CALL_BYTES - this bytes, which nothing reads
+    (xcommon.dn_sequence), and the state buffer ends in `dn_state_tail` bytes so the last
+    head's last element stays inside it."""
+    return C.DN_ROWS * C.DN_DIM * 4
+
+
+def dn_state_tail(C: Common) -> int:
+    return C.CALL_BYTES - dn_slice_bytes(C) if C.DN_DIM else 0
+
+
 def _dn_geometry(spec: ModelSpec, call_bytes: int, n: int):
     """The DeltaNet slicing for a given weight-element size: S rows per element, slices per
     head, the padded row count dnx.h's kPad must be, heads per core. At 10 KB elements and
-    dim 128 this is the 27B's 20 / 7 / 140 / 4; at 5 KB it is 10 / 13 / 130 / 4."""
+    dim 128 this is the 27B's 20 / 7 / 140 / 4; at 5 KB it is 10 / 13 / 130 / 4; at t2's
+    2176 B it is 4 / 32 / 128 / 6 (4.25 rows round down: see dn_slice_bytes)."""
     dim = spec.lin_value_dim if spec.has_linear else 0
     if not dim:
         return 0, 0, 0, 0, 0
@@ -726,13 +850,14 @@ def _common_dense(spec: ModelSpec) -> Common:
     pq = pool_quant(spec)                           # the pool's scale layout (q4_1 or q4_1_f32)
     chunk = chunk_bytes(pq)                         # ... and so its chunk size
     pc = per_call(spec, "dense")
-    call_bytes = pc * chunk
+    tile = T2_CHUNK if is_t2(spec) else chunk
+    call_bytes = pc * tile
     wide = kwide(spec, "dense")
     dn_rows, dn_slices, dn_pad, dn_heads_pc, dn_dim = _dn_geometry(spec, call_bytes, n)
     return Common(
         N_CORES=n, HID=hid, FF=ff, NE=0, NX=0,
-        TILE=chunk, PER_CALL=pc, CALL_BYTES=call_bytes,
-        STRIPE=0, HALF=0, PAIR=2 * chunk, DOWN_BAND=0, UP_BYTES=0, DOWN_PER_CORE=0,
+        TILE=tile, PER_CALL=pc, CALL_BYTES=call_bytes,
+        STRIPE=0, HALF=0, PAIR=2 * tile, DOWN_BAND=0, UP_BYTES=0, DOWN_PER_CORE=0,
         BAND_ROWS=BAND_ROWS, BAND16=band_bytes(hid, pq), BAND32=band_bytes(2 * hid, pq), N_HDR=0,
         MS_FLOATS=FFN_MS_FLOATS, DS_FLOATS=DN_SCRATCH_FLOATS if dn_dim else 0,
         TAB_BYTES=tab_bytes(wide), H_TAB_OFF=0, KWIDE=wide,
@@ -747,7 +872,8 @@ def _common_dense(spec: ModelSpec) -> Common:
 def ffn_geometry(spec: ModelSpec) -> Ffn:
     n = LIMITS["n_cols"]
     hid, ff = spec.hidden, spec.intermediate
-    fp32 = bool(down_split(spec)) and norm_split(spec)
+    # dux.py's t2 main core reads xn, og and xm in one element count, so t2 keeps the bf16 xm (OFLM #161)
+    fp32 = bool(down_split(spec)) and norm_split(spec) and spec.quant != "t2"
     return Ffn(
         FF=ff, UP_PC=ff // BAND_ROWS // n, DOWN_PC=hid // BAND_ROWS // n,
         MS_U=0, MS_G=BAND_ROWS, MS_FLOATS=FFN_MS_FLOATS,
@@ -942,18 +1068,14 @@ def _layout_dense(spec: ModelSpec, max_ctx: int = 4096) -> Layout:
         a.add("out2", hid * 4)
         if F.DOWN_SPLIT:
             a.add("out2b", hid * 4)
-        # Preserve all existing offsets and the old BF16 slot. The appended
-        # FP32 region matches the independently validated full-lx experiment.
-        if linear_post_fp32(spec):
-            a.add("og_fp32", vw * 4, ELEM)
         kv.update(A_XN=a.off["xn"], A_QKV=a.off["qkv"], A_Z=a.off["z"], A_VEC=a.off["vec"], A_O=a.off["o"],
-                  A_OG=a.off.get("og_fp32", a.off["og"]), A_OUT=a.off["out"], A_RES=a.off["res"], A_XM=a.off["xm"],
+                  A_OG=a.off["og"], A_OUT=a.off["out"], A_RES=a.off["res"], A_XM=a.off["xm"],
                   A_ROUT=0, A_HP=0, A_H=a.off["h"], A_OUT2=a.off["out2"], A_OUT2B=a.off.get("out2b", 0),
                   A_BYTES=roundup(a.n, ELEM))
         s_head = C.DN_PAD * C.DN_DIM * 4
         s_off = (spec.conv_kernel - 1) * nch * (4 if linear_fp32(spec) else 2)
         kv.update(S_ROWS=C.DN_PAD, S_HEAD_BYTES=s_head, STATE_S_OFF=s_off,
-                  STATE_BYTES=s_off + spec.lin_value_heads * s_head)
+                  STATE_BYTES=s_off + spec.lin_value_heads * s_head + dn_state_tail(C))
     else:
         kv.update({k: 0 for k in ("C_LNW", "C_SIDE", "C_NW", "C_POSTLN", "C_RW", "C_SGW", "C_WOUT", "C_BYTES",
                                   "GLUE_SIDE_BYTES", "SIDE_ALPHA", "SIDE_BETA", "SIDE_SMALL", "SIDE_CONV",
@@ -1058,7 +1180,7 @@ def linear(spec: ModelSpec) -> Linear | None:
     xn_elems = roundup(spec.hidden * (4 if fp32 else 2), ELEM) // ELEM
     return Linear(
         AB_LANES=lanes, AB_ROWS=ELEM // (2 * lanes), XN_F32=fp32, CONV_F32=fp32,
-        FACTORED_READOUT=factored_recurrence(spec), POST_F32=linear_post_fp32(spec),
+        FACTORED_READOUT=factored_recurrence(spec),
         GLUE_HALF_OUTER=glue_fills(xn_elems, False) > LIMITS["shim_fills"],
         QKV_PC=nch // BAND_ROWS // n, Z_PC=vw // BAND_ROWS // n, OUT_PC=spec.hidden // BAND_ROWS // n,
         QKV_DIM=nch, VW=vw,
@@ -1067,7 +1189,7 @@ def linear(spec: ModelSpec) -> Linear | None:
         KEY_WIDTH=key_width, HEADS_PER_TILE=tile // spec.lin_value_dim, VALUE_TILE0=2 * key_width // tile,
         RECORD_BYTES=DN_RECORD_FLOATS * 4, O_HEAD_BYTES=spec.lin_value_dim * 4,
         OUT_K=vw, QKV_K=spec.hidden,
-        OG_ELEMS=roundup(vw * (4 if linear_post_fp32(spec) else 2), ELEM) // ELEM,
+        OG_ELEMS=roundup(vw * 2, ELEM) // ELEM,
         XN_SIDE_ELEMS=xn_elems,
     )
 
@@ -1079,7 +1201,7 @@ def attn(spec: ModelSpec) -> Attn | None:
     qw, kvw, hd = spec.attn_q_width, spec.attn_kv_width, spec.head_dim
     e_a = kvw * 2                                 # one cache-row half, attn.h's fifo element
     hpe, hpo = e_a // (hd * 4), e_a // (hd * 2)   # f32 heads per q/k/v/gate element; bf16 heads per og element
-    A = attn_knobs(spec, spec.num_heads, hpo)
+    A = dux_acores(spec, attn_knobs(spec, spec.num_heads, hpo))
     paired = paired_attention(spec)
     if paired:
         if not A.VEXP or A.RB != 1 or A.BLOCK or A.NHL != 4:
@@ -1097,6 +1219,7 @@ def attn(spec: ModelSpec) -> Attn | None:
         XN_F32=attention_entry_fp32(spec),
         XN_ELEMS=roundup(spec.hidden * (4 if attention_entry_fp32(spec) else 2), ELEM) // ELEM,
         VEXP=A.VEXP, MLS=A.MLS, ACORES=A.ACORES, NHL=A.NHL, RB=A.RB, BLOCK=A.BLOCK,
+        KVSLICE=qwen35_ax_kvslice(spec, A, paired) or qwen35_dux_kvslice(spec, A, paired),
     )
 
 
@@ -1113,29 +1236,18 @@ def pack_plan(spec: ModelSpec) -> dict:
     L, C = layout(spec), common(spec)
     E, hid, ff = spec.num_experts, spec.hidden, spec.moe_intermediate
     pre = "model.layer.{l}."
-    # A GGUF keeps the routed experts 3-D ([in, n, experts]) instead of flattening them
-    # into one [E*n, k] tensor, so only the SOURCE side of the two expert ops differs;
-    # the destination layout and every kernel that reads it are unchanged. The shared
-    # expert is an ordinary projection and follows the same quant -> op rule as the rest.
-    stripes_op = "expert_stripes_gguf" if spec.reads_gguf else "expert_stripes"
-    down_op = "expert_down_gguf" if spec.reads_gguf else "expert_down"
     experts = [
-        {"op": stripes_op, "up": pre + "mlp.up_exps_proj.weight", "gate": pre + "mlp.gate_exps_proj.weight",
+        {"op": "expert_stripes", "up": pre + "mlp.up_exps_proj.weight", "gate": pre + "mlp.gate_exps_proj.weight",
          "dst": 0, "experts": E, "stripes": C.STRIPES_PER_PROJ, "stripe_bytes": C.STRIPE, "in_dim": hid},
-        {"op": down_op, "tensor": pre + "mlp.down_exps_proj.weight", "dst": L.POOL_DOWN, "experts": E,
+        {"op": "expert_down", "tensor": pre + "mlp.down_exps_proj.weight", "dst": L.POOL_DOWN, "experts": E,
          "expert_bytes": C.UP_BYTES},
-        proj_op(spec, "shared", pre + "mlp.share_up_exps_proj.weight", L.POOL_SHARE_UP, ff, hid, hid),
-        proj_op(spec, "shared", pre + "mlp.share_gate_exps_proj.weight", L.POOL_SHARE_GATE, ff, hid, hid),
-        proj_op(spec, "shared", pre + "mlp.share_down_exps_proj.weight", L.POOL_SHARE_DOWN, hid, ff, ff),
+        {"op": "std_perm", "tensor": pre + "mlp.share_up_exps_proj.weight", "dst": L.POOL_SHARE_UP,
+         "nch": q4_chunks(ff, hid), "in_dim": hid},
+        {"op": "std_perm", "tensor": pre + "mlp.share_gate_exps_proj.weight", "dst": L.POOL_SHARE_GATE,
+         "nch": q4_chunks(ff, hid), "in_dim": hid},
+        {"op": "std_perm", "tensor": pre + "mlp.share_down_exps_proj.weight", "dst": L.POOL_SHARE_DOWN,
+         "nch": q4_chunks(hid, ff), "in_dim": ff},
     ]
-    # The router is [experts, hidden] in a GGUF (llama.cpp's ffn_gate_inp) and
-    # [hidden, experts] in the container (q4nx-build transposes it), so a GGUF source
-    # needs the transpose the container's `put` does not.
-    def router_op(dst: int) -> dict:
-        if spec.reads_gguf:
-            return {"op": "transpose", "tensor": pre + "moe_router.weight", "dst": dst,
-                    "rows": E, "cols": hid, "elem": 2}
-        return {"op": "put", "tensor": pre + "moe_router.weight", "dst": dst, "cap": hid * E * 2}
     plan: dict = {"pool_bytes": L.POOL_BYTES, "chunk_bytes": pool_chunk(spec), "layer_types": {},
                   "lm_head": {"pool_bytes": L.LMHEAD_POOL_BYTES,
                               "ops": [{"op": "lmhead_q8", "tensor": "lm_head.weight", "chunk_bytes": Q8_CHUNK, "in_dim": hid, "dst": 0}]},
@@ -1151,20 +1263,10 @@ def pack_plan(spec: ModelSpec) -> dict:
             ],
             "consts": [
                 {"op": "put", "tensor": pre + "input_layernorm.weight", "dst": L.C_LNW, "cap": ELEM},
-                # alpha / beta are quantized in a GGUF (llama.cpp quantizes the 2-D
-                # projections), so they are decoded through `transpose` -- which is also
-                # the layout a GGUF needs: [heads, hidden] there, [hidden, heads] in the
-                # container the conversion writes.
-                ({"op": "transpose", "tensor": pre + "linear_attn.ssm_alpha_proj.weight",
-                  "dst": side + L.SIDE_ALPHA, "rows": spec.lin_value_heads, "cols": hid, "elem": 2}
-                 if spec.reads_gguf else
-                 {"op": "put", "tensor": pre + "linear_attn.ssm_alpha_proj.weight", "dst": side + L.SIDE_ALPHA,
-                  "cap": L.SIDE_BETA - L.SIDE_ALPHA}),
-                ({"op": "transpose", "tensor": pre + "linear_attn.ssm_beta_proj.weight",
-                  "dst": side + L.SIDE_BETA, "rows": spec.lin_value_heads, "cols": hid, "elem": 2}
-                 if spec.reads_gguf else
-                 {"op": "put", "tensor": pre + "linear_attn.ssm_beta_proj.weight", "dst": side + L.SIDE_BETA,
-                  "cap": L.SIDE_SMALL - L.SIDE_BETA}),
+                {"op": "put", "tensor": pre + "linear_attn.ssm_alpha_proj.weight", "dst": side + L.SIDE_ALPHA,
+                 "cap": L.SIDE_BETA - L.SIDE_ALPHA},
+                {"op": "put", "tensor": pre + "linear_attn.ssm_beta_proj.weight", "dst": side + L.SIDE_BETA,
+                 "cap": L.SIDE_SMALL - L.SIDE_BETA},
                 {"op": "put", "tensor": pre + "linear_attn.ssm_a", "dst": side + L.SIDE_SMALL,
                  "cap": spec.lin_value_heads * 4},
                 {"op": "put", "tensor": pre + "linear_attn.ssm_dt.bias", "dst": side + L.SIDE_SMALL + spec.lin_value_heads * 4,
@@ -1173,7 +1275,7 @@ def pack_plan(spec: ModelSpec) -> dict:
                  "taps": spec.conv_kernel, "groups": nch // 1024, "width": 1024},
                 {"op": "put", "tensor": pre + "linear_attn.ssm_norm.weight", "dst": L.C_NW, "cap": spec.lin_value_dim * 2},
                 {"op": "put", "tensor": pre + "post_attention_layernorm.weight", "dst": L.C_POSTLN, "cap": ELEM},
-                router_op(L.C_RW),
+                {"op": "put", "tensor": pre + "moe_router.weight", "dst": L.C_RW, "cap": hid * E * 2},
                 {"op": "put", "tensor": pre + "shared_expert_gate.weight", "dst": L.C_SGW, "cap": ELEM},
                 proj_op(spec, "linear_out", pre + "linear_attn.ssm_out_proj.weight", L.C_WOUT,
                         hid, vw, vw),
@@ -1185,12 +1287,10 @@ def pack_plan(spec: ModelSpec) -> dict:
         plan["layer_types"][FULL] = {
             "pool": experts + [
                 # q_proj is the fused [q | gate] rows; the pool splits the halves
-                proj_op(spec, "attn", pre + "self_attn.q_proj.weight", L.POOL_Q, qw, hid, hid,
-                        chunk0=0, qgate="q"),
+                proj_op(spec, "attn", pre + "self_attn.q_proj.weight", L.POOL_Q, qw, hid, hid, chunk0=0),
                 proj_op(spec, "attn", pre + "self_attn.k_proj.weight", L.POOL_K, kvw, hid, hid),
                 proj_op(spec, "attn", pre + "self_attn.v_proj.weight", L.POOL_V, kvw, hid, hid),
-                proj_op(spec, "attn", pre + "self_attn.q_proj.weight", L.POOL_GATE, qw, hid, hid,
-                        chunk0=nq, qgate="gate"),
+                proj_op(spec, "attn", pre + "self_attn.q_proj.weight", L.POOL_GATE, qw, hid, hid, chunk0=nq),
                 proj_op(spec, "attn", pre + "self_attn.o_proj.weight", L.POOL_O, hid, qw, qw),
             ],
             "consts": [
@@ -1198,7 +1298,7 @@ def pack_plan(spec: ModelSpec) -> dict:
                 {"op": "put", "tensor": pre + "post_attention_layernorm.weight", "dst": L.CA_POSTLN, "cap": ELEM},
                 {"op": "put", "tensor": pre + "self_attn.q_norm.weight", "dst": L.CA_META, "cap": hd * 2},
                 {"op": "put", "tensor": pre + "self_attn.k_norm.weight", "dst": L.CA_META + hd * 2, "cap": hd * 2},
-                router_op(L.CA_RW),
+                {"op": "put", "tensor": pre + "moe_router.weight", "dst": L.CA_RW, "cap": hid * E * 2},
                 {"op": "put", "tensor": pre + "shared_expert_gate.weight", "dst": L.CA_SGW, "cap": ELEM},
             ],
         }
@@ -1222,7 +1322,18 @@ GEMM_T = 256          # gemm_q4_prefill.py's GQP_T: a multiple of tile_n * 8 col
 # bought 4 % of the expert stage and nothing of the prefill, in exchange for doubling
 # mb_x / mb_h / mb_y and spending the core's last 4 KB of L1. Raise it once the core rate is
 # up (the plan's B(3)); the design and the driver are ready for it.
-MB_NT = 8
+MB_NT = 8   # tokens a visit (16 measured no faster: the kernel is core-bound at 8; production-bar plan, step 2)
+# OPEN-MOE-DQBUF: with the dequantised k-tile kept in L1 for every 8-token sub-tile, a 16-token visit costs the core
+# 4.6 us a token against 6.3 at 8 tokens (32 slots: 2.34 ms against 1.62 for half the tokens; the weight stream alone
+# 1.53), the same bits. Measured geometries take 16 tokens a visit and the buffer; `QWEN36MOE_MB_NT` overrides.
+MB16_MEASURED: tuple[str, ...] = (
+    "sha256:9a635603a58ef7634a48b0645aefd7d38ab23bb3aa0a7827e497746f6dbd3404",   # Unsloth Qwen3.6-35B-A3B q8 projections
+)
+
+
+def mb_nt(spec: ModelSpec | None) -> int:
+    default = 16 if spec is not None and spec.kernel_hash() in MB16_MEASURED else MB_NT
+    return int(os.environ.get("QWEN36MOE_MB_NT", default))
 ATTN_LMAX = 4096      # the widest attention GEMM stream (rows of window); a longer window is chunked on the host
 # The q4_1 GEMM reads the band law; an all-q8 MoE route runs every GEMM on bf16 instead (bf16_route), and
 # a q8 projection elsewhere runs as its exact q4_1 split (gemm_weight): every q8 code is 16 hi + lo, so two q4_1 halves sum
@@ -1303,7 +1414,8 @@ def _op_index(ops: list[dict], suffix: str, chunk0: int | None = None) -> int:
     return hits[0]
 
 
-def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_split: bool = False) -> dict | None:
+def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_split: bool = False,
+               max_ctx: int = 4096, dense_flash: bool = False, dense_bf16: bool = False) -> dict | None:
     """Per layer type the `gemm_block` the driver reads, plus the contexts / kernels / globals /
     builds the route adds. None when a projection is streamed at q8: the GEMM dequantises the
     q4_1 band law only, and the sequential path is then exactly what it was.
@@ -1320,13 +1432,11 @@ def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_s
         # so a f32-scale set must not advertise the route -- the engine then
         # prefills through step() (decode-as-prefill), which is exact.
         return None
-    if not dense and spec.quant_of("shared") == "q8":
-        return None
     L, T = layout(spec, ffn=ffn), GEMM_T
     hid, ff = spec.hidden, spec.intermediate if dense else spec.moe_intermediate
     plan = plan if plan is not None else pack_plan(spec)["layer_types"]
     shapes: set[tuple[int, int, str]] = set()
-    bf16 = bf16_route(spec, dense) and not q8_split
+    bf16 = (bf16_route(spec, dense) or (dense and dense_bf16)) and not q8_split
 
     def weight(ops: list[dict], idxs: list[int]) -> dict:
         return bf16_weight([ops[i] for i in idxs]) if bf16 else gemm_weight(ops, idxs)
@@ -1370,7 +1480,7 @@ def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_s
     mb_args = ["pool", "mb_x", "mb_h", "mb_y"]
     if not dense:
         check_buffer_args("moe_batch", mb_args)
-    moe_batch = {"kernels": {str(s): f"mb_s{s}" for s in mb_slots}, "args": mb_args, "nt": MB_NT}
+    moe_batch = {"kernels": {str(s): f"mb_s{s}" for s in mb_slots}, "args": mb_args, "nt": mb_nt(spec)}
 
     # Block attention as two bf16 GEMMs per kv head (OPEN-PREFILL-ATTN, designs/attn_block): the
     # group's 8 query heads x T tokens against the window, scores then values, the row softmax on
@@ -1385,14 +1495,39 @@ def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_s
         attn_block = {"m": ag_m, "hd": spec.head_dim, "l_max": ATTN_LMAX, "args": ag_args,
                       "kernels_s": {str(L): f"ag_s{L}" for L in ag_tiers},
                       "kernels_pv": {str(L): f"ag_pv{L}" for L in ag_tiers}}
+    # The fused block attention (designs/attn_fa256): scores, causal mask, softmax and both products in one dispatch
+    # a block, K and V read in place from the cache; one xclbin, a stream a window tier (every 256 rows to ATTN_LMAX,
+    # then every ATTN_LMAX rows: a block streams at most ATTN_LMAX - 1 masked rows). attn_block stays the fallback.
+    fa_tiers: list[int] = []
+    attn_fa = None
+    flash_kv_heads = (2, 4) if dense_flash else (2,)
+    if ((not dense or dense_flash) and spec.has_full and spec.head_dim == 256
+            and spec.num_kv_heads in flash_kv_heads and spec.num_heads % spec.num_kv_heads == 0
+            and T == 256 and max_ctx >= 256 and max_ctx % 256 == 0):
+        fa_tiers = list(range(256, min(ATTN_LMAX, max_ctx) + 1, 256))
+        if dense_flash:
+            # Long dense GGUF probes use sparse streams instead of rebuilding an image per 4K rows.
+            # Keep intermediate tiers between powers of two to limit masked KV reads.
+            rows = 2 * ATTN_LMAX
+            while rows <= max_ctx:
+                fa_tiers.append(rows)
+                if rows * 3 // 2 <= max_ctx:
+                    fa_tiers.append(rows * 3 // 2)
+                rows *= 2
+        else:
+            fa_tiers.extend(range(2 * ATTN_LMAX, max_ctx + 1, ATTN_LMAX))
+        if fa_tiers[-1] < max_ctx:
+            fa_tiers.append(max_ctx)
+        attn_fa = {"hd": 256, "l_max": fa_tiers[-1], "q_head": (64 + T) * 256, "qsplit": False,
+                   "kernels": {str(Lw): f"fa{Lw}" for Lw in fa_tiers}}
 
     def ffn_of(lt: str) -> dict:
         # up and gate are the pool's first two ops, contiguous and both std_perm, so one GEMM
         # gives [up | gate] -- the layout the shared expert's up|gate GEMM already has
         pool = plan[lt]["pool"]
-        w = {"gffn_ug_w": gemm_weight(pool, [_op_index(pool, "mlp.up_proj.weight"),
-                                             _op_index(pool, "mlp.gate_proj.weight")]),
-             "gffn_down_w": gemm_weight(pool, [_op_index(pool, "mlp.down_proj.weight")])}
+        w = {"gffn_ug_w": weight(pool, [_op_index(pool, "mlp.up_proj.weight"),
+                                        _op_index(pool, "mlp.gate_proj.weight")]),
+             "gffn_down_w": weight(pool, [_op_index(pool, "mlp.down_proj.weight")])}
         return {"ffn_program": [run(2 * ff, hid, "gffn_ug_w", w), run(hid, ff, "gffn_down_w", w)],
                 "ffn_weights": w}
 
@@ -1407,9 +1542,12 @@ def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_s
 
     def shared_of(lt: str) -> dict:
         pool = plan[lt]["pool"]
-        sw = {"gshare_w": weight(pool, [_op_index(pool, "share_up_exps_proj.weight"),
-                                        _op_index(pool, "share_gate_exps_proj.weight")]),
-              "gsdown_w": weight(pool, [_op_index(pool, "share_down_exps_proj.weight")])}
+        idx = [_op_index(pool, s) for s in ("share_up_exps_proj.weight", "share_gate_exps_proj.weight",
+                                             "share_down_exps_proj.weight")]
+        if shared_host(spec):
+            # the pool keeps a q4_1 copy for its layout; the GEMMs read the source's q8 codes
+            pool = [dict(o, op="q8_perm", nch=2 * o["nch"]) if i in idx else o for i, o in enumerate(pool)]
+        sw = {"gshare_w": weight(pool, idx[:2]), "gsdown_w": weight(pool, idx[2:])}
         return {"shared_program": [run(2 * sff, hid, "gshare_w", sw), run(hid, sff, "gsdown_w", sw)],
                 "shared_ff": sff, "shared_weights": sw}
 
@@ -1444,7 +1582,6 @@ def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_s
                         run(2 * hid, vw, "gout_w") if split else run(hid, vw, "gout_w", w)], **m0,
             "weights": w,
             "qkv_dim": nch, "vw": vw, "key_heads": spec.lin_key_heads, "value_heads": spec.lin_value_heads,
-            "key_head_mapping": "tiled",
             "head_dim": spec.lin_value_dim, "conv_kernel": spec.conv_kernel, "ff": ff, **m1,
             **({"out_split": True} if split else {}),
             "state_s_off": L.STATE_S_OFF, "s_head_bytes": L.S_HEAD_BYTES, "s_rows": L.S_ROWS,
@@ -1470,6 +1607,13 @@ def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_s
         }
         if attn_block:
             types[FULL]["attn_block"] = attn_block
+        if attn_fa:
+            types[FULL]["attn_fa"] = attn_fa
+    if is_t2(spec):
+        for g in types.values():
+            g["y_tn"] = True            # OPEN-GEMM-T2: the GEMM writes y [T, N] ...
+            g["x_tile_k"] = 128         # ... and streams x in 128-k tiles ...
+            g["x_bfp"] = True           # ... of bfp16 blocks the host makes (GQP_XBFP)
     out = {"layer_types": types, "contexts": {}, "kernels": {}, "globals": {}, "builds": {}}
     # Hardware contexts are the scarce thing (every design here takes all eight
     # columns, so contexts time-share the array, and changing one costs ~2.5 ms):
@@ -1479,6 +1623,9 @@ def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_s
     # final.xclbin for the whole GEMM route and one insts.bin per shape.
     qh = spec.quant_hash()
     sfx = f"_q{qh}" if qh else ""
+    # The attention GEMMs read q / k / v / P rows only -- no weight format, no rotation -- so a
+    # rotated-basis or t2 spec shares the plain one's build directories; a q8 one keeps its own.
+    asfx = sfx if spec.q8_roles else ""
     kinds = [k for lt, k in ((LINEAR, "linear"), (FULL, "full")) if lt in types and not dense]
     for kind in kinds:
         name = f"mx_{kind}"
@@ -1493,13 +1640,14 @@ def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_s
         name = f"mb_s{s}"
         out["kernels"][name] = {"context": "mb", "insts": f"{name}/insts.bin", "patch": "moebatch", "build": name}
         out["builds"][name] = {"design": "moe_batch/moe_batch.py", "build_dir": f"moe_batch/build_s{s}{sfx}",
-                               "env": {"MB_SLOTS": str(s), "MB_NT": str(MB_NT), "MB_HID": str(hid), "MB_FF": str(ff),
+                               "env": {"MB_SLOTS": str(s), "MB_NT": str(mb_nt(spec)), "MB_HID": str(hid), "MB_FF": str(ff),
                                        "MB_EXPERTS": str(E), "MB_POOL_DOWN": str(L.POOL_DOWN),
-                                       "MB_POOL_BYTES": str(L.POOL_BYTES)}}
+                                       "MB_POOL_BYTES": str(L.POOL_BYTES),
+                                       **({"MB_DQBUF": "1"} if mb_nt(spec) > 8 else {})}}
     if not dense:
-        out["globals"]["mb_x"] = mb_slots[0] * hid * MB_NT * 2
-        out["globals"]["mb_h"] = mb_slots[0] * ff * MB_NT * 2
-        out["globals"]["mb_y"] = mb_slots[0] * hid * MB_NT * 4
+        out["globals"]["mb_x"] = mb_slots[0] * hid * mb_nt(spec) * 2
+        out["globals"]["mb_h"] = mb_slots[0] * ff * mb_nt(spec) * 2
+        out["globals"]["mb_y"] = mb_slots[0] * hid * mb_nt(spec) * 4
     if attn_block:
         hd = spec.head_dim
         # AG_M is baked into the build; the 35B's directories keep the names they have always had
@@ -1509,12 +1657,31 @@ def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_s
             for tag, K, N in (("s", hd, Lw), ("pv", Lw, hd)):
                 name = f"ag_{tag}{Lw}"
                 out["kernels"][name] = {"context": "ag", "insts": f"{name}/insts.bin", "build": name}
-                out["builds"][name] = {"design": "attn_block/attn_gemm.py", "build_dir": f"attn_block/build_{tag}{Lw}{msfx}{sfx}",
+                out["builds"][name] = {"design": "attn_block/attn_gemm.py", "build_dir": f"attn_block/build_{tag}{Lw}{msfx}{asfx}",
                                        "env": {"AG_M": str(ag_m), "AG_K": str(K), "AG_N": str(N)}}
         # a: Q or P rows [m, K] bf16; b: the tiled K^T or V [K, N] bf16; c: [m, N] f32 -- sized for the widest
         out["globals"]["ag_a"] = ag_m * ATTN_LMAX * 2
         out["globals"]["ag_b"] = ATTN_LMAX * hd * 2
         out["globals"]["ag_c"] = ag_m * ATTN_LMAX * 4
+    if attn_fa:
+        out["contexts"]["fa"] = f"fa{fa_tiers[0]}/final.xclbin"
+        for Lw in fa_tiers:
+            name = f"fa{Lw}"
+            out["kernels"][name] = {"context": "fa", "insts": f"{name}/insts.bin", "build": name}
+            dense_suffix = f"_dense_h{spec.num_heads}_kv{spec.num_kv_heads}" if dense else ""
+            out["builds"][name] = {"design": "attn_fa256/attn_fa256.py", "build_dir": f"attn_fa256/build_l{Lw}_r{max_ctx}{dense_suffix}",
+                                   "env": {"AF_L": str(Lw), "AF_HEADS": str(spec.num_heads),
+                                           "AF_KV_HEADS": str(spec.num_kv_heads), "AF_KV_LD": str(L.KV_ROW // 2),
+                                           "AF_MAX_ROWS": str(max_ctx)}}
+        # Q: per head 64 record rows and the block's 256 rows, bf16; O: fp32 token rows
+        out["globals"]["fa_q"] = spec.num_heads * attn_fa["q_head"] * 2
+        out["globals"]["fa_o"] = T * spec.num_heads * spec.head_dim * 4
+    # OPEN-GEMM-T2: a ternary (t2) model's GEMM runs the bf16 matmul on aie2p's bfp16 datapath,
+    # ~2.6x the native bf16 form on this array. Its weights are exact there (three values per
+    # 128-k scale block, so every 8-k block shares one exponent), and the activations take a
+    # block-of-8 shared-exponent rounding. A q4_1 model's 16-level weights are not exact in bfp16,
+    # so every other spec keeps the native bf16 build, byte for byte.
+    bfp = is_t2(spec)
     for N, K, fmt in sorted(shapes):
         q4 = fmt == "q4_1"
         name = f"{'gemm_' if q4 else GEMM_FORMATS[fmt][2]}n{N}_k{K}"
@@ -1522,13 +1689,23 @@ def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_s
         if ctx not in out["contexts"]:
             out["contexts"][ctx] = f"{name}/final.xclbin"
         out["kernels"][name] = {"context": ctx, "insts": f"{name}/insts.bin", "build": name}
-        out["globals"][f"gemm_x_k{K}"] = K * T * 2
+        xbfp = bfp and q4
+        out["globals"][f"gemm_x_k{K}"] = K * T * 9 // 8 if xbfp else K * T * 2
         out["globals"][f"gemm_y_n{N}"] = max(out["globals"].get(f"gemm_y_n{N}", 0), N * T * 4)
+        env = {"GQP_N": str(N), "GQP_K": str(K), "GQP_T": str(T), **({} if q4 else {"GQP_FMT": fmt})}
+        if xbfp:
+            # OPEN-GEMM-T2: and it reads the decode pool's 2-bit chunks (copied per weight, as the
+            # q4_1 route copies its own), 128 k per matmul call, and writes y token-major
+            # -- and (GQP_XBFP) both operands reach the matmul as bfp16 blocks: the activation from
+            # the host at 9 B per 8 values, the weight from the dequant, so the core converts nothing
+            # -- and (GQP_IDQ) the dequant builds those blocks in integers, as planes the matmul loads directly
+            env.update(GQP_BFP16="1", GQP_WFMT="t2", GQP_KT="128", GQP_YT="1", GQP_T2_STRIDE=str(T2_CHUNK),
+                       GQP_XBFP="1", GQP_IDQ="1")
         out["builds"][name] = {"design": "gemm_q4_prefill/gemm_q4_prefill.py",
-                               "build_dir": f"gemm_q4_prefill/build_{'' if q4 else fmt + '_'}n{N}_k{K}_t{T}",
-                               "env": {"GQP_N": str(N), "GQP_K": str(K), "GQP_T": str(T),
-                                       **({} if q4 else {"GQP_FMT": fmt})}}
-    if bf16:
+                               "build_dir": f"gemm_q4_prefill/build_{'' if q4 else fmt + '_'}n{N}_k{K}_t{T}"
+                                            + ("_t2kyxi" if xbfp else ""),
+                               "env": env}
+    if bf16 and not dense:
         # 1.1 GiB lighter on the 35B and ~20% slower; the engine loads one of the two
         lean = gemm_route(spec, ffn, plan, q8_split=True)
         out["variants"] = {"lean": lean["layer_types"]}
@@ -1540,6 +1717,42 @@ def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_s
 
 
 # ---- the step program (what the driver runs per layer type), and the kernel sets that serve it
+def shared_host(spec: ModelSpec) -> bool:
+    """A q8 shared expert (OPEN-SHARED-HOST-Q8): no q8 GEMV fits the decode cores beside the routed
+    experts' (lx's main core has 80 B free), so decode runs it on the host from the source's codes,
+    the decode streams carry the routed slots only, and the block route's GEMMs read the q8 codes."""
+    return spec.num_experts > 0 and spec.quant_of("shared") == "q8"
+
+
+def shared_steps(spec: ModelSpec, kernel: str, a_xm: int, a_res: int) -> list[dict]:
+    """The decode program's host step for a q8 shared expert: between the router patch and the MoE
+    dispatch, res += sigmoid(xm . gate_inp) * down(silu(gate xm) * up xm), in place in act."""
+    if not shared_host(spec):
+        return []
+    pre = "model.layer.{l}."
+    return [{"op": "shared_q8", "kernel": kernel, "a_xm": a_xm, "a_res": a_res,
+             "up": pre + "mlp.share_up_exps_proj.weight", "gate": pre + "mlp.share_gate_exps_proj.weight",
+             "down": pre + "mlp.share_down_exps_proj.weight", "gate_inp": pre + "shared_expert_gate.weight"}]
+
+
+VERIFY_ROWS = 2
+
+
+def merged_verify(spec: ModelSpec) -> bool:
+    """The verify pass on one image too (designs/layer_x/vux.py, OPEN-VERIFY-ONE-CONTEXT) when decode is merged;
+    `OPEN_VERIFY_ONE_CTX=0` keeps vlx / vax on two contexts."""
+    return bool(verify_rows(spec)) and merged_image(spec) and os.environ.get("OPEN_VERIFY_ONE_CTX", "1") != "0"
+
+
+def verify_rows(spec: ModelSpec) -> int:
+    """Rows of the MoE verify pass (designs/layer_x/vlx.py, vax.py): the q8-projection MoE spec with both layer
+    types, two contexts and the shared expert on the host; 0 for every other spec, whose export does not change."""
+    q8 = set(spec.q8_roles) if spec.q8_roles else set()
+    ok = (spec.num_experts and spec.has_linear and spec.has_full and shared_host(spec)
+          and {"attn", "linear", "linear_out"} <= q8 and os.environ.get("OFLM_EXPORT_VERIFY", "1") != "0")
+    return VERIFY_ROWS if ok else 0
+
+
 def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
     L = layout(spec)
     out: dict = {
@@ -1570,6 +1783,7 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
             "buffers": {"consts": L.C_BYTES, "act": L.A_BYTES, "state": {"kind": "linear", "bytes": L.STATE_BYTES}},
             "program": [{"op": "run", "kernel": "lx0", "args": args},
                         {"op": "moeroute2", "kernel": "lx1", "act_off": L.A_ROUT},
+                        *shared_steps(spec, "lx1", L.A_XM, L.A_RES),
                         {"op": "run", "kernel": "lx1", "args": args}],
         }
     if spec.has_full:
@@ -1593,9 +1807,47 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
             "buffers": {"consts": L.CA_BYTES, "act": L.AA_BYTES, "state": {"kind": "kv", "row": L.KV_ROW}},
             "program": [{"op": "run", "kernel": "ax0", "args": args},
                         {"op": "moeroute2", "kernel": "ax1", "act_off": L.AA_ROUT},
+                        *shared_steps(spec, "ax1", L.AA_XM, L.AA_RES),
                         {"op": "run", "kernel": "ax1", "args": args}],
         }
-    r = gemm_route(spec)
+    nr = verify_rows(spec)
+    if nr:
+        # OPEN-VERIFY-ROWS-QWEN36MOE: row r's routed slot j is placeholder expert r * topk + j (moe_sequence slot0),
+        # its state is slot r -> r + 1 of a (nr + 1)-slot linear state, its cache row and record are row r + 1
+        out["globals"]["vxres"] = nr * spec.hidden * 4
+        out["globals"]["vhn"] = nr * spec.hidden * 2
+        out["globals"]["vlogits"] = nr * spec.vocab * 4
+        out["contexts"]["lmv"] = "lmv/final.xclbin"
+        out["kernels"]["lmv"] = {"context": "lmv", "insts": "lmv/insts.bin", "build": "lmv"}
+        # each row's final norm, then one head pass for every row (lm_head_q8 LMHEAD_ROWS); `name@r` is row r of a global
+        out["verify_tail"] = ([{"op": "run", "kernel": "ln", "args": [f"vxres@{r}", "zero", "normw", "xresf", f"vhn@{r}"]}
+                               for r in range(nr)]
+                              + [{"op": "run", "kernel": "lmv", "args": ["lmpool", "vhn", "vlogits"]}])
+        vmerged = merged_verify(spec)
+        vl_ctx, va_ctx = ("vlayer", "vlayer") if vmerged else ("vlx", "vax")
+        out["contexts"][vl_ctx] = "vlx0/final.xclbin"
+        out["contexts"].setdefault(va_ctx, "vax0/final.xclbin")
+        out["kernels"]["vlx0"] = {"context": vl_ctx, "insts": "vlx0/insts.bin", "build": "vlx0"}
+        out["kernels"]["vlx1"] = {"context": vl_ctx, "insts": "vlx1/insts.bin", "patch": "moeroute2", "rows": nr,
+                                  "build": "vlx1"}
+        vax0 = {"context": va_ctx, "insts": "vax0/insts.bin", "patch": "attnpos", "build": "vax0"}
+        if out["kernels"]["ax0"].get("rb"):
+            vax0["rb"] = out["kernels"]["ax0"]["rb"]
+        out["kernels"]["vax0"] = vax0
+        out["kernels"]["vax1"] = {"context": va_ctx, "insts": "vax1/insts.bin", "patch": "moeroute2", "rows": nr,
+                                  "build": "vax1"}
+        for lt, k0, k1, ab, rout, xm, res, st in (
+                (LINEAR, "vlx0", "vlx1", L.A_BYTES, L.A_ROUT, L.A_XM, L.A_RES, "state"),
+                (FULL, "vax0", "vax1", L.AA_BYTES, L.AA_ROUT, L.AA_XM, L.AA_RES, "state")):
+            args = ["pool", "vxres", "consts", st, "vact"] + (["ptab"] if lt == FULL or vmerged else [])
+            shared = [s for r in range(nr) for s in shared_steps(spec, k1, r * ab + xm, r * ab + res)]
+            out["layer_types"][lt]["verify"] = {
+                "rows": nr, "act": nr * ab, "state_slots": nr + 1 if lt == LINEAR else 0,
+                "program": [{"op": "run", "kernel": k0, "args": args},
+                            {"op": "moeroute2", "kernel": k1, "act_offs": [r * ab + rout for r in range(nr)]},
+                            *shared,
+                            {"op": "run", "kernel": k1, "args": args}]}
+    r = gemm_route(spec, max_ctx=max_ctx)
     if r:
         for k in ("contexts", "kernels", "globals"):
             out[k].update(r[k])
@@ -1604,13 +1856,198 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
         for name, types in r.get("variants", {}).items():
             for lt, gb in types.items():
                 out["layer_types"][lt].setdefault("gemm_block_variants", {})[name] = gb
-    sec = GGUF.section(spec, max_ctx, programs, twins_built=GGUF_EXPERT_OPS_READY)
+    sec = GGUF.section(spec, max_ctx, programs, twins_built=GGUF_F32_TWIN)
     if sec:
-        # The GGUF-direct view: the SAME builds and chunk law, with the pack ops in their
-        # GGUF-reading form. Emitted only once the expert pack ops exist
-        # (GGUF_EXPERT_OPS_READY, the section's argument).
+        # The GGUF-direct twin: the same layer designs against the f32-scale pool
+        # layout (the q4_1 codes with f32 block scales). The engine swaps this whole
+        # section in when the model ships a model.gguf, and the f32-scale kernel sets
+        # are the *_f32 builds the export makes.
         out["gguf"] = sec
     return out
+
+
+# ---- the GGUF-direct view: the q4nx pack plan, op for op, read from a llama.cpp qwen35moe GGUF
+GGUF_GLOBALS = {"model.embed_tokens.weight": "token_embd.weight", "model.norm.weight": "output_norm.weight",
+                "lm_head.weight": "output.weight"}
+_G = "blk.{l}."
+# container tensor suffix -> GGUF tensor suffix, for the ops that keep their meaning (`put`)
+GGUF_PUT = {"input_layernorm.weight": "attn_norm.weight",
+            "post_attention_layernorm.weight": "post_attention_norm.weight",
+            "self_attn.q_norm.weight": "attn_q_norm.weight", "self_attn.k_norm.weight": "attn_k_norm.weight",
+            "linear_attn.ssm_norm.weight": "ssm_norm.weight", "shared_expert_gate.weight": "ffn_gate_inp_shexp.weight"}
+GGUF_MAT = {"mlp.share_up_exps_proj.weight": "ffn_up_shexp.weight",
+            "mlp.share_gate_exps_proj.weight": "ffn_gate_shexp.weight",
+            "mlp.share_down_exps_proj.weight": "ffn_down_shexp.weight",
+            "linear_attn.qkv_proj.weight": "attn_qkv.weight", "self_attn.gate_proj.weight": "attn_gate.weight",
+            "linear_attn.ssm_out_proj.weight": "ssm_out.weight", "self_attn.q_proj.weight": "attn_q.weight",
+            "self_attn.k_proj.weight": "attn_k.weight", "self_attn.v_proj.weight": "attn_v.weight",
+            "self_attn.o_proj.weight": "attn_output.weight"}
+
+
+def gguf_vtile(spec: ModelSpec, v0: int, vdim: int, axis: int = 0) -> dict:
+    """llama.cpp's conversion (conversion/qwen.py `_LinearAttentionVReorderBase`) stores the
+    linear-attention value heads TILED (GGUF head j * kheads + k) where HF and these kernels
+    group them by key head (k * vperk + j). The fields name the runtime's undo; nothing when
+    the head counts agree (the converter reorders nothing then)."""
+    kh, vh = spec.lin_key_heads, spec.lin_value_heads
+    if kh == vh:
+        return {}
+    if vh % kh:
+        raise OpRangeError(f"gguf view: {vh} value heads over {kh} key heads is not a whole group")
+    return {"kheads": kh, "vperk": vh // kh, "vdim": vdim, "v0": v0, "vaxis": axis}
+
+
+def _gguf_op(spec: ModelSpec, op: dict) -> dict:
+    """One container pack op -> the q35_* op that writes the same bytes from the GGUF."""
+    t = op.get("tensor", op.get("up", ""))
+    stem = t.replace("model.layer.{l}.", "")
+    o = op["op"]
+    hd, kd, vd, kh = spec.head_dim, spec.lin_key_dim, spec.lin_value_dim, spec.lin_key_heads
+    if o == "expert_stripes":
+        # q35_stripes / q35_down keep Q4_0 / Q4_1 / Q4_K codes (the *_gguf ops requantize Q4_K)
+        return {"op": "q35_stripes", "up": _G + "ffn_up_exps.weight", "gate": _G + "ffn_gate_exps.weight",
+                "dst": op["dst"], "experts": op["experts"], "stripes": op["stripes"],
+                "stripe_bytes": op["stripe_bytes"], "in_dim": op["in_dim"]}
+    if o == "expert_down":
+        return {"op": "q35_down", "tensor": _G + "ffn_down_exps.weight", "dst": op["dst"],
+                "experts": op["experts"], "expert_bytes": op["expert_bytes"]}
+    if o == "lmhead_q8":
+        return {"op": "q35_lmhead", "tensor": GGUF_GLOBALS[t], "dst": op["dst"], "in_dim": op["in_dim"]}
+    if o in ("std_perm", "q8_perm", "bf16_gemm"):
+        if stem not in GGUF_MAT:
+            raise OpRangeError(f"gguf view: no GGUF form for the projection {t}")
+        g = {"op": {"std_perm": "q35_mat", "q8_perm": "q35_q8", "bf16_gemm": "q35_bf16"}[o],
+             "tensor": _G + GGUF_MAT[stem], "dst": op["dst"], "nch": op["nch"], "in_dim": op["in_dim"]}
+        for k in ("split", "via"):
+            if op.get(k):
+                g[k] = op[k]
+        if stem == "self_attn.q_proj.weight":
+            # [q | gate] per head in the GGUF; the container's chunk0 picked the half
+            g.update(period=2 * hd, take=hd, offset=hd if op.get("chunk0", 0) else 0)
+        elif stem == "linear_attn.qkv_proj.weight":
+            g.update(gguf_vtile(spec, 2 * kh * kd, vd))
+        elif stem == "self_attn.gate_proj.weight":
+            g.update(gguf_vtile(spec, 0, vd))
+        elif stem == "linear_attn.ssm_out_proj.weight":
+            g.update(gguf_vtile(spec, 0, vd, axis=1))
+        return g
+    if o == "put":
+        if stem in GGUF_PUT:
+            return {"op": "put", "tensor": _G + GGUF_PUT[stem], "dst": op["dst"], "cap": op["cap"]}
+        heads = spec.lin_value_heads
+        if stem in ("linear_attn.ssm_alpha_proj.weight", "linear_attn.ssm_beta_proj.weight"):
+            lanes = ab_lanes(spec)
+            if spec.hidden * lanes * 2 > op["cap"]:
+                raise OpRangeError(f"gguf view: {t}'s [hidden, {lanes}] does not fit its {op['cap']} B slot")
+            g = {"op": "q35_t", "tensor": _G + ("ssm_alpha.weight" if "alpha" in stem else "ssm_beta.weight"),
+                 "dst": op["dst"], "rows": heads, "cols": spec.hidden, **gguf_vtile(spec, 0, 1)}
+            if lanes != heads:
+                g["dst_rows"] = lanes
+            return g
+        if stem in ("linear_attn.ssm_a", "linear_attn.ssm_dt.bias"):
+            return {"op": "q35_vec", "tensor": _G + ("ssm_a" if stem.endswith("ssm_a") else "ssm_dt.bias"),
+                    "dst": op["dst"], "cap": op["cap"], "elem": 4, **gguf_vtile(spec, 0, 1)}
+        if stem == "moe_router.weight":
+            if spec.hidden * spec.num_experts * 2 > op["cap"]:
+                raise OpRangeError(f"gguf view: the router does not fit its {op['cap']} B slot")
+            return {"op": "q35_t", "tensor": _G + "ffn_gate_inp.weight", "dst": op["dst"],
+                    "rows": spec.num_experts, "cols": spec.hidden}
+        raise OpRangeError(f"gguf view: no GGUF form for {t}")
+    if o == "conv_transpose":
+        return {"op": "q35_conv", "tensor": _G + "ssm_conv1d.weight", "dst": op["dst"], "taps": op["taps"],
+                "groups": op["groups"], "width": op["width"], **gguf_vtile(spec, 2 * kh * kd, vd)}
+    raise OpRangeError(f"gguf view: no GGUF form for pack op {o} ({t})")
+
+
+def gguf_view(spec: ModelSpec, base: dict) -> dict | None:
+    """The manifest's `gguf` section: the manifest itself -- its kernels, programs, block
+    prefill route and layouts -- with every pack op translated by `_gguf_op`, in the same
+    order (the block route's weights name pool / consts ops by index) at the same offsets,
+    and the route's own `pack` weights likewise. Q8 roles (OPEN-GGUF-Q8-ROLES) stream as
+    q35_q8 and their route weights read the GGUF's q8 codes. None for t2 or a rotated spec."""
+    if not GGUF_EXPERT_OPS_READY or spec.hadamard:
+        return None
+    if any(q not in ("q4_1", "q8") or (q == "q8" and r not in Q8_ROLES | {"shared"}) for r, q in spec.quant_map.items()):
+        return None
+    import copy
+    g = copy.deepcopy({k: v for k, v in base.items() if k != "gguf"})
+    for lt in g["layer_types"].values():
+        for key in ("pool", "consts"):
+            lt["pack"][key] = [_gguf_op(spec, op) for op in lt["pack"][key]]
+        for st in lt["program"] + (lt.get("verify") or {}).get("program", []):
+            if st["op"] == "shared_q8":
+                st.update({k: _G + (GGUF_MAT | GGUF_PUT)[st[k].replace("model.layer.{l}.", "")]
+                           for k in ("up", "gate", "down", "gate_inp")})
+        for gb in [lt.get("gemm_block") or {}, *(lt.get("gemm_block_variants") or {}).values()]:
+            for key in ("weights", "shared_weights", "ffn_weights"):
+                for w in (gb.get(key) or {}).values():
+                    if w.get("from") == "pack":
+                        w["pack"] = [_gguf_op(spec, op) for op in w["pack"]]
+    pk = g["pack"]
+    pk["lm_head"]["ops"] = [_gguf_op(spec, op) for op in pk["lm_head"]["ops"]]
+    if lmhead_q6_on(spec):
+        # OPEN-LMHEAD-Q6: the engine takes this head in place of lm_head when the GGUF's head tensor is Q6_K
+        nch = spec.vocab // 32 * (spec.hidden // 256)      # chunks of 32 rows x 256 k
+        pk["lm_head_q6"] = {"pool_bytes": roundup(nch * LMHEAD_Q6_CHUNK, MB), "chunk_bytes": LMHEAD_Q6_CHUNK,
+                            "ops": [{"op": "q35_lmhead6", "tensor": GGUF_GLOBALS["lm_head.weight"], "dst": 0,
+                                     "in_dim": spec.hidden, "groups": LMHEAD_Q6_SPLIT, "width": LMHEAD_Q6_PER_CALL}]}
+        g["contexts"]["lm6"] = "lm_head_q6/final.xclbin"
+        g["kernels"]["lm_q6"] = {"context": "lm6", "insts": "lm_head_q6/insts.bin", "build": "lm_head_q6"}
+        if "lmv" in g["kernels"]:
+            g["contexts"]["lmv6"] = "lmv6/final.xclbin"
+            g["kernels"]["lmv_q6"] = {"context": "lmv6", "insts": "lmv6/insts.bin", "build": "lmv6"}
+    pk["embed"]["tensor"] = GGUF_GLOBALS[pk["embed"]["tensor"]]
+    pk["norm"]["tensor"] = GGUF_GLOBALS[pk["norm"]["tensor"]]
+    return g
+
+
+# OPEN-LMHEAD-Q6: a GGUF's Q6_K head on its own codes (designs/lm_head_q8 LMHEAD_Q6, 6784-B chunks of 32 rows x 256 k),
+# two cores a column (LMHEAD_SPLIT: one core's dequant cannot keep up with the stream; four keep up too, but their
+# 32-core context costs ~1 ms more to enter), two chunks a call (lm_head_q8.py PER_CALL)
+LMHEAD_Q6_CHUNK, LMHEAD_Q6_PER_CALL = 6784, 2
+LMHEAD_Q6_SPLIT = int(os.environ.get("QWEN36MOE_LMHEAD_Q6_SPLIT", "2"))
+
+
+def lmhead_q6_on(spec: ModelSpec) -> bool:
+    """Whether the kernel set carries the Q6 head (QWEN36MOE_LMHEAD_Q6=0 at export leaves it out)."""
+    return (os.environ.get("QWEN36MOE_LMHEAD_Q6", "1") != "0" and spec.vocab % (128 * LMHEAD_Q6_SPLIT) == 0
+            and spec.hidden % 256 == 0 and not spec.hadamard)
+
+
+# GGUF projection types the q4_1 law holds with their codes kept (q35_put)
+Q4_EXACT_GGUF = frozenset({"Q4_0", "Q4_1", "Q4_K"})
+
+
+def quant_for_gguf(spec: ModelSpec, path) -> dict | None:
+    """recipes/load.py's hook for a GGUF-only model directory: each role in Q8_ROLES whose tensors
+    the q4_1 law cannot hold (Unsloth's Q8_0 attention and DeltaNet) streams at q8; None when all fit."""
+    import re
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "gguf_pool"))
+    from gguf_pool import read_gguf
+    from .spec import _GGUF_ROLE
+    _, tensors, _ = read_gguf(str(path))
+    m: dict[str, str] = {}
+    for name, t in tensors.items():
+        hit = re.fullmatch(r"blk\.(\d+)\.(.+)", name)
+        if not hit or int(hit.group(1)) >= spec.num_layers:
+            continue
+        role = _GGUF_ROLE.get(hit.group(2))
+        if role in Q8_ROLES and t["type"] not in Q4_EXACT_GGUF:
+            m[role] = "q8"
+        elif role == "shared" and t["type"] == "Q8_0":
+            m[role] = "q8"
+    return m or None
+
+
+def finalize_gguf_manifest(spec: ModelSpec, manifest: dict) -> None:
+    """recipes/manifest.py's family hook: add the GGUF-direct view (`gguf_view`)."""
+    if "gguf" in manifest:
+        return
+    view = gguf_view(spec, manifest)
+    if view is not None:
+        manifest["gguf"] = view
 
 
 def hf_config_check(spec: ModelSpec) -> dict:
@@ -1639,7 +2076,7 @@ def manifest_layout(spec: ModelSpec, max_ctx: int) -> dict:
     }
 
 
-def builds(spec: ModelSpec) -> dict[str, dict]:
+def builds(spec: ModelSpec, max_ctx: int = 4096) -> dict[str, dict]:
     """name -> {design, build_dir, env}: the kernel sets export_qwen36_kernels.py builds (paths
     relative to open_kernels/designs)."""
     b: dict[str, dict] = {}
@@ -1661,13 +2098,39 @@ def builds(spec: ModelSpec) -> dict[str, dict]:
         if spec.has_full:
             b["ax0"] = {"design": "layer_x/ax.py", "build_dir": f"layer_x/build_ax0{sfx}", "env": {"AX_PART": "0"}}
             b["ax1"] = {"design": "layer_x/ax.py", "build_dir": f"layer_x/build_ax1{sfx}", "env": {"AX_PART": "1"}}
+    if verify_rows(spec):
+        b["lmv"] = {"design": "lm_head_q8/lm_head_q8.py", "build_dir": "lm_head_q8/build_rows2",
+                    "env": {"LMHEAD_N": str(spec.vocab), "LMHEAD_K": str(spec.hidden),
+                            "LMHEAD_CORES": str(LIMITS["n_cols"]), "LMHEAD_ROWS": str(verify_rows(spec))}}
+        if merged_verify(spec):
+            for name, part in (("vlx0", 0), ("vlx1", 1), ("vax0", 2), ("vax1", 3)):
+                b[name] = {"design": "layer_x/vux.py", "build_dir": f"layer_x/build_vux{part}{sfx}",
+                           "env": {"VUX_PART": str(part)}}
+        else:
+            for d in ("vlx", "vax"):
+                for part in (0, 1):
+                    b[f"{d}{part}"] = {"design": f"layer_x/{d}.py", "build_dir": f"layer_x/build_{d}{part}{sfx}",
+                                       "env": {f"{d.upper()}_PART": str(part)}}
     b["ln"] = {"design": "ln/ln.py", "build_dir": "ln/build", "env": {}}
     b["lm_head_q8"] = {"design": "lm_head_q8/lm_head_q8.py", "build_dir": "lm_head_q8/build_full",
                        "env": {"LMHEAD_N": str(spec.vocab), "LMHEAD_K": str(spec.hidden),
                                "LMHEAD_CORES": str(LIMITS["n_cols"])}}
-    # No f32-scale twins: a GGUF model runs on the q4_1 builds above, with the
-    # section's GGUF-reading pack ops (recipes/gguf.py section()).
-    r = gemm_route(spec)
+    if lmhead_q6_on(spec):
+        # OPEN-LMHEAD-Q6: the head on a GGUF's Q6_K codes, LMHEAD_Q6_SPLIT cores a column (the GGUF view's lm_q6 / lmv_q6)
+        q6 = {"LMHEAD_Q6": "1", "LMHEAD_SPLIT": str(LMHEAD_Q6_SPLIT)}
+        b["lm_head_q6"] = {"design": "lm_head_q8/lm_head_q8.py", "build_dir": "lm_head_q8/build_q6",
+                           "env": {**b["lm_head_q8"]["env"], **q6}}
+        if "lmv" in b:
+            b["lmv6"] = {"design": "lm_head_q8/lm_head_q8.py", "build_dir": "lm_head_q8/build_q6_rows2",
+                         "env": {**b["lmv"]["env"], **q6}}
+    if spec.quant == "q4_1":
+        # The GGUF-direct twins: the same layer designs against the f32-scale pool
+        # layout (the q4_1 codes with f32 block scales). The env says which variant
+        # to build (designs/layer_x/layout.py reads it); the q4_1 builds above are
+        # untouched, so a shipped model keeps the kernels it has.
+        if GGUF_F32_TWIN:
+            b.update(GGUF.twin_builds(b, skip=("ln", "lm_head_q8")))
+    r = gemm_route(spec, max_ctx=max_ctx)
     if r:
         b.update(r["builds"])
     return b
@@ -1685,7 +2148,7 @@ KERNEL_SOURCES = [
     "designs/lm_head_q8/*.py", "designs/lm_head_q8/*.cc", "designs/lm_head_q8/*.h",
     "designs/gemm_q4_prefill/*.py", "designs/gemm_q4_prefill/*.cc", "designs/gemm_q4_prefill/*.h",
     "designs/moe_batch/moe_batch.py", "designs/moe_batch/*.cc", "designs/moe_batch/*.h",
-    "designs/attn_block/attn_gemm.py", "../npu_offload/gemm_rtp/gemm_pretiled.py", "../npu_offload/gemm_rtp/npue.py",
+    "designs/attn_block/attn_gemm.py", "designs/attn_fa256/attn_fa256.py", "designs/attn_fa256/attn_fa256.cc", "../npu_offload/gemm_rtp/gemm_pretiled.py", "../npu_offload/gemm_rtp/npue.py",
     "include/vecmath.h", "include/scalar_fp.h", "ironutil.py", "build_design.py",
 ]
 # compiled only when a role is q8, so listing it here does not move a shipped build key

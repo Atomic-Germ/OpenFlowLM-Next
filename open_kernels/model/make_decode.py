@@ -93,8 +93,8 @@ def build_cfg(m: dict, nl: int, tokens: int, out: Path, pool_dir: Path, max_ctx:
         if kn not in used:
             continue
         bdir = f"{d}/{m['builds'][kd['build']]['build_dir']}"
-        xclbin = f'{bdir}/final.xclbin' if kernel_dir is None else str(bundle_path(kernel_dir, m['contexts'][kd['context']]))
-        insts = f'{bdir}/insts.bin' if kernel_dir is None else str(bundle_path(kernel_dir, kd['insts']))
+        xclbin = f'{bdir}/final.xclbin' if kernel_dir is None else bundle_path(kernel_dir, m['contexts'][kd['context']]).as_posix()
+        insts = f'{bdir}/insts.bin' if kernel_dir is None else bundle_path(kernel_dir, kd['insts']).as_posix()
         if kd["context"] not in ctx_done:
             cfg.append(f"xclbin {kd['context']} {xclbin}")
             ctx_done.add(kd["context"])

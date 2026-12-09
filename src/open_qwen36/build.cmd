@@ -20,10 +20,10 @@ cl /nologo /EHsc /O2 /MD /std:c++17 /Zc:__cplusplus /D_CRT_SECURE_NO_WARNINGS /b
    manifest_test.cpp manifest.cpp /Fe:out\manifest_test.exe /Fo:out\
 if errorlevel 1 goto :clfail
 set "WHICH=manifest_test"
-out\manifest_test.exe ..\..\specs\open-engine\tests\fixtures\manifest_qwen36.json ..\..\specs\open-engine\tests\fixtures\manifest_qwen3_4b.json ..\..\specs\open-engine\tests\fixtures\manifest_gemma3_4b.json ..\..\specs\open-engine\tests\fixtures\manifest_hy_mt2_7b.json ..\..\specs\open-engine\tests\fixtures\manifest_qwen35_9b.json ..\..\specs\open-engine\tests\fixtures\manifest_phi4_mini_4b.json
+out\manifest_test.exe ..\..\specs\open-engine\tests\fixtures\manifest_qwen36.json ..\..\specs\open-engine\tests\fixtures\manifest_qwen3_4b.json ..\..\specs\open-engine\tests\fixtures\manifest_gemma3_4b.json ..\..\specs\open-engine\tests\fixtures\manifest_hy_mt2_7b.json ..\..\specs\open-engine\tests\fixtures\manifest_qwen35_9b.json ..\..\specs\open-engine\tests\fixtures\manifest_phi4_mini_4b.json ..\..\specs\open-engine\tests\fixtures\manifest_gemma4_e4b.json
 if %errorlevel% neq 0 goto :testfail
 echo [open_qwen36] pools_test
-cl /nologo /EHsc /O2 /MD /std:c++17 /Zc:__cplusplus /D_CRT_SECURE_NO_WARNINGS /bigobj ^
+cl /nologo /EHsc /O2 /MD /std:c++17 /Zc:__cplusplus /D_CRT_SECURE_NO_WARNINGS /bigobj /openmp ^
    /I ".." /I "..\include" /I "..\..\open_kernels\harness" ^
    pools_test.cpp pools.cpp manifest.cpp q4nx_file.cpp gguf_file.cpp /Fe:out\pools_test.exe /Fo:out\
 if errorlevel 1 goto :clfail
@@ -40,7 +40,7 @@ set "WHICH=block_host_test"
 out\block_host_test.exe out\blockfix
 if %errorlevel% neq 0 goto :testfail
 echo [open_qwen36] gguf_pack_test
-cl /nologo /EHsc /O2 /MD /std:c++17 /Zc:__cplusplus /D_CRT_SECURE_NO_WARNINGS /bigobj ^
+cl /nologo /EHsc /O2 /MD /std:c++17 /Zc:__cplusplus /D_CRT_SECURE_NO_WARNINGS /bigobj /openmp ^
    /I ".." /I "..\include" /I "..\..\open_kernels\harness" ^
    gguf_pack_test.cpp gguf_file.cpp pools.cpp manifest.cpp q4nx_file.cpp /Fe:out\gguf_pack_test.exe /Fo:out\
 if errorlevel 1 goto :clfail
@@ -58,7 +58,7 @@ if %errorlevel% neq 0 goto :testfail
 echo [open_qwen36] vit_test
 cl /nologo /EHsc /O2 /MD /std:c++17 /Zc:__cplusplus /D_CRT_SECURE_NO_WARNINGS /bigobj /openmp /arch:AVX2 /fp:fast ^
    /I "." /I ".." /I "..\include" ^
-   vision\vit_test.cpp vision\vit.cpp q4nx_file.cpp /Fe:out\vit_test.exe /Fo:out\
+   vision\vit_test.cpp vision\vit.cpp q4nx_file.cpp gguf_file.cpp /Fe:out\vit_test.exe /Fo:out\
 if errorlevel 1 goto :clfail
 REM vit_test needs the model's vision_weight.q4nx and a fixture from replica_vit.py; run it by hand:
 REM   python ..\..\open_kernels\model\replica_vit.py --grid 16 16 --no-hf --fixture <dir>
@@ -73,7 +73,7 @@ REM C:\dev\XRT source checkout (no XRT build step run in it) never produces,
 REM and cl fails with C1083 before ever reaching this file's own code.
 cl /nologo /EHsc /O2 /MD /std:c++17 /Zc:__cplusplus /D_CRT_SECURE_NO_WARNINGS /DDISABLE_ABI_CHECK=1 /bigobj /openmp /arch:AVX2 ^
    /I "%XRT_INCLUDE_DIR%" /I ".." /I "..\include" /I "..\..\open_kernels\harness" ^
-   q4nx_file.cpp gguf_file.cpp pools.cpp manifest.cpp block_host.cpp core.cpp cli.cpp "%XRT_LIB_DIR%\xrt_coreutil.lib" ^
+   q4nx_file.cpp gguf_file.cpp pools.cpp manifest.cpp block_host.cpp core.cpp cli.cpp omp_policy.cpp vision\vit.cpp vision\prompt.cpp "%XRT_LIB_DIR%\xrt_coreutil.lib" ^
    /Fe:out\open_qwen36_cli.exe /Fo:out\ ^
    /link /DELAYLOAD:VCOMP140.DLL delayimp.lib
 if errorlevel 1 goto :clfail

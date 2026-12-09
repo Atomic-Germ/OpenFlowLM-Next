@@ -1,0 +1,1744 @@
+diff -ruN --suppress-blank-empty patch-a/src/open_qwen36/CMakeLists.txt patch-b/src/open_qwen36/CMakeLists.txt
+--- a/src/open_qwen36/CMakeLists.txt	2026-11-08 16:36:22.036585459 -0600
++++ b/src/open_qwen36/CMakeLists.txt	2026-11-08 16:36:22.037585450 -0600
+@@ -43,7 +43,9 @@
+ add_executable(gguf_pack_test gguf_pack_test.cpp gguf_file.cpp pools.cpp manifest.cpp q4nx_file.cpp)
+ # nemotronh_pack_check (no XRT, needs the model and its kernel set): Nemotron-H's packing read back (OPEN-FAMILY-NEMOTRONH)
+ add_executable(nemotronh_pack_check nemotronh_pack_check.cpp gguf_file.cpp pools.cpp manifest.cpp q4nx_file.cpp)
+-foreach(t gguf_pack_test nemotronh_pack_check)
++# xing_pack_check (no XRT, needs the model and its kernel set): Xing 4.0's packing read back (OPEN-FAMILY-XING)
++add_executable(xing_pack_check xing_pack_check.cpp gguf_file.cpp pools.cpp manifest.cpp q4nx_file.cpp)
++foreach(t gguf_pack_test nemotronh_pack_check xing_pack_check)
+     target_include_directories(${t} PRIVATE ${_inc})
+ endforeach()
+ target_include_directories(manifest_test PRIVATE ${_inc})
+diff -ruN --suppress-blank-empty patch-a/src/open_qwen36/core.cpp patch-b/src/open_qwen36/core.cpp
+--- a/src/open_qwen36/core.cpp	2026-11-08 16:36:22.039585430 -0600
++++ b/src/open_qwen36/core.cpp	2026-11-08 16:36:22.040585421 -0600
+@@ -357,6 +357,7 @@
+         for (const auto& [rows, k] : types_[l]->gemm_block.attn_block.kernels_s) wanted[k] = true;
+         for (const auto& [rows, k] : types_[l]->gemm_block.attn_block.kernels_pv) wanted[k] = true;
+         for (const auto& [rows, k] : types_[l]->gemm_block.attn_block.kernels_shl) wanted[k] = true;
++        for (const auto& [slots, k] : types_[l]->gemm_block.xg_batch) wanted[k] = true;   // Xing's xmb streams
+     }
+     for (const auto& s : w_->tail) wanted[s.kernel] = true;
+     if (rows_l()) {
+@@ -504,7 +505,16 @@
+                                                                       : "block-major (a MoE kind's or Gemma 4's layer types only)")));
+ }
+
+-bool Core::layer_major_ok() const { return moe_layer_major_ok() || dense_layer_major_ok(); }
++bool Core::layer_major_ok() const { return moe_layer_major_ok() || dense_layer_major_ok() || xg_layer_major_ok(); }
++
++bool Core::xg_route() const {
++    if (!gemm_block_t_ || nl_ == 0) return false;
++    for (int l = 0; l < nl_; ++l)
++        if (types_[l]->gemm_block.kind != "xing") return false;
++    return true;
++}
++
++bool Core::xg_layer_major_ok() const { return layer_major_on_ && xg_route(); }
+
+ bool Core::moe_layer_major_ok() const {
+     if (!layer_major_on_ || !gemm_block_t_) return false;
+@@ -658,7 +668,9 @@
+         pools::pack_consts(*w_, lt, *file_, l, c_host);
+         build_weights(lt, l, "consts", c_host);
+         build_weights(lt, l, "pack", nullptr);
+-        if (gemm_block_t_ && lt.gemm_block.t) {
++        // Xing's block route (kind xing) reads the layer pool in place and its host tensors through xg_tensor:
++        // nothing to stage here
++        if (gemm_block_t_ && lt.gemm_block.t && lt.gemm_block.kind != "xing") {
+             if (lt.gemm_block.kind == "dense") {
+                 // the dense route's host RMSNorm reads the two norm weights as bf16;
+                 // dense.py's consts plan puts input_layernorm at byte 0 and
+@@ -893,6 +905,11 @@
+                 std::to_string(uno_noise_bound()) + ")");
+         }
+     }
++    // Xing 4.0 (xing-runtime.patch): the absorbed attention's attn_k_b / attn_v_b, widened and transposed here once
++    // rather than on a layer's first token (the decode step and the block route both read the transposed copies)
++    for (int l = 0; l < nl_; ++l)
++        for (const Step& s : types_[l]->program)
++            if (s.op == "xg_mla") xg_absorb(s, l);
+     file_->drop_pages();  // the packers are done with the container; keep only what the steps touch
+     if (progress) progress(nl_ + 1, nl_ + 1);
+     weights_loaded_ = true;
+@@ -1889,6 +1906,7 @@
+     if (s.op == "gemma4_route") gemma4_route(s, layer);
+     else if (s.op == "gemma4_combine") gemma4_combine(s, layer);
+     else if (s.op.compare(0, 3, "nh_") == 0) nh_step(s, layer);
++    else if (s.op.compare(0, 3, "xg_") == 0) xg_step(s, layer);
+     else route(kerns_.at(s.kernel), layer, s.act_off);
+ }
+
+@@ -2218,6 +2236,1247 @@
+     k.instr->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+ }
+
++// ============================================================================
++// Xing 4.0 (OPEN-FAMILY-XING, open_kernels/recipes/xing.py; xing-runtime.patch). A DeepSeek-V3 decoder whose
++// residual is DeepSeek's mHC: `hc` f32 streams of [hidden] in the xres global's host map (the embedding lands in
++// stream 0; layer 0's first step copies it to the others). Around every sublayer: xg_pre (the streams' rms, the
++// 24 mixes through hc_fn, pre / post / the Sinkhorn comb, the collapsed input and its norm) and xg_post (S_i <-
++// post_i y + sum_j comb_ij S_j). The NPU runs the projection GEMVs and the gated expert program; xg_qnorm and
++// xg_mla are the MLA glue: the q / kv norms, RoPE, the layer's KV row [latent | rope key] (f32, in its state BO,
++// host side), the absorbed attention (q_nope through attn_k_b into the latent, the output through attn_v_b).
++// The arithmetic is the Hub's modeling_xing4_0.py @ ac0fc307 (llama.cpp src/models/xing4-0.cpp agrees).
++// ============================================================================
++
++namespace {
++double xg_sigmoid(double v) { return 1.0 / (1.0 + std::exp(-v)); }
++/// pairs (2i, 2i + 1) of v[0..2 half) turned by pos * inv[i] (HF rope_interleave, llama.cpp's normal RoPE)
++void xg_rope(float* v, size_t half, double pos, const std::vector<double>& inv) {
++    for (size_t i = 0; i < half; ++i) {
++        const double a = pos * inv[i], c = std::cos(a), sn = std::sin(a);
++        const double x0 = v[2 * i], x1 = v[2 * i + 1];
++        v[2 * i] = static_cast<float>(x0 * c - x1 * sn);
++        v[2 * i + 1] = static_cast<float>(x0 * sn + x1 * c);
++    }
++}
++/// rms(x[0..n)) * w as f32 into dst, the mean in double
++void xg_rms(const float* x, const float* w, size_t n, double eps, float* dst) {
++    double ss = 0.0;
++    for (size_t i = 0; i < n; ++i) ss += static_cast<double>(x[i]) * x[i];
++    const double r = 1.0 / std::sqrt(ss / static_cast<double>(n) + eps);
++    for (size_t i = 0; i < n; ++i) dst[i] = static_cast<float>(x[i] * r * w[i]);
++}
++}  // namespace
++
++const std::vector<float>& Core::xg_tensor(const std::string& pattern, int layer, size_t n) {
++    std::string name = pattern;
++    const size_t at = name.find("{l}");
++    if (at != std::string::npos) name.replace(at, 3, std::to_string(layer));
++    auto it = nh_w_.find(name);
++    if (it != nh_w_.end()) return it->second;
++    const GgufFile* g = dynamic_cast<const GgufFile*>(file_.get());
++    if (!g) throw std::runtime_error("open_qwen36: xg_tensor " + name + ": a GGUF-only step");
++    const GgufFile::TensorInfo& t = g->tensor(name);
++    const size_t nv = static_cast<size_t>(t.nvalues());
++    if (n && nv != n)
++        throw std::runtime_error("open_qwen36: " + name + " has " + std::to_string(nv) + " values, the step wants " +
++                                 std::to_string(n));
++    size_t nb = 0;
++    const uint8_t* p = g->raw(name, &nb);
++    std::vector<float> v(nv);
++    auto f16 = [](const uint8_t* b) { uint16_t h; std::memcpy(&h, b, 2); return fp16_to_f32(h); };
++    switch (t.type) {
++        case GgufFile::Type::F32:
++            if (nb < nv * 4) throw std::runtime_error("open_qwen36: " + name + " is short");
++            std::memcpy(v.data(), p, nv * 4);
++            break;
++        case GgufFile::Type::F16:
++            for (size_t i = 0; i < nv; ++i) v[i] = f16(p + 2 * i);
++            break;
++        case GgufFile::Type::BF16:
++            for (size_t i = 0; i < nv; ++i) { uint16_t u; std::memcpy(&u, p + 2 * i, 2); v[i] = bf16_to_f32(u); }
++            break;
++        case GgufFile::Type::Q4_0:
++            if (nv % 32 || nb < nv / 32 * 18) throw std::runtime_error("open_qwen36: " + name + " is not whole Q4_0 blocks");
++            for (size_t b = 0; b < nv / 32; ++b) {
++                const uint8_t* q = p + b * 18;
++                const float d = f16(q);
++                for (size_t i = 0; i < 16; ++i) {
++                    v[b * 32 + i] = d * static_cast<float>((q[2 + i] & 15) - 8);
++                    v[b * 32 + 16 + i] = d * static_cast<float>((q[2 + i] >> 4) - 8);
++                }
++            }
++            break;
++        case GgufFile::Type::Q8_0:
++            if (nv % 32 || nb < nv / 32 * 34) throw std::runtime_error("open_qwen36: " + name + " is not whole Q8_0 blocks");
++            for (size_t b = 0; b < nv / 32; ++b) {
++                const uint8_t* q = p + b * 34;
++                const float d = f16(q);
++                for (size_t i = 0; i < 32; ++i) v[b * 32 + i] = d * static_cast<float>(static_cast<int8_t>(q[2 + i]));
++            }
++            break;
++        default:
++            throw std::runtime_error("open_qwen36: xg_tensor " + name + ": type " + GgufFile::type_name(t.type));
++    }
++    return nh_w_.emplace(name, std::move(v)).first->second;
++}
++
++void Core::xg_step(const Step& s, int layer) {
++    auto t0 = std::chrono::steady_clock::now();
++    if (s.op == "xg_pre") xg_pre(s, layer);
++    else if (s.op == "xg_qnorm") xg_qnorm(s, layer);
++    else if (s.op == "xg_mla") xg_mla(s, layer);
++    else if (s.op == "xg_post") xg_post(s, layer);
++    else if (s.op == "xg_final") xg_final(s);
++    else throw std::runtime_error("open_qwen36: unknown host step " + s.op);
++    timing_.route_ms += ms_since(t0);
++}
++
++void Core::xg_pre(const Step& s, int layer) {
++    // mHC pre (Xing4_0HyperConnection): f = the streams flattened stream-major, / rms (eps); m = f hc_fn^T [24];
++    // pre = sigmoid(m[0:4] s0 + b), post = 2 sigmoid(m[4:8] s1 + b), comb = Sinkhorn(exp(clamp(m[8:24] s2 + b)
++    // - rowmax)) with `hc_iters` (row / (sum + eps), then column) normalisations; h = sum_i pre_i S_i; then the
++    // sublayer's norm: mode x -> f32 at a_x (the GEMV's x); route / dense -> bf16 xm at a_xm and the slots'
++    // weights f32[16] at a_w (route: the sigmoid router, the top k of s + bias, the unbiased s renormalised x
++    // scale, slot topk the shared expert at 1, the fills re-pointed; dense: every slot at 1)
++    const size_t hid = nh_sz(s, "hidden"), hc = nh_sz(s, "hc"), k = nh_sz(s, "k");
++    const size_t mix = (2 + hc) * hc;
++    const std::string& mode = nh_str(s, "mode");
++    if (hc != 4) throw std::runtime_error("open_qwen36: xg_pre: " + std::to_string(hc) + " streams (4 are held)");
++    const double eps = nh_num(s, "eps"), heps = nh_num(s, "hc_eps"), clamp = nh_num(s, "hc_clamp");
++    const size_t iters = nh_sz(s, "hc_iters");
++    const std::vector<float>& fn = xg_tensor(nh_str(s, "hc_fn"), layer, mix * hc * hid);
++    const std::vector<float>& base = xg_tensor(nh_str(s, "hc_base"), layer, mix);
++    const std::vector<float>& sc = xg_tensor(nh_str(s, "hc_scale"), layer, 3);
++    const std::vector<float>& nw = nh_tensor(nh_str(s, "norm"), layer, hid);
++    xrt::bo& xb = buffer("xres", 0);
++    if (xb.size() < hc * hid * 4) throw std::runtime_error("open_qwen36: xg_pre: xres holds fewer than 4 streams");
++    float* S = xb.map<float*>();
++    if (layer == 0 && mode == "x")                                    // the embedding (stream 0) into every stream
++        for (size_t i = 1; i < hc; ++i) std::memcpy(S + i * hid, S, hid * 4);
++    const size_t n = hc * hid;
++    if (n % 8) throw std::runtime_error("open_qwen36: xg_pre: the streams are not whole 8-value groups");
++    double ss = 0.0;
++    for (size_t i = 0; i < n; ++i) ss += static_cast<double>(S[i]) * S[i];
++    const double r = 1.0 / std::sqrt(ss / static_cast<double>(n) + eps);
++    double m[24];
++#pragma omp parallel for schedule(static)
++    for (long long jj = 0; jj < static_cast<long long>(mix); ++jj) {
++        const float* w = fn.data() + static_cast<size_t>(jj) * n;
++        double a8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++        for (size_t i = 0; i < n; i += 8)
++            for (size_t j = 0; j < 8; ++j) a8[j] += static_cast<double>(w[i + j]) * S[i + j];
++        m[jj] = (((a8[0] + a8[1]) + (a8[2] + a8[3])) + ((a8[4] + a8[5]) + (a8[6] + a8[7]))) * r;
++    }
++    double pre[4], cm[16];
++    for (size_t i = 0; i < hc; ++i) {
++        pre[i] = xg_sigmoid(m[i] * sc[0] + base[i]);
++        xg_post_[i] = 2.0 * xg_sigmoid(m[hc + i] * sc[1] + base[hc + i]);
++    }
++    for (size_t i = 0; i < hc; ++i) {
++        double mx = -1e300;
++        for (size_t j = 0; j < hc; ++j) {
++            double v = m[2 * hc + i * hc + j] * sc[2] + base[2 * hc + i * hc + j];
++            v = std::min(std::max(v, -clamp), clamp);
++            cm[i * hc + j] = v;
++            mx = std::max(mx, v);
++        }
++        for (size_t j = 0; j < hc; ++j) cm[i * hc + j] = std::exp(cm[i * hc + j] - mx);
++    }
++    for (size_t it = 0; it < iters; ++it) {
++        for (size_t i = 0; i < hc; ++i) {
++            double t = 0.0;
++            for (size_t j = 0; j < hc; ++j) t += cm[i * hc + j];
++            for (size_t j = 0; j < hc; ++j) cm[i * hc + j] /= t + heps;
++        }
++        for (size_t j = 0; j < hc; ++j) {
++            double t = 0.0;
++            for (size_t i = 0; i < hc; ++i) t += cm[i * hc + j];
++            for (size_t i = 0; i < hc; ++i) cm[i * hc + j] /= t + heps;
++        }
++    }
++    std::memcpy(xg_comb_, cm, sizeof cm);
++    std::vector<float> h(hid), hn(hid);
++    for (size_t d = 0; d < hid; ++d) {
++        double a = 0.0;
++        for (size_t i = 0; i < hc; ++i) a += pre[i] * S[i * hid + d];
++        h[d] = static_cast<float>(a);
++    }
++    xg_rms(h.data(), nw.data(), hid, eps, hn.data());
++    xrt::bo& act = act_[layer];
++    uint8_t* a = act.map<uint8_t*>();
++    if (mode == "x") {
++        const size_t ax = nh_sz(s, "a_x");
++        if (k < hid) throw std::runtime_error("open_qwen36: xg_pre: K under hidden");
++        float* o = reinterpret_cast<float*>(a + ax);
++        std::memcpy(o, hn.data(), hid * 4);
++        for (size_t i = hid; i < k; ++i) o[i] = 0.0f;
++        act.sync(XCL_BO_SYNC_BO_TO_DEVICE, k * 4, ax);
++        return;
++    }
++    const size_t axm = nh_sz(s, "a_xm"), aw = nh_sz(s, "a_w"), slots = nh_sz(s, "slots");
++    if (slots > 16 || aw < axm + k * 2) throw std::runtime_error("open_qwen36: xg_pre: the slot record geometry");
++    uint32_t idx[16] = {};
++    float wv[16] = {};
++    if (mode == "dense") {
++        for (size_t j = 0; j < slots; ++j) { idx[j] = static_cast<uint32_t>(j); wv[j] = 1.0f; }
++    } else if (mode == "route") {
++        const size_t E = nh_sz(s, "experts"), K = nh_sz(s, "topk");
++        if (K + 1 != slots || K > E) throw std::runtime_error("open_qwen36: xg_pre route: top-k + 1 shared != slots");
++        const std::vector<float>& wr = xg_tensor(nh_str(s, "router"), layer, E * hid);
++        const std::vector<float>& bias = xg_tensor(nh_str(s, "bias"), layer, E);
++        const double scale = nh_num(s, "scale");
++        std::vector<double> sg(E), choice(E);
++#pragma omp parallel for schedule(static)
++        for (long long ee = 0; ee < static_cast<long long>(E); ++ee) {
++            const size_t e = static_cast<size_t>(ee);
++            const float* w = wr.data() + e * hid;
++            double a8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
++            size_t i = 0;
++            for (; i + 8 <= hid; i += 8)
++                for (size_t j = 0; j < 8; ++j) a8[j] += static_cast<double>(w[i + j]) * hn[i + j];
++            for (size_t j = 0; i < hid; ++i, ++j) a8[j] += static_cast<double>(w[i]) * hn[i];
++            const double lg = ((a8[0] + a8[1]) + (a8[2] + a8[3])) + ((a8[4] + a8[5]) + (a8[6] + a8[7]));
++            sg[e] = xg_sigmoid(lg);
++            choice[e] = sg[e] + bias[e];
++        }
++        std::vector<uint32_t> order(E);
++        for (size_t e = 0; e < E; ++e) order[e] = static_cast<uint32_t>(e);
++        std::stable_sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) { return choice[x] > choice[y]; });
++        double sum = 0.0;
++        for (size_t j = 0; j < K; ++j) sum += sg[order[j]];
++        for (size_t j = 0; j < K; ++j) {
++            idx[j] = order[j];
++            wv[j] = static_cast<float>(sg[order[j]] / (sum + 1e-20) * scale);
++        }
++        idx[K] = static_cast<uint32_t>(E);                        // the shared expert, pool expert E
++        wv[K] = 1.0f;
++    } else {
++        throw std::runtime_error("open_qwen36: xg_pre: unknown mode " + mode);
++    }
++    uint16_t* xm = reinterpret_cast<uint16_t*>(a + axm);
++    for (size_t i = 0; i < hid; ++i) xm[i] = f32_to_bf16(hn[i]);
++    for (size_t i = hid; i < k; ++i) xm[i] = 0;
++    std::memcpy(a + aw, wv, sizeof wv);
++    act.sync(XCL_BO_SYNC_BO_TO_DEVICE, aw + sizeof wv - axm, axm);
++    if (route_log_on_) {
++        std::vector<uint8_t> rec(sizeof idx + sizeof wv);
++        std::memcpy(rec.data(), idx, sizeof idx);
++        std::memcpy(rec.data() + sizeof idx, wv, sizeof wv);
++        route_log_.push_back({layer, rec});
++    }
++    if (mode != "route") return;                                     // dense: slot j is compiled at slice j
++    // the slots' fills: compiled as pool experts 0..slots-1 (gate | up at pool_exp + j ups, down at pool_down + j dns)
++    const size_t E = nh_sz(s, "experts");
++    const uint64_t ups = static_cast<uint64_t>(nh_num(s, "ups")), dns = static_cast<uint64_t>(nh_num(s, "dns"));
++    const uint64_t pexp = static_cast<uint64_t>(nh_num(s, "pool_exp")), pdown = static_cast<uint64_t>(nh_num(s, "pool_down"));
++    Kern& kk = kerns_.at(s.kernel);
++    if (kk.moe2.empty()) {
++        const std::vector<uint32_t>& w = kk.words;
++        size_t nup = 0, ndn = 0;
++        for (size_t i = 4; i < w.size(); i += stream_patch::op_len(w[i])) {
++            if (w[i] != 0x81 || i + 11 >= w.size() || w[i + 8] != 0) continue;
++            const uint64_t off = w[i + 10];
++            if (off >= pexp && off < pdown) {
++                if ((off - pexp) / ups < slots) {
++                    kk.moe2.push_back({i + 10, static_cast<size_t>((off - pexp) / ups), 0, 0, (off - pexp) % ups});
++                    ++nup;
++                }
++            } else if (off >= pdown && (off - pdown) / dns < slots) {
++                kk.moe2.push_back({i + 10, static_cast<size_t>((off - pdown) / dns) | 0x100, 0, 0, (off - pdown) % dns});
++                ++ndn;
++            }
++        }
++        if (!nup || !ndn)
++            throw std::runtime_error("open_qwen36: nhroute: " + kk.name + " has " + std::to_string(nup) + " gate|up and " +
++                                     std::to_string(ndn) + " down expert fills");
++        log("nhroute " + kk.name + ": " + std::to_string(nup) + " gate|up / " + std::to_string(ndn) + " down fills");
++    }
++    for (size_t j = 0; j < slots; ++j)
++        if (idx[j] > E) throw std::runtime_error("open_qwen36: xg_pre: expert " + std::to_string(idx[j]));
++    uint32_t* iw = kk.iw();
++    for (const auto& p : kk.moe2) {
++        const uint64_t e = idx[p.slot & 0xff];
++        const uint64_t v = (p.slot & 0x100) == 0 ? pexp + e * ups + p.intra : pdown + e * dns + p.intra;
++        if (v >> 32) throw std::runtime_error("open_qwen36: nhroute: a fill past a 32-bit offset");
++        iw[p.word] = static_cast<uint32_t>(v);
++    }
++    kk.instr->sync(XCL_BO_SYNC_BO_TO_DEVICE);
++}
++
++void Core::xg_post(const Step& s, int layer) {
++    // S_i <- post_i y + sum_j comb_ij S_j, y the sublayer's f32 [hidden] at a_o (the last xg_pre's post / comb)
++    const size_t hid = nh_sz(s, "hidden"), hc = nh_sz(s, "hc"), ao = nh_sz(s, "a_o");
++    if (hc != 4) throw std::runtime_error("open_qwen36: xg_post: 4 streams are held");
++    xrt::bo& act = act_[layer];
++    read_back(act, hid * 4, ao);
++    const float* y = reinterpret_cast<const float*>(act.map<uint8_t*>() + ao);
++    float* S = buffer("xres", 0).map<float*>();
++#pragma omp parallel for schedule(static)
++    for (long long dd = 0; dd < static_cast<long long>(hid); ++dd) {
++        const size_t d = static_cast<size_t>(dd);
++        double old[4], nw[4];
++        for (size_t j = 0; j < 4; ++j) old[j] = S[j * hid + d];
++        for (size_t i = 0; i < 4; ++i) {
++            double a = xg_post_[i] * y[d];
++            for (size_t j = 0; j < 4; ++j) a += xg_comb_[i * 4 + j] * old[j];
++            nw[i] = a;
++        }
++        for (size_t i = 0; i < 4; ++i) S[i * hid + d] = static_cast<float>(nw[i]);
++    }
++}
++
++void Core::xg_qnorm(const Step& s, int layer) {
++    // the q_a | kv_a GEMV's [q_lora | kv_lora | rope] (f32 at a_y): q_a_norm -> the q_b GEMV's f32 x (a_x);
++    // kv_a_norm on the latent and RoPE on the key's rope part -> the layer's KV row [latent | rope] at row pos_
++    const size_t ql = nh_sz(s, "q_lora"), kvl = nh_sz(s, "kv_lora"), rot = nh_sz(s, "rope");
++    const size_t ay = nh_sz(s, "a_y"), ax = nh_sz(s, "a_x"), k = nh_sz(s, "k");
++    const double eps = nh_num(s, "eps");
++    const LayerType& lt = *types_[layer];
++    if (lt.state_row != (kvl + rot) * 4 || k < ql || rot / 2 > w_->rope_inv_freq.size())
++        throw std::runtime_error("open_qwen36: xg_qnorm: the KV row is not f32 [latent | rope]");
++    const std::vector<float>& qw = nh_tensor(nh_str(s, "q_norm"), layer, ql);
++    const std::vector<float>& kw = nh_tensor(nh_str(s, "kv_norm"), layer, kvl);
++    xrt::bo& act = act_[layer];
++    read_back(act, (ql + kvl + rot) * 4, ay);
++    uint8_t* a = act.map<uint8_t*>();
++    const float* y = reinterpret_cast<const float*>(a + ay);
++    float* row = state_[layer].map<float*>() + static_cast<size_t>(pos_) * (kvl + rot);
++    std::vector<float> qa(ql);
++    xg_rms(y, qw.data(), ql, eps, qa.data());
++    xg_rms(y + ql, kw.data(), kvl, eps, row);
++    std::memcpy(row + kvl, y + ql + kvl, rot * 4);
++    xg_rope(row + kvl, rot / 2, static_cast<double>(pos_), w_->rope_inv_freq);
++    float* o = reinterpret_cast<float*>(a + ax);
++    std::memcpy(o, qa.data(), ql * 4);
++    for (size_t i = ql; i < k; ++i) o[i] = 0.0f;
++    act.sync(XCL_BO_SYNC_BO_TO_DEVICE, k * 4, ax);
++}
++
++void Core::xg_absorb(const Step& s, int layer) {
++    // attn_k_b [h][kvl][nope] and attn_v_b [h][vd][kvl] (Q4_0 widened exactly) transposed once to [h][nope][kvl] and
++    // [h][kvl][vd], the layouts both the decode step and the block route's GEMMs walk contiguously; the widened
++    // originals are dropped again, so the host holds one f32 copy of each
++    if (xg_kbt_.count(layer) && xg_vbt_.count(layer)) return;
++    const size_t nh = nh_sz(s, "heads"), nope = nh_sz(s, "nope"), vd = nh_sz(s, "v_dim"), kvl = nh_sz(s, "kv_lora");
++    std::vector<float> kbt(nh * nope * kvl), vbt(nh * kvl * vd);
++    {
++        const std::vector<float>& kb = xg_tensor(nh_str(s, "k_b"), layer, nh * kvl * nope);
++        const std::vector<float>& vb = xg_tensor(nh_str(s, "v_b"), layer, nh * vd * kvl);
++#pragma omp parallel for schedule(static)
++        for (long long hh = 0; hh < static_cast<long long>(nh); ++hh) {
++            const size_t h = static_cast<size_t>(hh);
++            for (size_t r = 0; r < kvl; ++r)
++                for (size_t i = 0; i < nope; ++i) kbt[(h * nope + i) * kvl + r] = kb[(h * kvl + r) * nope + i];
++            for (size_t j = 0; j < vd; ++j)
++                for (size_t r = 0; r < kvl; ++r) vbt[(h * kvl + r) * vd + j] = vb[(h * vd + j) * kvl + r];
++        }
++    }
++    for (const char* key : {"k_b", "v_b"}) {
++        std::string name = nh_str(s, key);
++        const size_t at = name.find("{l}");
++        if (at != std::string::npos) name.replace(at, 3, std::to_string(layer));
++        nh_w_.erase(name);
++    }
++    xg_kbt_[layer] = std::move(kbt);
++    xg_vbt_[layer] = std::move(vbt);
++}
++
++void Core::xg_mla(const Step& s, int layer) {
++    // the absorbed MLA attention for one token (DeepSeek-V2's MQA form; llama.cpp xing4-0.cpp): q [heads][nope |
++    // rope] from the q_b GEMV (f32 at a_y); per head: q_rope turned at pos_, q_lat = k_b[h] q_nope (kv_lora), the
++    // scores (q_lat . c_t + q_rope . r_t) * scale over the KV rows 0..pos_, softmax, ctx = sum_t p_t c_t, out =
++    // v_b[h] ctx (v_dim) -> the o GEMV's f32 x (a_x)
++    const size_t nh = nh_sz(s, "heads"), nope = nh_sz(s, "nope"), rot = nh_sz(s, "rope"), vd = nh_sz(s, "v_dim");
++    const size_t kvl = nh_sz(s, "kv_lora"), ay = nh_sz(s, "a_y"), ax = nh_sz(s, "a_x"), k = nh_sz(s, "k");
++    const double scale = nh_num(s, "scale");
++    const size_t qd = nope + rot, row = kvl + rot;
++    const LayerType& lt = *types_[layer];
++    if (lt.state_row != row * 4 || k < nh * vd) throw std::runtime_error("open_qwen36: xg_mla: the KV row geometry");
++    xg_absorb(s, layer);
++    const std::vector<float>& kbt = xg_kbt_.at(layer);   // attn_k_b as [h][nope][kvl]
++    const std::vector<float>& vbt = xg_vbt_.at(layer);   // attn_v_b as [h][kvl][vd]
++    xrt::bo& act = act_[layer];
++    read_back(act, nh * qd * 4, ay);
++    uint8_t* a = act.map<uint8_t*>();
++    const float* q = reinterpret_cast<const float*>(a + ay);
++    const float* kv = state_[layer].map<float*>();
++    const size_t L = static_cast<size_t>(pos_) + 1;
++    std::vector<float> out(nh * vd);
++#pragma omp parallel
++    {
++        std::vector<double> sc(L), lat(kvl), ctx(kvl);
++        std::vector<float> qr(rot);
++#pragma omp for schedule(static)
++        for (long long hh = 0; hh < static_cast<long long>(nh); ++hh) {
++            const size_t h = static_cast<size_t>(hh);
++            const float* qh = q + h * qd;
++            std::memcpy(qr.data(), qh + nope, rot * 4);
++            xg_rope(qr.data(), rot / 2, static_cast<double>(pos_), w_->rope_inv_freq);
++            // lat[r] = sum_i k_b[h][r][i] q[i], i ascending (the transposed copy, walked i-outer: the same sums)
++            const float* kbh = kbt.data() + h * nope * kvl;
++            std::fill(lat.begin(), lat.end(), 0.0);
++            for (size_t i = 0; i < nope; ++i)
++                for (size_t r = 0; r < kvl; ++r) lat[r] += static_cast<double>(kbh[i * kvl + r]) * qh[i];
++            double mx = -1e300;
++            for (size_t t = 0; t < L; ++t) {
++                const float* ct = kv + t * row;
++                double d = 0.0;
++                for (size_t r = 0; r < kvl; ++r) d += lat[r] * ct[r];
++                for (size_t i = 0; i < rot; ++i) d += static_cast<double>(qr[i]) * ct[kvl + i];
++                sc[t] = d * scale;
++                mx = std::max(mx, sc[t]);
++            }
++            double sum = 0.0;
++            for (size_t t = 0; t < L; ++t) sum += (sc[t] = std::exp(sc[t] - mx));
++            std::fill(ctx.begin(), ctx.end(), 0.0);
++            for (size_t t = 0; t < L; ++t) {
++                const float* ct = kv + t * row;
++                const double p = sc[t] / sum;
++                for (size_t r = 0; r < kvl; ++r) ctx[r] += p * ct[r];
++            }
++            // out[j] = sum_r v_b[h][j][r] ctx[r], r ascending (transposed, r-outer: the same sums)
++            const float* vbh = vbt.data() + h * kvl * vd;
++            std::vector<double> acc(vd, 0.0);
++            for (size_t r = 0; r < kvl; ++r)
++                for (size_t j = 0; j < vd; ++j) acc[j] += static_cast<double>(vbh[r * vd + j]) * ctx[r];
++            for (size_t j = 0; j < vd; ++j) out[h * vd + j] = static_cast<float>(acc[j]);
++        }
++    }
++    float* o = reinterpret_cast<float*>(a + ax);
++    std::memcpy(o, out.data(), nh * vd * 4);
++    for (size_t i = nh * vd; i < k; ++i) o[i] = 0.0f;
++    act.sync(XCL_BO_SYNC_BO_TO_DEVICE, k * 4, ax);
++}
++
++void Core::xg_final(const Step& s) {
++    // the streams' mean, then output_norm -> the head's bf16 input
++    const size_t hid = nh_sz(s, "hidden"), hc = nh_sz(s, "hc"), k = nh_sz(s, "k");
++    const std::vector<float>& w = nh_tensor(nh_str(s, "norm"), 0, hid);
++    const float* S = buffer("xres", 0).map<float*>();
++    std::vector<float> mean(hid);
++    for (size_t d = 0; d < hid; ++d) {
++        double a = 0.0;
++        for (size_t i = 0; i < hc; ++i) a += S[i * hid + d];
++        mean[d] = static_cast<float>(a / static_cast<double>(hc));
++    }
++    xrt::bo& hn = buffer(nh_str(s, "dst"), 0);
++    if (hn.size() < k * 2) throw std::runtime_error("open_qwen36: xg_final: the head input is smaller than K");
++    nh_rms_bf16(mean.data(), w.data(), hid, k, nh_num(s, "eps"), hn.map<uint16_t*>());
++    hn.sync(XCL_BO_SYNC_BO_TO_DEVICE, k * 2, 0);
++}
++
++
++// ============================================================================
++// Xing 4.0's block prefill (gemm_block kind xing; OPEN-FAMILY-XING "Block prefill", recipes/xing.py block_route).
++// The whole call's tokens go through a layer before the next. Per token the host does what the sequential
++// program's xg_* steps do, with the same sums in the same order (mHC pre / post, the q / kv norms, RoPE and the
++// KV row, the router); the projections are q4_0 GEMMs and the routed experts xmb dispatches, both reading the
++// layer pool IN PLACE (each GEMM's weight fills re-pointed at its step's pool offset, xmb's slot fills at the
++// routed experts); the absorbed MLA attention runs over the call as f32 GEMMs on the host (AVX2), writing nothing
++// but reading the KV rows the q / kv norm step wrote, the rows decode reads.
++// ============================================================================
++
++namespace {
++
++/// The shortest call xg_prefill runs on the block route; shorter ones step one token at a time (OFLM_OPEN_XG_BLOCK_MIN)
++constexpr size_t XG_BLOCK_MIN = 16;    // measured: 8 tokens 0.69 s stepped vs 1.33 s blocked, 16: 1.47 vs 1.41
++
++/// C[4][8 NV] = (or +=) A[4][K] B[K][8 NV]: one register tile, AVX2 FMA
++template <int NV>
++__attribute__((target("avx2,fma"))) inline void xg_tile(size_t K, const float* A, size_t lda, const float* B, size_t ldb,
++                                                       float* C, size_t ldc, bool first) {
++    __m256 c[4][NV];
++    for (int r = 0; r < 4; ++r)
++        for (int v = 0; v < NV; ++v) c[r][v] = first ? _mm256_setzero_ps() : _mm256_loadu_ps(C + r * ldc + 8 * v);
++    for (size_t k = 0; k < K; ++k) {
++        __m256 b[NV];
++        for (int v = 0; v < NV; ++v) b[v] = _mm256_loadu_ps(B + k * ldb + 8 * v);
++        for (int r = 0; r < 4; ++r) {
++            const __m256 a = _mm256_broadcast_ss(A + r * lda + k);
++            for (int v = 0; v < NV; ++v) c[r][v] = _mm256_fmadd_ps(a, b[v], c[r][v]);
++        }
++    }
++    for (int r = 0; r < 4; ++r)
++        for (int v = 0; v < NV; ++v) _mm256_storeu_ps(C + r * ldc + 8 * v, c[r][v]);
++}
++
++/// C[M][N] = (or +=) A[M][K] B[K][N], row-major with leading dimensions, M a multiple of 4 and N of 8; one thread.
++/// Blocked so that a [256][240] panel of B stays in L2 while every row of A passes it.
++__attribute__((target("avx2,fma"))) void xg_sgemm(size_t M, size_t N, size_t K, const float* A, size_t lda,
++                                                 const float* B, size_t ldb, float* C, size_t ldc, bool acc) {
++    if (M % 4 || N % 8 || K == 0) throw std::runtime_error("open_qwen36: xg_sgemm: M % 4, N % 8 or K == 0");
++    constexpr size_t KC = 256, NC = 240;
++    for (size_t j0 = 0; j0 < N; j0 += NC) {
++        const size_t j1 = std::min(N, j0 + NC);
++        for (size_t k0 = 0; k0 < K; k0 += KC) {
++            const size_t kb = std::min(KC, K - k0);
++            const bool first = !acc && k0 == 0;
++            const float* b0 = B + k0 * ldb;
++            for (size_t i = 0; i < M; i += 4) {
++                const float* a = A + i * lda + k0;
++                float* c = C + i * ldc;
++                size_t j = j0;
++                for (; j + 24 <= j1; j += 24) xg_tile<3>(kb, a, lda, b0 + j, ldb, c + j, ldc, first);
++                for (; j < j1; j += 8) xg_tile<1>(kb, a, lda, b0 + j, ldb, c + j, ldc, first);
++            }
++        }
++    }
++}
++
++/// dot(w, x_g) for G <= 4 vectors at once, each with Core::xg_pre's sum (eight double lanes, lane j over the i = j
++/// mod 8 terms in ascending i, combined pairwise): every token's sum is xg_pre's to the bit, and w streams from
++/// memory once for the G tokens instead of once each (hc_fn is 1.4 MB a sublayer, the router 0.9 MB)
++template <size_t G>
++__attribute__((target("avx2"))) inline void xg_dots(const float* w, const float* const* x, size_t n, double* out) {
++    double a8[G][8] = {};
++    size_t i = 0;
++    for (; i + 8 <= n; i += 8)
++        for (size_t g = 0; g < G; ++g)
++            for (size_t j = 0; j < 8; ++j) a8[g][j] += static_cast<double>(w[i + j]) * x[g][i + j];
++    for (size_t j = 0; i < n; ++i, ++j)
++        for (size_t g = 0; g < G; ++g) a8[g][j] += static_cast<double>(w[i]) * x[g][i];
++    for (size_t g = 0; g < G; ++g)
++        out[g] = ((a8[g][0] + a8[g][1]) + (a8[g][2] + a8[g][3])) + ((a8[g][4] + a8[g][5]) + (a8[g][6] + a8[g][7]));
++}
++
++__attribute__((target("avx2"))) inline void xg_dots_n(const float* w, const float* const* x, size_t G, size_t n, double* out) {
++    switch (G) {
++        case 4: xg_dots<4>(w, x, n, out); break;
++        case 3: xg_dots<3>(w, x, n, out); break;
++        case 2: xg_dots<2>(w, x, n, out); break;
++        default: xg_dots<1>(w, x, n, out); break;
++    }
++}
++
++/// xg_pre's mHC (Xing4_0HyperConnection) for G <= 4 tokens: S[g] = 4 x hid f32 streams; post[g][4], comb[g][16]
++/// (comb[i][j] at 4 i + j) and hn[g] = rms(sum_i pre_i S_i) * nw. The same sums in the same order as Core::xg_pre.
++__attribute__((target("avx2"))) void xg_mhc_rows(const float* const* S, size_t G, size_t hid, const float* fn,
++                                                const float* base, const float* sc, const float* nw, double eps,
++                                                double heps, double clamp, size_t iters, double* const* post,
++                                                double* const* comb, float* const* hn) {
++    constexpr size_t hc = 4, mix = 24;
++    const size_t n = hc * hid;
++    double r[4], m[4][mix];
++    for (size_t g = 0; g < G; ++g) {
++        double ss = 0.0;
++        for (size_t i = 0; i < n; ++i) ss += static_cast<double>(S[g][i]) * S[g][i];
++        r[g] = 1.0 / std::sqrt(ss / static_cast<double>(n) + eps);
++    }
++    for (size_t jj = 0; jj < mix; ++jj) {
++        double d[4];
++        xg_dots_n(fn + jj * n, S, G, n, d);
++        for (size_t g = 0; g < G; ++g) m[g][jj] = d[g] * r[g];
++    }
++    std::vector<float> h(hid);
++    for (size_t g = 0; g < G; ++g) {
++        double pre[4], cm[16];
++        for (size_t i = 0; i < hc; ++i) {
++            pre[i] = xg_sigmoid(m[g][i] * sc[0] + base[i]);
++            post[g][i] = 2.0 * xg_sigmoid(m[g][hc + i] * sc[1] + base[hc + i]);
++        }
++        for (size_t i = 0; i < hc; ++i) {
++            double mx = -1e300;
++            for (size_t j = 0; j < hc; ++j) {
++                double v = m[g][2 * hc + i * hc + j] * sc[2] + base[2 * hc + i * hc + j];
++                v = std::min(std::max(v, -clamp), clamp);
++                cm[i * hc + j] = v;
++                mx = std::max(mx, v);
++            }
++            for (size_t j = 0; j < hc; ++j) cm[i * hc + j] = std::exp(cm[i * hc + j] - mx);
++        }
++        for (size_t it = 0; it < iters; ++it) {
++            for (size_t i = 0; i < hc; ++i) {
++                double t = 0.0;
++                for (size_t j = 0; j < hc; ++j) t += cm[i * hc + j];
++                for (size_t j = 0; j < hc; ++j) cm[i * hc + j] /= t + heps;
++            }
++            for (size_t j = 0; j < hc; ++j) {
++                double t = 0.0;
++                for (size_t i = 0; i < hc; ++i) t += cm[i * hc + j];
++                for (size_t i = 0; i < hc; ++i) cm[i * hc + j] /= t + heps;
++            }
++        }
++        std::memcpy(comb[g], cm, sizeof cm);
++        for (size_t d = 0; d < hid; ++d) {
++            double a = 0.0;
++            for (size_t i = 0; i < hc; ++i) a += pre[i] * S[g][i * hid + d];
++            h[d] = static_cast<float>(a);
++        }
++        xg_rms(h.data(), nw, hid, eps, hn[g]);
++    }
++}
++
++/// xg_pre's router for G <= 4 tokens: the top k of sigmoid(Wr hn) + bias, weights the unbiased sigmoids
++/// renormalised x scale (the same sums and the same stable sort as Core::xg_pre)
++__attribute__((target("avx2"))) void xg_route_rows(const float* const* hn, size_t G, size_t hid, const float* wr,
++                                                  const float* bias, size_t E, size_t K, double scale,
++                                                  uint32_t* const* idx, float* const* wv) {
++    std::vector<double> sg(4 * E), choice(4 * E);
++    for (size_t e = 0; e < E; ++e) {
++        double d[4];
++        xg_dots_n(wr + e * hid, hn, G, hid, d);
++        for (size_t g = 0; g < G; ++g) {
++            sg[g * E + e] = xg_sigmoid(d[g]);
++            choice[g * E + e] = sg[g * E + e] + bias[e];
++        }
++    }
++    std::vector<uint32_t> order(E);
++    for (size_t g = 0; g < G; ++g) {
++        const double* sgg = sg.data() + g * E;
++        const double* ch = choice.data() + g * E;
++        for (size_t e = 0; e < E; ++e) order[e] = static_cast<uint32_t>(e);
++        std::stable_sort(order.begin(), order.end(), [&](uint32_t x, uint32_t y) { return ch[x] > ch[y]; });
++        double sum = 0.0;
++        for (size_t j = 0; j < K; ++j) sum += sgg[order[j]];
++        for (size_t j = 0; j < K; ++j) {
++            idx[g][j] = order[j];
++            wv[g][j] = static_cast<float>(sgg[order[j]] / (sum + 1e-20) * scale);
++        }
++    }
++}
++
++/// xg_post for one token: S_i <- post_i y + sum_j comb_ij S_j
++void xg_post_row(float* S, const float* y, size_t hid, const double* post, const double* comb) {
++    for (size_t d = 0; d < hid; ++d) {
++        double old[4], nw[4];
++        for (size_t j = 0; j < 4; ++j) old[j] = S[j * hid + d];
++        for (size_t i = 0; i < 4; ++i) {
++            double a = post[i] * y[d];
++            for (size_t j = 0; j < 4; ++j) a += comb[i * 4 + j] * old[j];
++            nw[i] = a;
++        }
++        for (size_t i = 0; i < 4; ++i) S[i * hid + d] = static_cast<float>(nw[i]);
++    }
++}
++
++/// h [n][ff] = silu(gate) * up from a GEMM's [n][rows] gate | up rows, band-interleaved as the pool lies (64 gate
++/// rows, then the same band's 64 up rows), the slice starting at row `row0`
++void xg_swiglu(const float* y, size_t rows, size_t row0, size_t n, size_t ff, float* h) {
++#pragma omp parallel for schedule(static)
++    for (long long tt = 0; tt < static_cast<long long>(n); ++tt) {
++        const size_t t = static_cast<size_t>(tt);
++        const float* yt = y + t * rows + row0;
++        float* ht = h + t * ff;
++        for (size_t b = 0; b < ff / 64; ++b)
++            for (size_t r = 0; r < 64; ++r) {
++                const double g = yt[b * 128 + r], u = yt[b * 128 + 64 + r];
++                ht[b * 64 + r] = static_cast<float>(g / (1.0 + std::exp(-g)) * u);
++            }
++    }
++}
++}  // namespace
++
++void Core::xg_gemm(int l, size_t si, size_t rep, const float* x, size_t n, size_t K, float* y) {
++    const GemmBlockProgram& gb = types_[l]->gemm_block;
++    const Step& s = gb.program.at(si);
++    const size_t T = gemm_block_t_, rows = gb.xg_rows.at(si), N = (rows + 255) / 256 * 256;
++    if (rep >= gb.xg_count.at(si)) throw std::runtime_error("open_qwen36: xg_gemm: dispatch past the step's count");
++    Kern& k = kerns_.at(s.kernel);
++    // the weight: every fill on arg 0 re-pointed at the step's pool offset (compiled from 0)
++    auto& fills = xg_wfill_[s.kernel];
++    if (fills.empty()) {
++        const std::vector<uint32_t>& w = k.words;
++        for (size_t i = 4; i < w.size(); i += stream_patch::op_len(w[i]))
++            if (w[i] == 0x81 && i + 11 < w.size() && w[i + 8] == 0) fills.push_back({i + 10, w[i + 10]});
++        if (fills.empty()) throw std::runtime_error("open_qwen36: xg_gemm: " + s.kernel + " has no weight fills");
++    }
++    const uint64_t base = gb.xg_off.at(si) + rep * gb.xg_stride.at(si);
++    const uint64_t wbytes = N / 64 * (K / 128) * w_->chunk_bytes;
++    if (base + wbytes > pools_[l].size())
++        throw std::runtime_error("open_qwen36: xg_gemm: " + gb.xg_role[si] + " reads past layer " + std::to_string(l) +
++                                 "'s pool");
++    auto cur = xg_wbase_.find(s.kernel);
++    if (cur == xg_wbase_.end() || cur->second != base) {
++        auto tp = std::chrono::steady_clock::now();
++        uint32_t* iw = k.iw();
++        for (const auto& [word, off] : fills) {
++            const uint64_t v = base + off;
++            if (v >> 32) throw std::runtime_error("open_qwen36: xg_gemm: a fill past a 32-bit offset");
++            iw[word] = static_cast<uint32_t>(v);
++        }
++        k.instr->sync(XCL_BO_SYNC_BO_TO_DEVICE);
++        xg_wbase_[s.kernel] = base;
++        timing_.patch_ms += ms_since(tp);
++    }
++    // two x / y pairs (the globals and a "#1" twin each): chunk c + 1 is tiled while chunk c runs, and chunk c's
++    // y is untiled while chunk c + 1 runs -- one dispatch of the kernel in flight at a time (R-0008)
++    const std::string xa[2] = {s.args[1], s.args[1] + "#1"}, ya[2] = {s.args[2], s.args[2] + "#1"};
++    for (const std::string* p : {&xa[1], &ya[1]})
++        if (!globals_.count(*p)) globals_[*p] = alloc(w_->globals.at(p->substr(0, p->size() - 2)));
++    if (buffer(xa[0], 0).size() < K * T * 2 || buffer(ya[0], 0).size() < N * T * 4)
++        throw std::runtime_error("open_qwen36: xg_gemm " + s.kernel + ": the x / y globals are smaller than the GEMM");
++    std::vector<float> xs(T * K), yt(T * rows);
++    const size_t nch = (n + T - 1) / T;
++    auto stage = [&](size_t c, int b) {
++        auto t0 = std::chrono::steady_clock::now();
++        const size_t c0 = c * T, tr = std::min(T, n - c0);
++        std::memcpy(xs.data(), x + c0 * K, tr * K * 4);
++        std::fill(xs.begin() + static_cast<long>(tr * K), xs.end(), 0.0f);
++        xrt::bo& xb = buffer(xa[b], 0);
++        host::tile_x(xs.data(), T, K, xb.map<uint16_t*>());
++        xb.sync(XCL_BO_SYNC_BO_TO_DEVICE, K * T * 2, 0);
++        timing_.gemm_tile_ms += ms_since(t0);
++    };
++    auto finish = [&](size_t c, int b) {
++        auto t1 = std::chrono::steady_clock::now();
++        const size_t c0 = c * T, tr = std::min(T, n - c0);
++        xrt::bo& yb = buffer(ya[b], 0);
++        read_back(yb, rows * T * 4, 0);
++        host::transpose(yb.map<const float*>(), rows, T, yt.data());     // [rows, T] -> [T, rows]
++        std::memcpy(y + c0 * rows, yt.data(), tr * rows * 4);
++        timing_.gemm_tr_ms += ms_since(t1);
++    };
++    stage(0, 0);
++    Inflight f = start_run(k, {s.args[0], xa[0], ya[0]}, l);
++    for (size_t c = 0; c < nch; ++c) {
++        const int b = static_cast<int>(c & 1);
++        if (c + 1 < nch) stage(c + 1, b ^ 1);
++        timing_.part0_ms += wait_run(f).first;
++        if (c + 1 < nch) f = start_run(k, {s.args[0], xa[b ^ 1], ya[b ^ 1]}, l);
++        finish(c, b);
++    }
++}
++
++void Core::xg_experts(int l, const float* xm, const uint32_t* idx, const float* w, size_t n, float* m) {
++    const GemmBlockProgram& gb = types_[l]->gemm_block;
++    const size_t hid = w_->hidden, E = gb.xg_experts, K = gb.xg_topk, NT = gb.xg_nt;
++    if (NT != 8) throw std::runtime_error("open_qwen36: xg_experts: xmb is built for 8 token lanes");
++    auto tp = std::chrono::steady_clock::now();
++    std::vector<std::vector<std::pair<int, float>>> owed(E);   // per expert: its (token, weight) pairs
++    for (size_t t = 0; t < n; ++t)
++        for (size_t s = 0; s < K; ++s) {
++            const uint32_t e = idx[t * K + s];
++            if (e >= E) throw std::runtime_error("open_qwen36: xg_experts: expert " + std::to_string(e));
++            owed[e].push_back({static_cast<int>(t), w[t * K + s]});
++        }
++    std::vector<std::pair<uint32_t, size_t>> visits;             // (expert, first token of its NT)
++    for (size_t e = 0; e < E; ++e)
++        for (size_t off = 0; off < owed[e].size(); off += NT) visits.push_back({static_cast<uint32_t>(e), off});
++    if (visits.empty()) return;
++    // the passes: the shortest stream that holds the visits still owed, else the longest
++    struct Pass { size_t first, nv, slots; const std::string* kname; };
++    std::vector<Pass> passes;
++    for (size_t done = 0; done < visits.size();) {
++        const size_t left = visits.size() - done;
++        size_t slots = 0;
++        const std::string* kname = nullptr;
++        for (const auto& [sl, kn] : gb.xg_batch) {
++            slots = sl;
++            kname = &kn;
++            if (sl >= left) break;
++        }
++        passes.push_back({done, std::min(left, slots), slots, kname});
++        done += passes.back().nv;
++    }
++    // two x / y pairs (the globals and a "#1" twin): pass p + 1's x is gathered while pass p runs, pass p's y is
++    // scattered while pass p + 1 runs; a stream's fills are patched only once the run before it has finished
++    const std::vector<std::string>& args = gb.xg_batch_args;
++    const std::string xa[2] = {args[1], args[1] + "#1"}, ya[2] = {args[3], args[3] + "#1"};
++    for (const std::string* p : {&xa[1], &ya[1]})
++        if (!globals_.count(*p)) globals_[*p] = alloc(w_->globals.at(p->substr(0, p->size() - 2)));
++    const size_t smax = gb.xg_batch.rbegin()->first;
++    if (buffer(xa[0], 0).size() < smax * hid * NT * 2 || buffer(ya[0], 0).size() < smax * hid * NT * 4)
++        throw std::runtime_error("open_qwen36: xg_experts: the xmb x / y globals are too small");
++    std::vector<std::vector<std::pair<size_t, float>>> per_token[2] = {std::vector<std::vector<std::pair<size_t, float>>>(n),
++                                                                      std::vector<std::vector<std::pair<size_t, float>>>(n)};
++    const uint64_t pe = gb.xg_pool_exp, ups = gb.xg_ups, pd = gb.xg_pool_down, dns = gb.xg_dns;
++    auto gather = [&](const Pass& ps, int b) {
++        auto t0 = std::chrono::steady_clock::now();
++        for (auto& v : per_token[b]) v.clear();
++        for (size_t i = 0; i < ps.nv; ++i) {
++            const auto& [e, off] = visits[ps.first + i];
++            for (size_t j = 0; j < std::min(NT, owed[e].size() - off); ++j)
++                per_token[b][owed[e][off + j].first].push_back({i * NT + j, owed[e][off + j].second});
++        }
++        // x[slot] as the kernel's A tiles: [hid / 8][NT tokens][8 k] bf16 (designs/xing_batch/xmb.py, mbl's law);
++        // a visit's unused columns keep stale activations (the mmul's token lanes are independent: run-blk probe)
++        xrt::bo& xb = buffer(xa[b], 0);
++        uint16_t* xh = xb.map<uint16_t*>();
++#pragma omp parallel for schedule(static)
++        for (long long ii = 0; ii < static_cast<long long>(ps.nv); ++ii) {
++            const size_t i = static_cast<size_t>(ii);
++            const auto& [e, off] = visits[ps.first + i];
++            uint16_t* xs = xh + i * hid * NT;
++            for (size_t j = 0; j < std::min(NT, owed[e].size() - off); ++j) {
++                const float* row = xm + owed[e][off + j].first * hid;
++                for (size_t kb = 0; kb < hid / 8; ++kb)
++                    for (size_t kl = 0; kl < 8; ++kl) xs[(kb * NT + j) * 8 + kl] = f32_to_bf16(row[kb * 8 + kl]);
++            }
++        }
++        xb.sync(XCL_BO_SYNC_BO_TO_DEVICE, ps.nv * hid * NT * 2, 0);
++        timing_.moe_prep_ms += ms_since(t0);
++    };
++    auto patch = [&](const Pass& ps) -> Kern& {
++        auto t1 = std::chrono::steady_clock::now();
++        Kern& mk = kerns_.at(*ps.kname);
++        if (mk.moe2.empty()) {
++            // `xgbatch`: slot s's gate | up fills compiled at pe + s ups (+ intra), its down at pd + s dns
++            const std::vector<uint32_t>& wd = mk.words;
++            for (size_t i = 4; i < wd.size(); i += stream_patch::op_len(wd[i])) {
++                if (wd[i] != 0x81 || i + 11 >= wd.size() || wd[i + 8] != 0) continue;
++                const uint64_t off = wd[i + 10];
++                if (off >= pd) mk.moe2.push_back({i + 10, static_cast<size_t>((off - pd) / dns) | 0x100, 0, 0, (off - pd) % dns});
++                else if (off >= pe) mk.moe2.push_back({i + 10, static_cast<size_t>((off - pe) / ups), 0, 0, (off - pe) % ups});
++                else throw std::runtime_error("open_qwen36: xgbatch: " + *ps.kname + " has a fill before the experts");
++            }
++            for (const auto& p : mk.moe2) mk.slots = std::max(mk.slots, static_cast<size_t>((p.slot & 0xff) + 1));
++            if (mk.slots != ps.slots)
++                throw std::runtime_error("open_qwen36: xgbatch: " + *ps.kname + " carries " + std::to_string(mk.slots) +
++                                         " slots, the manifest says " + std::to_string(ps.slots));
++            log("xgbatch " + *ps.kname + ": " + std::to_string(mk.moe2.size()) + " expert fills over " +
++                std::to_string(mk.slots) + " slots");
++        }
++        std::vector<uint32_t> ex(ps.slots, 0);     // unused slots stream expert 0: a valid read, ignored
++        for (size_t i = 0; i < ps.nv; ++i) ex[i] = visits[ps.first + i].first;
++        uint32_t* iw = mk.iw();
++        for (const auto& p : mk.moe2) {
++            const uint64_t e = ex[p.slot & 0xff];
++            iw[p.word] = static_cast<uint32_t>((p.slot & 0x100) == 0 ? pe + e * ups + p.intra : pd + e * dns + p.intra);
++        }
++        mk.instr->sync(XCL_BO_SYNC_BO_TO_DEVICE);
++        timing_.moe_patch_ms += ms_since(t1);
++        return mk;
++    };
++    auto scatter = [&](const Pass& ps, int b) {
++        auto t2 = std::chrono::steady_clock::now();
++        xrt::bo& yb = buffer(ya[b], 0);
++        read_back(yb, ps.nv * hid * NT * 4, 0);
++        const float* yh = yb.map<float*>();
++        // y[slot]: per slot [rbg][half][row r][2 groups][2 parities][8 t][8 j] f32, a 64-row band b = 4 rbg + r
++        // holding row 64 b + 16 (2 half + group) + 2 j + parity (designs/lfm2moe_batch/layout.py y_from_dev);
++        // every token adds its experts in ascending expert order, whichever passes they fall in
++#pragma omp parallel for schedule(static)
++        for (long long tt = 0; tt < static_cast<long long>(n); ++tt) {
++            float* o = m + tt * hid;
++            for (const auto& [col, wt] : per_token[b][static_cast<size_t>(tt)]) {
++                const size_t ct = col % NT;
++                const float* sb = yh + (col / NT) * hid * NT;
++                for (size_t band = 0; band < hid / 64; ++band) {
++                    const float* el = sb + ((band / 4) * 8 + (band % 4)) * 256 + ct * 8;
++                    for (size_t half = 0; half < 2; ++half)
++                        for (size_t gg = 0; gg < 2; ++gg) {
++                            const float* even = el + half * 4 * 256 + (gg * 2) * 64;
++                            const float* odd = even + 64;
++                            float* d = o + band * 64 + (2 * half + gg) * 16;
++                            for (size_t jj = 0; jj < 8; ++jj) {
++                                d[2 * jj] += wt * even[jj];
++                                d[2 * jj + 1] += wt * odd[jj];
++                            }
++                        }
++                }
++            }
++        }
++        timing_.moe_read_ms += ms_since(t2);
++    };
++    gather(passes[0], 0);
++    Inflight f = start_run(patch(passes[0]), {args[0], xa[0], args[2], ya[0]}, l);
++    for (size_t p = 0; p < passes.size(); ++p) {
++        const int b = static_cast<int>(p & 1);
++        if (p + 1 < passes.size()) gather(passes[p + 1], b ^ 1);
++        timing_.moe_run_ms += wait_run(f).first;
++        if (p + 1 < passes.size()) f = start_run(patch(passes[p + 1]), {args[0], xa[b ^ 1], args[2], ya[b ^ 1]}, l);
++        scatter(passes[p], b);
++    }
++    timing_.route_ms += ms_since(tp);
++}
++
++void Core::xg_attention(int l, const Step& s, const float* q, size_t n, size_t pos0, float* ao) {
++    // xg_mla's attention for n tokens at pos0.. (their KV rows already written), in f32 as GEMMs, in either of two
++    // exact rearrangements of the same products:
++    //   absorbed  (xg_mla's form): q_lat = k_b[h] q_nope per query; the scores (q_lat . c_t + q_rope . r_t) over the
++    //             576-wide rows every head shares; ctx = sum_t p_t c_t (512 wide); out = v_b[h] ctx
++    //   expanded  (HF's form): every row's K_nope[h] = k_b[h]^T c_t and V[h] = v_b[h] c_t once for the call; the
++    //             scores q_nope . K_nope + q_rope . r_t (192 wide), out = sum_t p_t V[h]_t (128 wide)
++    // Per head and row, absorbed costs 576 + 512 multiply-adds a (query, row) pair and expanded 192 + 128, while the
++    // absorption is paid per query and the expansion per row: from position 0 expanded is ~2-3x fewer; a short
++    // continuation of a long context is cheaper absorbed. OFLM_OPEN_XG_ATTN=absorbed|expanded forces one.
++    const size_t nh = nh_sz(s, "heads"), nope = nh_sz(s, "nope"), rot = nh_sz(s, "rope"), vd = nh_sz(s, "v_dim");
++    const size_t kvl = nh_sz(s, "kv_lora");
++    const float scale = static_cast<float>(nh_num(s, "scale"));
++    const size_t qd = nope + rot, row = kvl + rot;
++    if (kvl % 8 || vd % 8 || nope % 8 || rot % 8 || rot / 2 > w_->rope_inv_freq.size() || types_[l]->state_row != row * 4)
++        throw std::runtime_error("open_qwen36: xg_attention: the MLA geometry");
++    auto ta = std::chrono::steady_clock::now();
++    xg_absorb(s, l);
++    const std::vector<float>& kbt = xg_kbt_.at(l);       // [h][nope][kvl]
++    const std::vector<float>& vbt = xg_vbt_.at(l);       // [h][kvl][vd]
++    const size_t n4 = (n + 3) / 4 * 4, L = pos0 + n, L4 = (L + 3) / 4 * 4, L8 = (L + 7) / 8 * 8;
++    const float* C = state_[l].map<float*>();
++    // the scratch is kept across layers and calls (grow-only): fresh 50-MB allocations page-faulted every layer.
++    // Padding (rows n..n4, columns L..L8) never reaches a real output: the softmax masks the columns past each
++    // query's rows and the padded rows' outputs are dropped
++    auto grow = [](std::vector<float>& v, size_t sz) { if (v.size() < sz) v.resize(sz); return v.data(); };
++    // K^T: the rows' 576 values as [row][L8]
++    float* CT = grow(xg_ct_, row * L8);
++    {
++        constexpr size_t TB = 64;                                  // 64 x 64 tiles: both sides walk cache lines
++        const size_t nr = (row + TB - 1) / TB, nt = (L + TB - 1) / TB;
++#pragma omp parallel for schedule(static)
++        for (long long bb = 0; bb < static_cast<long long>(nr * nt); ++bb) {
++            const size_t r0 = static_cast<size_t>(bb) % nr * TB, t0 = static_cast<size_t>(bb) / nr * TB;
++            const size_t r1 = std::min(row, r0 + TB), t1 = std::min(L, t0 + TB);
++            for (size_t t = t0; t < t1; ++t)
++                for (size_t r = r0; r < r1; ++r) CT[r * L8 + t] = C[t * row + r];
++        }
++    }
++    // the queries with their rope halves turned: [n4][nh][qd]
++    float* qp = grow(xg_qp_, n4 * nh * qd);
++    std::memcpy(qp, q, n * nh * qd * 4);
++#pragma omp parallel for schedule(static)
++    for (long long tt = 0; tt < static_cast<long long>(n); ++tt) {
++        const size_t t = static_cast<size_t>(tt);
++        for (size_t h = 0; h < nh; ++h) xg_rope(qp + (t * nh + h) * qd + nope, rot / 2, static_cast<double>(pos0 + t), w_->rope_inv_freq);
++    }
++    const double sumL = static_cast<double>(n) * static_cast<double>(pos0) + 0.5 * static_cast<double>(n) * (n + 1.0);
++    const double absorbed_mac = static_cast<double>(n) * (nope * kvl + kvl * vd) + sumL * (row + kvl);
++    const double expanded_mac = static_cast<double>(L) * (nope * kvl + kvl * vd) + sumL * (qd + vd);
++    static const std::string mode = [] { const char* e = std::getenv("OFLM_OPEN_XG_ATTN"); return std::string(e ? e : "auto"); }();
++    const bool expanded = mode == "expanded" || (mode != "absorbed" && expanded_mac < absorbed_mac);
++    float* op = grow(xg_op_, n4 * nh * vd);
++    xg_prof_[0] += ms_since(ta);
++    auto tq = std::chrono::steady_clock::now();
++    // one row block's softmax: P [rows][Lg8] of scores -> probabilities (unnormalised, inv = 1 / sum), causal
++    auto softmax = [&](float* P, size_t rows, size_t Lg8, const std::function<size_t(size_t)>& valid, float* inv) {
++        for (size_t rr = 0; rr < rows; ++rr) {
++            const size_t Lt = valid(rr);
++            float* p = P + rr * Lg8;
++            if (Lt == 0) { std::fill(p, p + Lg8, 0.0f); inv[rr] = 0.0f; continue; }   // a padding row
++            float mx = -std::numeric_limits<float>::infinity();
++            for (size_t j = 0; j < Lt; ++j) mx = std::max(mx, p[j] * scale);
++            double sum = 0.0;
++            for (size_t j = 0; j < Lt; ++j) {
++                p[j] = std::exp(p[j] * scale - mx);
++                sum += p[j];
++            }
++            for (size_t j = Lt; j < Lg8; ++j) p[j] = 0.0f;
++            inv[rr] = static_cast<float>(1.0 / sum);
++        }
++    };
++    if (!expanded) {
++        // Q' [n4][nh][row] = [q_lat | q_rope]
++        float* Q = grow(xg_q_, n4 * nh * row);
++#pragma omp parallel for schedule(static)
++        for (long long hh = 0; hh < static_cast<long long>(nh); ++hh) {
++            const size_t h = static_cast<size_t>(hh);
++            xg_sgemm(n4, kvl, nope, qp + h * qd, nh * qd, kbt.data() + h * nope * kvl, kvl, Q + h * row, nh * row, false);
++        }
++#pragma omp parallel for schedule(static)
++        for (long long tt = 0; tt < static_cast<long long>(n); ++tt)
++            for (size_t h = 0; h < nh; ++h)
++                std::memcpy(Q + (static_cast<size_t>(tt) * nh + h) * row + kvl, qp + (static_cast<size_t>(tt) * nh + h) * qd + nope, rot * 4);
++        xg_prof_[1] += ms_since(tq);
++        auto ts = std::chrono::steady_clock::now();
++        // the scores, softmax and ctx a group of G tokens (G * nh query rows) at a time
++        constexpr size_t G = 4;
++        float* ctx = grow(xg_ctx_, n4 * nh * kvl);
++        const size_t ngroups = (n + G - 1) / G;
++#pragma omp parallel
++        {
++            static thread_local std::vector<float> P;            // per OpenMP thread, grow-only
++            if (P.size() < G * nh * L8) P.resize(G * nh * L8);
++            std::vector<float> inv(G * nh);
++#pragma omp for schedule(dynamic, 1)
++            for (long long gg = 0; gg < static_cast<long long>(ngroups); ++gg) {
++                const size_t t0 = static_cast<size_t>(gg) * G, t1 = std::min(n, t0 + G), R = (t1 - t0) * nh;
++                const size_t Lg = pos0 + t1, Lg8 = (Lg + 7) / 8 * 8;
++                xg_sgemm(R, Lg8, row, Q + t0 * nh * row, row, CT, L8, P.data(), Lg8, false);
++                softmax(P.data(), R, Lg8, [&](size_t rr) { return pos0 + t0 + rr / nh + 1; }, inv.data());
++                float* cg = ctx + t0 * nh * kvl;
++                xg_sgemm(R, kvl, Lg, P.data(), Lg8, C, row, cg, kvl, false);
++                for (size_t rr = 0; rr < R; ++rr)
++                    for (size_t r = 0; r < kvl; ++r) cg[rr * kvl + r] *= inv[rr];
++            }
++        }
++        xg_prof_[2] += ms_since(ts);
++        auto to = std::chrono::steady_clock::now();
++        // out[t][h vd + j] = v_b[h] ctx[t][h]
++#pragma omp parallel for schedule(static)
++        for (long long hh = 0; hh < static_cast<long long>(nh); ++hh) {
++            const size_t h = static_cast<size_t>(hh);
++            xg_sgemm(n4, vd, kvl, ctx + h * kvl, nh * kvl, vbt.data() + h * kvl * vd, vd, op + h * vd, nh * vd, false);
++        }
++        xg_prof_[3] += ms_since(to);
++    } else {
++        // K_nope^T [h][nope][L8] = k_b[h]^T C_lat^T and V [h][L4][vd] = C_lat v_b[h]^T, every row of the call once
++        float* KT = grow(xg_q_, nh * nope * L8);
++        float* V = grow(xg_ctx_, nh * L4 * vd);
++        const float* Cl = C;                                       // C_lat rows [L4][row] (the latent at 0)
++        if (L4 * row * 4 > state_[l].size()) {                     // the padded rows past the cache's capacity
++            float* cp = grow(xg_cl_, L4 * row);
++            std::memcpy(cp, C, L * row * 4);
++            Cl = cp;
++        }
++#pragma omp parallel for schedule(dynamic, 1)
++        for (long long jj = 0; jj < static_cast<long long>(2 * nh); ++jj) {
++            const size_t h = static_cast<size_t>(jj) / 2;
++            if (jj % 2 == 0)
++                xg_sgemm(nope, L8, kvl, kbt.data() + h * nope * kvl, kvl, CT, L8, KT + h * nope * L8, L8, false);
++            else
++                xg_sgemm(L4, vd, kvl, Cl, row, vbt.data() + h * kvl * vd, vd, V + h * L4 * vd, vd, false);
++        }
++        xg_prof_[1] += ms_since(tq);
++        auto ts = std::chrono::steady_clock::now();
++        // per (head, block of TG queries): S = q_nope K_nope^T + q_rope r^T, softmax, out = P V
++        constexpr size_t TG = 64;
++        const size_t nb = (n4 + TG - 1) / TG;
++#pragma omp parallel
++        {
++            static thread_local std::vector<float> P;
++            if (P.size() < TG * L8) P.resize(TG * L8);
++            std::vector<float> inv(TG);
++#pragma omp for schedule(dynamic, 1)
++            for (long long jj = 0; jj < static_cast<long long>(nh * nb); ++jj) {
++                const size_t h = static_cast<size_t>(jj) % nh, b = static_cast<size_t>(jj) / nh;
++                const size_t t0 = b * TG, t1 = std::min(n4, t0 + TG), R = t1 - t0;
++                const size_t Lg = std::min(L, pos0 + t1), Lg8 = (Lg + 7) / 8 * 8;
++                const float* qh = qp + (t0 * nh + h) * qd;
++                xg_sgemm(R, Lg8, nope, qh, nh * qd, KT + h * nope * L8, L8, P.data(), Lg8, false);
++                xg_sgemm(R, Lg8, rot, qh + nope, nh * qd, CT + kvl * L8, L8, P.data(), Lg8, true);
++                softmax(P.data(), R, Lg8, [&](size_t rr) { return t0 + rr < n ? pos0 + t0 + rr + 1 : 0; }, inv.data());
++                float* oh = op + t0 * nh * vd + h * vd;
++                xg_sgemm(R, vd, Lg, P.data(), Lg8, V + h * L4 * vd, vd, oh, nh * vd, false);
++                for (size_t rr = 0; rr < R; ++rr)
++                    for (size_t j = 0; j < vd; ++j) oh[rr * nh * vd + j] *= inv[rr];
++            }
++        }
++        xg_prof_[2] += ms_since(ts);
++    }
++    std::memcpy(ao, op, n * nh * vd * 4);
++    timing_.attn_ms += ms_since(ta);
++}
++
++void Core::xg_tail_logits(const float* streams) {
++    auto t1 = std::chrono::steady_clock::now();
++    xrt::bo& xr = buffer("xres", 0);
++    const size_t bytes = 4 * w_->hidden * 4;
++    if (xr.size() < bytes) throw std::runtime_error("open_qwen36: xg_tail_logits: xres holds fewer than 4 streams");
++    std::memcpy(xr.map<uint8_t*>(), streams, bytes);
++    for (const Step& s : w_->tail) {
++        if (s.op != "run") host_step(s, 0);       // xg_final
++        else run(kerns_.at(s.kernel), s.args, 0);
++    }
++    xrt::bo& lg = buffer("logits", 0);
++    read_back(lg, w_->vocab * 4, 0);
++    std::memcpy(logits_host_.data(), lg.map<uint8_t*>(), w_->vocab * 4);
++    softcap_logits();
++    timing_.lmhead_ms += ms_since(t1);
++}
++
++void Core::xg_prefill(const int* ids, size_t n, bool want_logits) {
++    apply_thread_budget();
++    if (!weights_loaded_) throw std::runtime_error("open_qwen36: xg_prefill before load_weights");
++    if (n == 0) return;
++    const size_t pos0 = static_cast<size_t>(pos_);
++    if (pos0 + n > cfg_.max_ctx)
++        throw std::runtime_error("open_qwen36: a prefill of " + std::to_string(n) + " at position " + std::to_string(pos0) +
++                                 " is past the context capacity of " + std::to_string(cfg_.max_ctx));
++    for (size_t t = 0; t < n; ++t)
++        if (ids[t] < 0 || static_cast<size_t>(ids[t]) >= w_->vocab) throw std::runtime_error("open_qwen36: token id out of range");
++    // A call costs its full-width GEMMs and a context change into xmb and back a layer however few tokens it holds,
++    // so a short prompt -- or a short continuation, as prompt reuse hands the bridge -- runs one token at a time on
++    // the sequential program (the same KV rows). The crossover is measured (.plans/xing.md, run-blk/crossover);
++    // OFLM_OPEN_XG_BLOCK_MIN overrides it (1: always the block route).
++    static const size_t min_block = [] {
++        const char* e = std::getenv("OFLM_OPEN_XG_BLOCK_MIN");
++        return e ? static_cast<size_t>(std::strtoul(e, nullptr, 10)) : static_cast<size_t>(XG_BLOCK_MIN);
++    }();
++    if (n < min_block) {
++        std::vector<std::vector<float>> all;
++        for (size_t t = 0; t < n; ++t) {
++            step(ids[t], (want_logits && t + 1 == n) || block_logits_all_);
++            if (block_logits_all_) all.push_back(logits_host_);
++        }
++        block_logits_ = std::move(all);
++        return;
++    }
++    auto t0 = std::chrono::steady_clock::now();
++    timing_ = StepTiming{};
++    const size_t hid = w_->hidden, hc = 4, sw = hc * hid;
++    std::vector<float> S(n * sw);                                // every token's four streams
++    for (size_t t = 0; t < n; ++t) {
++        float* st = S.data() + t * sw;
++        embedding_row(static_cast<size_t>(ids[t]), st);
++        for (size_t i = 1; i < hc; ++i) std::memcpy(st + i * hid, st, hid * 4);
++    }
++    std::vector<double> post(n * 4), comb(n * 16);
++    std::vector<float> hn(n * hid), y, qa, q, ao, o(n * hid), mo(n * hid), hbuf;
++    std::vector<uint32_t> idx;
++    std::vector<float> wts;
++    for (int l = 0; l < nl_; ++l) {
++        const LayerType& lt = *types_[l];
++        const GemmBlockProgram& gb = lt.gemm_block;
++        const Step *pa = nullptr, *pq = nullptr, *pm = nullptr, *pf = nullptr;   // the sequential program's host steps
++        for (const Step& s : lt.program) {
++            if (s.op == "xg_pre") (nh_str(s, "mode") == "x" ? pa : pf) = &s;
++            else if (s.op == "xg_qnorm") pq = &s;
++            else if (s.op == "xg_mla") pm = &s;
++        }
++        if (!pa || !pq || !pm || !pf)
++            throw std::runtime_error("open_qwen36: xg_prefill: layer " + std::to_string(l) + "'s program lacks an xg_* step");
++        auto role = [&](const char* r) -> size_t {
++            for (size_t i = 0; i < gb.xg_role.size(); ++i)
++                if (gb.xg_role[i] == r) return i;
++            throw std::runtime_error(std::string("open_qwen36: xg_prefill: no ") + r + " step on layer " + std::to_string(l));
++        };
++        // mHC pre (+ the sublayer's norm) for every token, the sublayer's post / comb kept per token
++        auto mhc = [&](const Step& s) {
++            auto tp = std::chrono::steady_clock::now();
++            const std::vector<float>& fn = xg_tensor(nh_str(s, "hc_fn"), l, 24 * sw);
++            const std::vector<float>& base = xg_tensor(nh_str(s, "hc_base"), l, 24);
++            const std::vector<float>& sc = xg_tensor(nh_str(s, "hc_scale"), l, 3);
++            const std::vector<float>& nw = nh_tensor(nh_str(s, "norm"), l, hid);
++            if (nh_sz(s, "hc") != hc || nh_sz(s, "hidden") != hid) throw std::runtime_error("open_qwen36: xg_prefill: mHC geometry");
++            const double eps = nh_num(s, "eps"), heps = nh_num(s, "hc_eps"), clamp = nh_num(s, "hc_clamp");
++            const size_t iters = nh_sz(s, "hc_iters");
++#pragma omp parallel for schedule(static)
++            for (long long gg = 0; gg < static_cast<long long>((n + 3) / 4); ++gg) {
++                const size_t t0 = static_cast<size_t>(gg) * 4, G = std::min<size_t>(4, n - t0);
++                const float* Sg[4];
++                double* pg[4];
++                double* cg[4];
++                float* hg[4];
++                for (size_t g = 0; g < G; ++g) {
++                    Sg[g] = S.data() + (t0 + g) * sw;
++                    pg[g] = post.data() + (t0 + g) * 4;
++                    cg[g] = comb.data() + (t0 + g) * 16;
++                    hg[g] = hn.data() + (t0 + g) * hid;
++                }
++                xg_mhc_rows(Sg, G, hid, fn.data(), base.data(), sc.data(), nw.data(), eps, heps, clamp, iters, pg, cg, hg);
++            }
++            timing_.prenorm_ms += ms_since(tp);
++        };
++        auto mhc_post = [&](const float* yv) {
++            auto tp = std::chrono::steady_clock::now();
++#pragma omp parallel for schedule(static)
++            for (long long tt = 0; tt < static_cast<long long>(n); ++tt) {
++                const size_t t = static_cast<size_t>(tt);
++                xg_post_row(S.data() + t * sw, yv + t * hid, hid, post.data() + t * 4, comb.data() + t * 16);
++            }
++            timing_.tail_ms += ms_since(tp);
++        };
++        // ---- attention
++        mhc(*pa);
++        const size_t sq = role("qkva"), sb = role("qb"), so = role("o"), sug = role("ffn_ug"), sdn = role("ffn_dn");
++        const size_t ql = nh_sz(*pq, "q_lora"), kvl = nh_sz(*pq, "kv_lora"), rot = nh_sz(*pq, "rope");
++        const size_t nhd = nh_sz(*pm, "heads"), qd = nh_sz(*pm, "nope") + nh_sz(*pm, "rope"), vd = nh_sz(*pm, "v_dim");
++        if (gb.xg_rows[sq] != ql + kvl + rot || gb.xg_rows[sb] != nhd * qd || gb.xg_rows[so] != hid ||
++            lt.state_row != (kvl + rot) * 4)
++            throw std::runtime_error("open_qwen36: xg_prefill: layer " + std::to_string(l) + "'s GEMM rows and its MLA steps disagree");
++        y.resize(n * gb.xg_rows[sq]);
++        xg_gemm(l, sq, 0, hn.data(), n, hid, y.data());
++        {
++            // q_a_norm -> qa; kv_a_norm on the latent and RoPE on the key's rope part -> the KV row at pos0 + t
++            auto tp = std::chrono::steady_clock::now();
++            const std::vector<float>& qw = nh_tensor(nh_str(*pq, "q_norm"), l, ql);
++            const std::vector<float>& kw = nh_tensor(nh_str(*pq, "kv_norm"), l, kvl);
++            const double eps = nh_num(*pq, "eps");
++            qa.resize(n * ql);
++            float* kv = state_[l].map<float*>();
++            const size_t yr = gb.xg_rows[sq];
++#pragma omp parallel for schedule(static)
++            for (long long tt = 0; tt < static_cast<long long>(n); ++tt) {
++                const size_t t = static_cast<size_t>(tt);
++                const float* yt = y.data() + t * yr;
++                float* rw = kv + (pos0 + t) * (kvl + rot);
++                xg_rms(yt, qw.data(), ql, eps, qa.data() + t * ql);
++                xg_rms(yt + ql, kw.data(), kvl, eps, rw);
++                std::memcpy(rw + kvl, yt + ql + kvl, rot * 4);
++                xg_rope(rw + kvl, rot / 2, static_cast<double>(pos0 + t), w_->rope_inv_freq);
++            }
++            timing_.state_ms += ms_since(tp);
++        }
++        q.resize(n * nhd * qd);
++        xg_gemm(l, sb, 0, qa.data(), n, ql, q.data());
++        ao.resize(n * nhd * vd);
++        xg_attention(l, *pm, q.data(), n, pos0, ao.data());
++        xg_gemm(l, so, 0, ao.data(), n, nhd * vd, o.data());
++        mhc_post(o.data());
++        // ---- FFN
++        mhc(*pf);
++        const std::string& mode = nh_str(*pf, "mode");
++        const size_t ff = gb.xg_ff;
++        std::fill(mo.begin(), mo.end(), 0.0f);
++        hbuf.resize(n * ff);
++        y.resize(n * gb.xg_rows[sug]);
++        xg_gemm(l, sug, 0, hn.data(), n, hid, y.data());
++        if (mode == "dense") {
++            // the dense MLP as xg_slots 1024-wide slices: slice j's gate | up at rows j 2 ff, its down a dispatch each
++            const size_t slices = gb.xg_count[sdn];
++            if (gb.xg_rows[sug] != slices * 2 * ff || slices != nh_sz(*pf, "slots"))
++                throw std::runtime_error("open_qwen36: xg_prefill: the dense slices disagree");
++            std::vector<float> yd(n * hid);
++            for (size_t j = 0; j < slices; ++j) {
++                xg_swiglu(y.data(), gb.xg_rows[sug], j * 2 * ff, n, ff, hbuf.data());
++                xg_gemm(l, sdn, j, hbuf.data(), n, ff, yd.data());
++                for (size_t i = 0; i < n * hid; ++i) mo[i] += yd[i];
++            }
++        } else if (mode == "route") {
++            // the router per token, the shared expert as two GEMMs, the routed experts on xmb
++            auto tp = std::chrono::steady_clock::now();
++            const size_t E = nh_sz(*pf, "experts"), K = nh_sz(*pf, "topk");
++            if (E != gb.xg_experts || K != gb.xg_topk) throw std::runtime_error("open_qwen36: xg_prefill: the router geometry");
++            const std::vector<float>& wr = xg_tensor(nh_str(*pf, "router"), l, E * hid);
++            const std::vector<float>& bias = xg_tensor(nh_str(*pf, "bias"), l, E);
++            const double rscale = nh_num(*pf, "scale");
++            idx.resize(n * K);
++            wts.resize(n * K);
++#pragma omp parallel for schedule(static)
++            for (long long gg = 0; gg < static_cast<long long>((n + 3) / 4); ++gg) {
++                const size_t t0 = static_cast<size_t>(gg) * 4, G = std::min<size_t>(4, n - t0);
++                const float* hg[4];
++                uint32_t* ig[4];
++                float* wg[4];
++                for (size_t g = 0; g < G; ++g) {
++                    hg[g] = hn.data() + (t0 + g) * hid;
++                    ig[g] = idx.data() + (t0 + g) * K;
++                    wg[g] = wts.data() + (t0 + g) * K;
++                }
++                xg_route_rows(hg, G, hid, wr.data(), bias.data(), E, K, rscale, ig, wg);
++            }
++            timing_.prenorm_ms += ms_since(tp);
++            if (route_log_on_)
++                for (size_t t = 0; t < n; ++t) {
++                    uint32_t ri[16] = {};
++                    float rw[16] = {};
++                    for (size_t j = 0; j < K; ++j) { ri[j] = idx[t * K + j]; rw[j] = wts[t * K + j]; }
++                    ri[K] = static_cast<uint32_t>(E);
++                    rw[K] = 1.0f;
++                    std::vector<uint8_t> rec(sizeof ri + sizeof rw);
++                    std::memcpy(rec.data(), ri, sizeof ri);
++                    std::memcpy(rec.data() + sizeof ri, rw, sizeof rw);
++                    route_log_.push_back({l, rec});
++                }
++            xg_swiglu(y.data(), gb.xg_rows[sug], 0, n, ff, hbuf.data());
++            xg_gemm(l, sdn, 0, hbuf.data(), n, ff, mo.data());
++            xg_experts(l, hn.data(), idx.data(), wts.data(), n, mo.data());
++        } else {
++            throw std::runtime_error("open_qwen36: xg_prefill: FFN mode " + mode);
++        }
++        mhc_post(mo.data());
++    }
++    pos_ += static_cast<int>(n);
++    block_logits_.clear();
++    if (block_logits_all_)
++        for (size_t t = 0; t < n; ++t) {
++            xg_tail_logits(S.data() + t * sw);
++            block_logits_.push_back(logits_host_);
++        }
++    if (want_logits) xg_tail_logits(S.data() + (n - 1) * sw);
++    timing_.part1_ms = timing_.prenorm_ms + timing_.tail_ms + timing_.state_ms + timing_.attn_ms + timing_.gemm_tile_ms +
++                       timing_.gemm_tr_ms;
++    timing_.total_ms = ms_since(t0);
++    static const bool prof = std::getenv("OFLM_OPEN_XG_PROF") != nullptr;
++    if (prof)
++        std::fprintf(stderr, "open_qwen36: xg_prefill %zu tokens at %zu: %.1f ms; attention: rows / K^T %.1f, q absorbed %.1f, "
++                     "scores + softmax + ctx %.1f, out %.1f; mHC + router %.1f, post %.1f, q/kv norm %.1f; GEMM run %.1f, "
++                     "tile %.1f, untile %.1f, patch %.1f; xmb run %.1f, prep %.1f, read %.1f (all %.1f); head %.1f\n",
++                     n, pos0, timing_.total_ms, xg_prof_[0], xg_prof_[1], xg_prof_[2], xg_prof_[3], timing_.prenorm_ms,
++                     timing_.tail_ms, timing_.state_ms, timing_.part0_ms, timing_.gemm_tile_ms, timing_.gemm_tr_ms,
++                     timing_.patch_ms, timing_.moe_run_ms, timing_.moe_prep_ms, timing_.moe_read_ms, timing_.route_ms,
++                     timing_.lmhead_ms);
++    for (double& v : xg_prof_) v = 0.0;
++}
++
+ Core::G4Moe& Core::g4moe(const Step& s, int layer) {
+     auto it = g4moe_.find(layer);
+     if (it != g4moe_.end() && !(s.op == "gemma4_route" ? it->second.router.empty() : it->second.post_norm.empty()))
+@@ -2642,7 +3901,7 @@
+             first = 1;
+         }
+         for (size_t i = first; i < w_->tail.size(); ++i) {
+-            if (w_->tail[i].op != "run") { host_step(w_->tail[i], 0); continue; }   // nh_final
++            if (w_->tail[i].op != "run") { host_step(w_->tail[i], 0); continue; }   // nh_final / xg_final
+             timing_.dispatch_ms += run(kerns_.at(w_->tail[i].kernel), w_->tail[i].args, 0);
+         }
+         xrt::bo& lg = buffer("logits", 0);
+@@ -2867,7 +4126,7 @@
+     std::memcpy(xres1.map<uint8_t*>(), row, w_->hidden * 4);
+     xres1.sync(XCL_BO_SYNC_BO_TO_DEVICE, w_->hidden * 4, 0);
+     for (const Step& s : w_->tail) {
+-        if (s.op != "run") host_step(s, 0);       // nh_final
++        if (s.op != "run") host_step(s, 0);       // nh_final / xg_final
+         else run(kerns_.at(s.kernel), s.args, 0);
+     }
+     xrt::bo& lg = buffer("logits", 0);
+@@ -3630,6 +4889,10 @@
+                                  std::to_string(cfg_.max_ctx));
+     for (int tok : ids)
+         if (tok < 0 || static_cast<size_t>(tok) >= w_->vocab) throw std::runtime_error("open_qwen36: token id out of range");
++    if (xg_route()) {                     // Xing 4.0: the block's real tokens (xing-runtime.patch)
++        xg_prefill(ids.data(), t_real, want_logits);
++        return;
++    }
+     if (types_[0]->gemm_block.kind != "dense") {
+         step_block_moe(ids, t_real, want_logits);
+         return;
+@@ -4306,6 +5569,11 @@
+
+ void Core::step_gemm_prompt(const std::vector<int>& ids, bool want_logits) {
+     apply_thread_budget();
++    if (xg_layer_major_ok()) {            // Xing 4.0: the whole prompt through each layer (xing-runtime.patch)
++        if (ids.empty()) throw std::runtime_error("open_qwen36: step_gemm_prompt with no tokens");
++        xg_prefill(ids.data(), ids.size(), want_logits);
++        return;
++    }
+     if (dense_layer_major_ok()) {
+         step_gemm_prompt_dense(ids, want_logits);
+         return;
+diff -ruN --suppress-blank-empty patch-a/src/open_qwen36/core.hpp patch-b/src/open_qwen36/core.hpp
+--- a/src/open_qwen36/core.hpp	2026-11-08 16:36:22.041585411 -0600
++++ b/src/open_qwen36/core.hpp	2026-11-08 16:36:22.042585401 -0600
+@@ -593,6 +593,44 @@
+     const std::vector<float>& nh_tensor(const std::string& pattern, int layer, size_t n);
+     std::map<std::string, std::vector<float>> nh_w_;   ///< the tensors nh_tensor has read, by name
+     std::vector<std::vector<double>> nh_rows_;         ///< scratch: the attention scores
++    /// Xing 4.0's host steps (OPEN-FAMILY-XING, xing-runtime.patch): mHC around every sublayer (the residual is
++    /// `hc` f32 streams in the xres global), the MLA glue (q / kv norms, RoPE, the KV row, the absorbed
++    /// attention), the router and the final stream mean. A layer's attention / FFN pre keeps its post and comb
++    /// for the matching xg_post.
++    void xg_step(const Step& s, int layer);
++    void xg_pre(const Step& s, int layer);
++    void xg_qnorm(const Step& s, int layer);
++    void xg_mla(const Step& s, int layer);
++    /// attn_k_b / attn_v_b of a layer as f32, transposed once into xg_kbt_ / xg_vbt_ (xg_mla and the block route)
++    void xg_absorb(const Step& s, int layer);
++    void xg_post(const Step& s, int layer);
++    void xg_final(const Step& s);
++    /// every value of a GGUF tensor (any rank: F32 / F16 / BF16 / Q4_0 / Q8_0) as f32, read once
++    const std::vector<float>& xg_tensor(const std::string& pattern, int layer, size_t n);
++    double xg_post_[4] = {0, 0, 0, 0};                 ///< the last xg_pre's post weights
++    double xg_comb_[16] = {};                          ///< ... and its Sinkhorn matrix, comb[i][j] at 4 i + j
++    // ---- Xing 4.0's block prefill (kind xing, xing-runtime.patch): `n` tokens from pos_ through every layer,
++    // the whole call's tokens through a layer before the next. Per token the sequential route's host arithmetic
++    // (mHC, the norms, RoPE, the router: the same sums in the same order), the projections as q4_0 GEMMs and the
++    // routed experts on xmb, both reading the layer pool in place, the absorbed attention over the call as f32
++    // GEMMs on the host writing the same KV rows decode reads.
++    bool xg_route() const;                             ///< every layer type carries a kind xing gemm_block
++    bool xg_layer_major_ok() const;                    ///< ... and OFLM_OPEN_LAYER_MAJOR is not 0
++    void xg_prefill(const int* ids, size_t n, bool want_logits);
++    /// GEMM step `si` of layer l's route (its `rep`-th dispatch for a counted step) over x [n][K] f32 in GEMM_T
++    /// chunks: y [n][rows] (the step's real rows), its weight fills re-pointed at the step's pool offset
++    void xg_gemm(int l, size_t si, size_t rep, const float* x, size_t n, size_t K, float* y);
++    /// the routed experts on xmb: m [n][hid] += sum over each token's top k of w * E(xm)
++    void xg_experts(int l, const float* xm, const uint32_t* idx, const float* w, size_t n, float* m);
++    /// the absorbed MLA attention for n tokens at pos0.. (their KV rows written): q [n][heads * 192] -> ao [n][4096]
++    void xg_attention(int l, const Step& sm, const float* q, size_t n, size_t pos0, float* ao);
++    /// the logits of one token's streams (hc x hidden f32): the tail through the xres global
++    void xg_tail_logits(const float* streams);
++    std::map<std::string, std::vector<std::pair<size_t, uint32_t>>> xg_wfill_;   ///< GEMM: arg-0 fill words, offsets
++    std::map<std::string, uint64_t> xg_wbase_;         ///< GEMM: the pool offset its fills point at now
++    std::map<int, std::vector<float>> xg_kbt_, xg_vbt_;   ///< per layer: attn_k_b as [h][nope][kvl], attn_v_b as [h][kvl][vd]
++    double xg_prof_[4] = {};                           ///< OFLM_OPEN_XG_PROF: the block attention's phases (ms)
++    std::vector<float> xg_ct_, xg_qp_, xg_q_, xg_ctx_, xg_op_, xg_cl_;   ///< the block attention's scratch, grow-only
+     void log(const std::string& s) const;
+
+     // ---- the block route's helpers (core.cpp)
+diff -ruN --suppress-blank-empty patch-a/src/open_qwen36/manifest.cpp patch-b/src/open_qwen36/manifest.cpp
+--- a/src/open_qwen36/manifest.cpp	2026-11-08 16:36:22.044585382 -0600
++++ b/src/open_qwen36/manifest.cpp	2026-11-08 16:36:22.045585372 -0600
+@@ -59,6 +59,7 @@
+     p.elem = j.value("elem", 0ull);
+     p.dst_rows = j.value("dst_rows", 0ull);
+     p.col0 = j.value("col0", 0ull);
++    p.band_stride = j.value("band_stride", 0ull);
+     p.split = j.value("split", "");
+     p.via = j.value("via", "");
+     p.row0 = j.value("row0", 0ull);
+@@ -148,7 +149,9 @@
+                     fail(where, "gemma4_combine: div_running names a per-layer {j} tensor");
+             }
+         } else if (st.op == "nh_pre" || st.op == "nh_ssm" || st.op == "nh_attn" || st.op == "nh_route" ||
+-                   st.op == "nh_add" || st.op == "nh_final") {
++                   st.op == "nh_add" || st.op == "nh_final" || st.op == "xg_pre" || st.op == "xg_qnorm" ||
++                   st.op == "xg_mla" || st.op == "xg_post" || st.op == "xg_final") {
++            // (xg_*: Xing 4.0's host steps, xing-runtime.patch; the same field law)
+             // Nemotron-H's host steps (nemotronh-runtime.patch): their fields as they come
+             for (const auto& [k, v] : s.items()) {
+                 if (k == "op" || k == "kernel") continue;
+@@ -268,7 +271,7 @@
+                             " needs 2 or 4 rows, the attnpos patch table and rb 1");
+         if (!m.contexts.count(d.context)) fail(where, "kernel " + k + " names unknown context " + d.context);
+         if (!d.patch.empty() && d.patch != "moeroute2" && d.patch != "attnpos" && d.patch != "moebatch" &&
+-            d.patch != "attnrows" && d.patch != "nhroute")
++            d.patch != "attnrows" && d.patch != "nhroute" && d.patch != "xgbatch")
+             fail(where, "kernel " + k + ": unknown patch " + d.patch);
+         if ((d.patch == "moeroute2" || d.patch == "moebatch") && !m.has_moe)
+             fail(where, "kernel " + k + " wants " + d.patch + " but layout.moe is absent");
+@@ -555,8 +558,52 @@
+                     if (g.qw != g.nh * g.hd || g.kvw != g.kvh * g.hd || g.rot > g.hd || g.rot != m.rotary_dim)
+                         fail(gw, "qw / kvw / rot disagree with the heads and the layout rotary dim");
+                 }
++            } else if (g.kind == "xing") {
++                // Xing 4.0 (OPEN-FAMILY-XING, xing-runtime.patch): q4_0 GEMMs on the layer pool in place, the host
++                // steps' constants from the sequential program, the routed experts on xmb (moe types)
++                if (t.state_kind != "kv") fail(gw, "a xing route on a layer type whose state is not kv");
++                const json& pj = need(gj, "program", gw);
++                for (size_t i = 0; i < g.program.size(); ++i) {
++                    const json& sj = pj.at(i);
++                    if (g.program[i].args[0] != "pool") fail(gw, "a xing step reads the layer pool (args[0] pool)");
++                    g.xg_role.push_back(get<std::string>(sj, "role", gw));
++                    g.xg_off.push_back(get<uint64_t>(sj, "pool_off", gw));
++                    g.xg_rows.push_back(get<uint64_t>(sj, "rows", gw));
++                    g.xg_count.push_back(sj.value("count", 1ull));
++                    g.xg_stride.push_back(sj.value("stride", 0ull));
++                    if (g.xg_count.back() == 0) fail(gw, "a xing step with count 0");
++                }
++                const json& xj = need(gj, "xing", gw);
++                g.xg_ff = get<uint64_t>(xj, "ff", gw);
++                g.xg_slots = get<uint64_t>(xj, "slots", gw);
++                g.xg_pool_exp = xj.value("pool_exp", 0ull);
++                g.xg_ups = xj.value("ups", 0ull);
++                g.xg_pool_down = xj.value("pool_down", 0ull);
++                g.xg_dns = xj.value("dns", 0ull);
++                g.xg_experts = xj.value("experts", 0ull);
++                g.xg_topk = xj.value("topk", 0ull);
++                if (gj.contains("xmb")) {
++                    const json& bj = gj["xmb"];
++                    const std::string bw = gw + ".xmb";
++                    g.xg_nt = get<uint64_t>(bj, "nt", bw);
++                    g.xg_batch_args = get<std::vector<std::string>>(bj, "args", bw);
++                    if (g.xg_nt == 0 || g.xg_nt % 8 || g.xg_batch_args.size() != 4 || g.xg_batch_args[0] != "pool")
++                        fail(bw, "wants nt a positive multiple of 8 and four args (pool, x, h, y)");
++                    if (!g.xg_experts || !g.xg_topk || !g.xg_ups || !g.xg_dns || g.xg_pool_down <= g.xg_pool_exp)
++                        fail(bw, "the routed experts' pool law (xing.pool_exp / ups / pool_down / dns / experts / topk)");
++                    for (const auto& [slots_s, kname] : need(bj, "kernels", bw).items()) {
++                        const size_t slots = static_cast<size_t>(std::stoull(slots_s));
++                        if (slots == 0 || slots % 8) fail(bw, "slot count " + slots_s + " is not a positive multiple of 8");
++                        auto it = m.kernels.find(kname.get<std::string>());
++                        if (it == m.kernels.end()) fail(bw, "names unknown kernel " + kname.get<std::string>());
++                        if (it->second.patch != "xgbatch")
++                            fail(bw, "kernel " + it->first + " is not built with the xgbatch patch table");
++                        g.xg_batch[slots] = it->first;
++                    }
++                    if (g.xg_batch.empty()) fail(bw, "names no streams");
++                }
+             } else {
+-                fail(gw, "unknown kind " + g.kind + " (dense | linear | full)");
++                fail(gw, "unknown kind " + g.kind + " (dense | linear | full | xing)");
+             }
+             // K2's grouped host norms (Stage 2.2): 1 -- also the default when the
+             // field is absent -- keeps the plain whole-row RMSNorm byte for byte.
+@@ -570,7 +617,7 @@
+             if (g.kind != "dense" && g.norm_groups != 1)
+                 fail(gw, "kind " + g.kind + " has no grouped host norms (norm_groups must be 1)");
+             for (const auto& s : g.program)
+-                if (!g.weights.count(s.args[0]))
++                if (g.kind != "xing" && !g.weights.count(s.args[0]))
+                     fail(gw, "step " + s.kernel + " reads weight buffer " + s.args[0] + ", which weights does not define");
+             for (const auto& s : g.shared_program)
+                 if (!g.shared_weights.count(s.args[0]))
+@@ -597,6 +644,7 @@
+             const Step* out_step = g.out_split ? &g.program.at(1) : nullptr;
+             auto check_split = [&](const std::vector<Step>& prog, const std::map<std::string, GemmWeight>& ws,
+                                    const char* what) {
++                if (g.kind == "xing") return;           // the layer pool in place: no weight buffers
+                 for (const auto& s : prog) {
+                     const GemmWeight& w = ws.at(s.args[0]);
+                     bool any = false;
+@@ -637,6 +685,7 @@
+             // reads its c-tiled y
+             auto check_bfp16 = [&](const std::vector<Step>& prog, const std::map<std::string, GemmWeight>& ws,
+                                    const char* what) {
++                if (g.kind == "xing") return;
+                 for (const auto& s : prog) {
+                     const GemmWeight& w = ws.at(s.args[0]);
+                     const bool packed = w.from == "pack" && !w.pack.empty() && w.pack.front().op == "bfp16_gemm";
+@@ -766,6 +815,9 @@
+         for (const auto& a : g->attn_block.args)
+             if (!m.globals.count(a))
+                 fail(where, "layer type " + name + " gemm_block.attn_block: arg " + a + " is not a declared global");
++        for (size_t i = 1; i < g->xg_batch_args.size(); ++i)
++            if (!m.globals.count(g->xg_batch_args[i]))
++                fail(where, "layer type " + name + " gemm_block.xmb: arg " + g->xg_batch_args[i] + " is not a declared global");
+     }
+     const json& pack = need(j, "pack", where);
+     const json& embed = need(pack, "embed", where);
+diff -ruN --suppress-blank-empty patch-a/src/open_qwen36/manifest.hpp patch-b/src/open_qwen36/manifest.hpp
+--- a/src/open_qwen36/manifest.hpp	2026-11-08 16:36:22.046585362 -0600
++++ b/src/open_qwen36/manifest.hpp	2026-11-08 16:36:22.047585353 -0600
+@@ -55,6 +55,9 @@
+                                                                         ///< many values, tail zeroed
+                                                                         ///< (0 = rows, no padding)
+     uint64_t col0 = 0;                                                  ///< nh_q40: the first file column read
++    uint64_t band_stride = 0;                                           ///< nh_q40: bytes from one 64-row band to the
++                                                                        ///< next (0 = the band's own size; Xing's
++                                                                        ///< gate | up interleave: 2 bands)
+ };
+
+ /// One verb of a layer type's (or the tail's) program.
+@@ -212,6 +215,18 @@
+     // [rbg][half][row] order), then the gemma4_combine close. The two steps carry the tensor names.
+     bool g4_moe = false;
+     Step g4_route, g4_combine;
++    // xing (OPEN-FAMILY-XING block route, xing-runtime.patch): every program step is a q4_0 GEMM that reads the
++    // LAYER POOL in place -- its weight fills re-pointed at xg_off[i] (+ j xg_stride[i] for the j-th of
++    // xg_count[i] dispatches) -- of which the host reads xg_rows[i] output rows; xg_role[i] names it (qkva, qb, o,
++    // ffn_ug, ffn_dn). The host steps' tensors and constants are the layer type's sequential program's (xg_*).
++    // A moe type also runs the routed experts through the token-batched xmb streams (xg_batch: slots -> kernel,
++    // their args, nt token lanes), the slots' fills patched by the pool law below (`xgbatch`).
++    std::vector<std::string> xg_role;
++    std::vector<uint64_t> xg_off, xg_rows, xg_count, xg_stride;
++    uint64_t xg_ff = 0, xg_slots = 0, xg_pool_exp = 0, xg_ups = 0, xg_pool_down = 0, xg_dns = 0;
++    uint64_t xg_experts = 0, xg_topk = 0, xg_nt = 0;
++    std::map<size_t, std::string> xg_batch;
++    std::vector<std::string> xg_batch_args;
+ };
+
+ struct LayerType {
+diff -ruN --suppress-blank-empty patch-a/src/open_qwen36/pools.cpp patch-b/src/open_qwen36/pools.cpp
+--- a/src/open_qwen36/pools.cpp	2026-11-08 16:36:22.048585343 -0600
++++ b/src/open_qwen36/pools.cpp	2026-11-08 16:36:22.049585334 -0600
+@@ -911,7 +911,11 @@
+             fail("nh_q40 " + name + ": rows [" + std::to_string(op.row0) + ", +" + std::to_string(op.rows) + ") of " +
+                  std::to_string(E) + " x " + std::to_string(op.n_total) + " (file " + std::to_string(frows) +
+                  ") into " + std::to_string(bands * 64) + " pool rows");
+-        const uint64_t span = bands * band_bytes;
++        // band_stride (xing-runtime.patch): band b at b * band_stride (Xing interleaves each gate band with its up
++        // band, so a core's slot fill is one run); 0 = the bands back to back
++        const uint64_t bstride = op.band_stride ? op.band_stride : band_bytes;
++        if (bstride < band_bytes) fail("nh_q40 " + name + ": band_stride under one band");
++        const uint64_t span = bands ? (bands - 1) * bstride + band_bytes : 0;
+         if (E > 1 && op.expert_bytes < span) fail("nh_q40 " + name + ": expert_bytes under one expert's bands");
+         bounds(op, (E - 1) * op.expert_bytes + span, dst_bytes);
+         const size_t nb = fcols / 32, cb0 = op.col0 / 32, ncb = op.src_dim / 32;
+@@ -921,7 +925,7 @@
+         auto one = [&](uint64_t e) {
+             for (uint64_t c = 0; c < op.nch; ++c) {
+                 const uint64_t band = c / per_band, i = c % per_band, part = i % 2, kt = i / 2;
+-                uint8_t* d = dst + op.dst + e * op.expert_bytes + band * band_bytes + i * ch;
++                uint8_t* d = dst + op.dst + e * op.expert_bytes + band * bstride + i * ch;
+                 std::memset(d, 0, ch);
+                 for (size_t r = 0; r < 32; ++r) {
+                     const uint64_t prow = 64 * band + 32 * part + r;
+diff -ruN --suppress-blank-empty patch-a/src/open_qwen36/xing_pack_check.cpp patch-b/src/open_qwen36/xing_pack_check.cpp
+--- a/src/open_qwen36/xing_pack_check.cpp	1969-12-31 18:00:00.000000000 -0600
++++ b/src/open_qwen36/xing_pack_check.cpp	2026-11-08 16:36:22.050585324 -0600
+@@ -0,0 +1,152 @@
++// xing_pack_check: Xing 4.0's packing on the CPU, no NPU (OPEN-FAMILY-XING, xing-runtime.patch). Loads the kernel
++// set's manifest (its gguf view), checks the model's config against it, packs the layers named and the head, and
++// reads random weights back out of the pools through the Q4_0-native chunk law (band_stride included: the gate |
++// up interleave) and the head's f32-scale q8 law, against the GGUF's own blocks: every routed expert, the shared
++// expert, the dense MLP's slices and their down column windows. It also checks that the host steps' tensors exist
++// with the values their steps want. With a sample file it writes every sample (tensor, file row, file column,
++// pool value) for open_kernels/model/xing_gguf_check.py, which reads them against gguf-py's dequantization.
++//   xing_pack_check <kernel dir> <model dir> [samples] [layers, comma-separated] [sample file]
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <random>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include "open_qwen36/gguf_file.hpp"
++#include "open_qwen36/manifest.hpp"
++#include "open_qwen36/pools.hpp"
++
++using namespace open_qwen36;
++
++namespace {
++float bf(uint16_t u) { uint32_t x = static_cast<uint32_t>(u) << 16; float f; std::memcpy(&f, &x, 4); return f; }
++float h2f(uint16_t h) {
++    const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
++    float v = e == 0 ? std::ldexp(static_cast<float>(m), -24) : std::ldexp(static_cast<float>(m | 1024), static_cast<int>(e) - 25);
++    return s ? -v : v;
++}
++/// value (r, k) of a [rows, K] Q4_0-native band-law matrix at `base`, band b at b * bstride
++float pool_q40(const uint8_t* base, size_t K, size_t bstride, size_t r, size_t k) {
++    const size_t band = r / 64, part = (r % 64) / 32, rr = r % 32, kt = k / 256, kin = k % 256;
++    const uint8_t* c = base + band * bstride + (kt * 2 + part) * 4608;
++    uint16_t d;
++    std::memcpy(&d, c + 2 * ((kin / 32) * 32 + rr), 2);
++    const size_t p = (rr / 16) * 4096 + kin * 16 + rr % 16;
++    const uint8_t byte = c[512 + (p >> 1)];
++    const int q = (p & 1) ? byte >> 4 : byte & 15;
++    return bf(d) * static_cast<float>(q - 8);
++}
++/// value (r, k) of a Q4_0 GGUF [rows, cols] tensor (its row r of a flattened [.., rows, cols])
++float file_q40(const uint8_t* src, size_t cols, size_t r, size_t k) {
++    const uint8_t* b = src + (r * (cols / 32) + k / 32) * 18;
++    uint16_t d;
++    std::memcpy(&d, b, 2);
++    const size_t i = k % 32;
++    const int q = i < 16 ? (b[2 + i] & 15) : (b[2 + i - 16] >> 4);
++    return h2f(d) * static_cast<float>(q - 8);
++}
++int fails = 0;
++void expect(bool ok, const std::string& what) {
++    if (!ok && fails++ < 20) std::fprintf(stderr, "MISMATCH %s\n", what.c_str());
++}
++std::string at_layer(std::string s, int layer) {
++    const size_t at = s.find("{l}");
++    if (at != std::string::npos) s.replace(at, 3, std::to_string(layer));
++    return s;
++}
++}  // namespace
++
++int main(int argc, char** argv) {
++    if (argc < 3) {
++        std::fprintf(stderr, "usage: %s <kernel dir> <model dir> [samples] [layers] [sample file]\n", argv[0]);
++        return 2;
++    }
++    const std::string kd = argv[1], md = argv[2];
++    const int samples = argc > 3 ? std::atoi(argv[3]) : 4000;
++    std::vector<int> layers = {0, 1, 2, 39};
++    if (argc > 4) {
++        layers.clear();
++        std::stringstream ss(argv[4]);
++        for (std::string t; std::getline(ss, t, ',');) layers.push_back(std::atoi(t.c_str()));
++    }
++    std::FILE* out = argc > 5 ? std::fopen(argv[5], "w") : nullptr;
++    Manifest man = Manifest::load(kd + "/manifest.json");
++    const Manifest& w = *man.gguf;
++    GgufFile f(md + "/model.gguf");
++    std::ifstream cf(md + "/config.json");
++    nlohmann::json j = nlohmann::json::parse(cf);
++    w.check_model(j, "model");
++    std::printf("manifest ok: %zu layers, %zu layer types, chunk %zu\n", w.layers.size(), w.layer_types.size(), w.chunk_bytes);
++    std::mt19937_64 rng(7);
++    for (int layer : layers) {
++        if (layer < 0 || static_cast<size_t>(layer) >= w.layers.size()) { std::fprintf(stderr, "no layer %d\n", layer); return 2; }
++        const LayerType& lt = w.layer_type(static_cast<size_t>(layer));
++        const size_t bytes = lt.pool_bytes ? lt.pool_bytes : w.pool_bytes;
++        std::vector<uint8_t> pool(bytes);
++        pools::pack_pool(w, lt, f, layer, pool.data());
++        size_t checked = 0;
++        for (const PackOp& op : lt.pool) {
++            const std::string name = at_layer(op.tensor, layer);
++            const auto& t = f.tensor(name);
++            const size_t fcols = t.dims[0];
++            const uint8_t* src = f.raw(name, nullptr);
++            const size_t per_band = op.in_dim / 128, bands = op.nch / per_band, prow = bands * 64;
++            const size_t bstride = op.band_stride ? op.band_stride : per_band * 4608;
++            for (int s = 0; s < samples; ++s) {
++                const size_t e = rng() % op.experts, r = rng() % prow, k = rng() % op.in_dim;
++                const float got = pool_q40(pool.data() + op.dst + e * op.expert_bytes, op.in_dim, bstride, r, k);
++                float want = 0.f;
++                const bool real = r < op.rows && k < op.src_dim;
++                const size_t frow = op.row0 + e * op.n_total + r, fcol = op.col0 + k;
++                if (real) want = file_q40(src, fcols, frow, fcol);
++                expect(got == want, name + " e" + std::to_string(e) + " r" + std::to_string(r) + " k" + std::to_string(k) +
++                                        " pool " + std::to_string(got) + " file " + std::to_string(want));
++                if (out && real) std::fprintf(out, "%s\t%zu\t%zu\t%.9g\n", name.c_str(), frow, fcol, got);
++                ++checked;
++            }
++        }
++        // the host steps' tensors: present, with the values their steps read
++        for (const Step& st : lt.program) {
++            for (const auto& [key, val] : st.nh_s) {
++                if (val.find("blk.") != 0) continue;
++                const std::string name = at_layer(val, layer);
++                expect(f.tensor(name).nvalues() > 0, "host tensor " + name);
++            }
++        }
++        std::printf("layer %d (%s): %zu ops, %zu samples, pool %zu MiB\n", layer, lt.name.c_str(), lt.pool.size(), checked,
++                    bytes >> 20);
++    }
++    {
++        std::vector<uint8_t> head(w.lmhead_pool_bytes);
++        pools::pack_lmhead(w, f, head.data());
++        const PackOp& op = w.lmhead_ops.at(0);
++        const auto& t = f.tensor(op.tensor);
++        const size_t cols = t.dims[0], rows = t.dims[1], nkt = op.in_dim / 256;
++        const uint8_t* src = f.raw(op.tensor, nullptr);
++        for (int s = 0; s < samples; ++s) {
++            const size_t r = rng() % op.rows, k = rng() % op.in_dim;
++            const size_t B = r / 128, q = (r % 128) / 32, rr = r % 32, kt = k / 256, kin = k % 256;
++            const uint8_t* c = head.data() + ((B * nkt + kt) * 4 + q) * 9216;
++            float sc;
++            std::memcpy(&sc, c + 4 * ((kin / 32) * 32 + rr), 4);
++            const float got = sc * static_cast<float>(static_cast<int8_t>(c[1024 + (rr / 16) * 4096 + kin * 16 + rr % 16]));
++            float want = 0.f;
++            if (r < rows && k < cols) {
++                const uint8_t* b = src + (r * (cols / 32) + k / 32) * 34;
++                uint16_t d;
++                std::memcpy(&d, b, 2);
++                want = h2f(d) * static_cast<float>(static_cast<int8_t>(b[2 + k % 32]));
++                if (out) std::fprintf(out, "%s\t%zu\t%zu\t%.9g\n", op.tensor.c_str(), r, k, got);
++            }
++            expect(got == want, "head r" + std::to_string(r) + " k" + std::to_string(k));
++        }
++        std::printf("head: %d samples\n", samples);
++    }
++    if (out) std::fclose(out);
++    std::printf(fails ? "PACK-CHECK FAIL (%d)\n" : "PACK-CHECK OK\n", fails);
++    return fails ? 1 : 0;
++}

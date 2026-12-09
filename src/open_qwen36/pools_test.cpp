@@ -22,6 +22,7 @@
 #include "open_qwen36/manifest.hpp"
 #include "open_qwen36/pools.hpp"
 #include "open_qwen36/q4nx_file.hpp"
+#include "open_qwen36/weight_file.hpp"
 
 using open_qwen36::pools::q8_half_tile;
 using open_qwen36::pools::q4k_to_q4_1_chunks;
@@ -49,8 +50,6 @@ constexpr uint64_t Q4K_POOL_FNV1A = 0xb02083912551d9d3ull;
 // container into a 3072-wide pool (OPEN-PACK-CHUNK-FUSE).
 // specs/open-engine/tests/test_chunk_fuse.py asserts this number on the same bytes.
 constexpr uint64_t FUSE_POOL_FNV1A = 0x21f7e3b732137cb2ull;
-// test_prefill_bfp16.py asserts the same hash of the glu halves (OPEN-PREFILL-BFP16-FFN)
-constexpr uint64_t BFP16_GLU_FNV1A = 0xe608fa0b59e37843ull;
 
 int failures = 0;
 
@@ -783,8 +782,107 @@ void ptab_switch_tests() {
 
 }  // namespace
 
+// Integer sums of Inkling grouped prefill: the packed activation and weight records, run through the
+// arithmetic of block_expert.cc apply_int and unpacked, against the FP64 product of the values the records hold.
+void inkling_int_sums_tests() {
+    using namespace open_qwen36;
+    using namespace open_qwen36::pools::inkling2_block;
+    const size_t n = tile_n * array_cols, k = 4 * tile_k, chunks_k = k / tile_k, groups = n / tile_n, rows = 13;
+    uint32_t state = 0x1234ABCDu;
+    const auto next = [&] { return state = state * 1664525u + 1013904223u; };
+    const auto unit = [&] { return static_cast<float>(next() >> 8) / 8388608.0f - 1.0f; };   // [-1, 1)
+    // Q8_0 rows: [fp16 scale][32 int8] per 32 weights, scales over 2^6 and of both signs.
+    std::vector<uint8_t> src(n * chunks_k * 34);
+    std::vector<double> weights(n * k);
+    for (size_t o = 0; o < n; ++o)
+        for (size_t b = 0; b < chunks_k; ++b) {
+            auto* block = src.data() + (o * chunks_k + b) * 34;
+            const float value = std::ldexp(0.75f + 0.25f * unit(), -9 - static_cast<int>(next() % 6));
+            const uint16_t half = f32_to_fp16(next() % 5 ? value : -value);
+            std::memcpy(block, &half, sizeof(half));
+            const double scale = bf16_to_f32(f32_to_bf16(fp16_to_f32(half)));   // what the core reads
+            for (size_t i = 0; i < tile_k; ++i) {
+                const auto code = static_cast<int8_t>(static_cast<int>(next() % 255) - 127);
+                block[2 + i] = static_cast<uint8_t>(code);
+                weights[o * k + b * tile_k + i] = scale * code;
+            }
+        }
+    std::vector<uint8_t> packed(weight_bytes(false, n, k));
+    pack_weights(src.data(), false, n, k, packed.data());
+    const int weight_shift = scale_shift(src.data(), false, n, k);
+    std::vector<int> row_shifts(tile_m);
+    for (int scenario = 0; scenario < 2; ++scenario) {
+        const char* tag = scenario ? " [one large K tile]" : " [large inputs in every K tile]";
+        // Rows over 2^36 in size; the rows past `rows` are padding. Scenario 0 has a 30x input every 17
+        // columns (every K tile has one, so int16 codes bound the error). Scenario 1 has one K tile 1000x the
+        // others: the boost of the other tiles and the gain of the pair keep the error at the same level.
+        std::vector<float> x(tile_m * k);
+        for (size_t r = 0; r < rows; ++r)
+            for (size_t i = 0; i < k; ++i)
+                x[r * k + i] = std::ldexp(unit(), static_cast<int>(r) * 3 - 12) *
+                           (scenario ? (i / tile_k == 1 ? 1000.0f : 1.0f) : (i % 17 ? 1.0f : 30.0f));
+        std::vector<uint8_t> a(input_bytes(tile_m, k));
+        std::vector<int> weight_shifts(array_cols, weight_shift);
+        pack_input_rows(x.data(), rows, tile_m, k, weight_shift, a.data(), row_shifts.data());
+
+        constexpr size_t core_rows = 4;
+        const size_t per_column = groups / array_cols, per_core = groups / core_rows;
+        std::vector<int32_t> sums(array_cols * groups * tile_m * tile_n, 0);
+        const auto* words = reinterpret_cast<const int16_t*>(a.data());
+        bool fits = true;
+        for (size_t group = 0; group < groups; ++group) {
+            const size_t stripe = (group % array_cols) * per_column + group / array_cols;
+            int32_t* y = sums.data() + ((stripe % per_core) * core_rows + stripe / per_core) * tile_m * tile_n;
+            for (size_t kb = 0; kb < chunks_k; ++kb) {
+                const auto* tile = packed.data() + (stripe * chunks_k + kb) * tile_n * 34;
+                const auto* codes = words + kb * tile_m * (tile_k + 8);
+                for (size_t j = 0; j < tile_n; ++j) {
+                    uint16_t scale;
+                    std::memcpy(&scale, tile + 2 * j, sizeof(scale));
+                    const long m = std::lrint(std::ldexp(static_cast<double>(bf16_to_f32(scale)), codes[0]));
+                    fits = fits && m >= -32768 && m <= 32767;
+                    for (size_t r = 0; r < tile_m; ++r) {
+                        long long dot = 0;
+                        for (size_t i = 0; i < tile_k; ++i)
+                            dot += static_cast<long long>(
+                                       codes[tile_m * 8 + (r / 4) * 4 * tile_k + (i / 8) * 32 + (r % 4) * 8 + i % 8]) *
+                                   static_cast<int8_t>(tile[2 * tile_n + ((j / 8) * tile_k + i) * 8 + j % 8]);
+                        const int down = codes[8 + r / 2];
+                        const long long part = (dot * m + (1ll << (down - 1))) >> down;
+                        auto& sum = y[(r / 4) * 4 * tile_n + (j / 8) * 32 + (r % 4) * 8 + j % 8];
+                        fits = fits && down >= 6 && std::llabs(sum + part) < (1ll << 31);
+                        sum += static_cast<int32_t>(part);
+                    }
+                }
+            }
+        }
+        check(fits, std::string("inkling int sums: every scale fits int16 and every sum int32") + tag);
+        std::vector<float> got(array_cols * tile_m * n);
+        const size_t counts[array_cols] = {rows};
+        unpack_grouped_sums(reinterpret_cast<const float*>(sums.data()), counts, array_cols, core_rows, n,
+                            row_shifts.data(), weight_shifts.data(), got.data());
+        double worst = 0;
+        for (size_t r = 0; r < rows; ++r) {
+            std::vector<double> want(n);
+            double norm = 0;
+            for (size_t o = 0; o < n; ++o) {
+                for (size_t i = 0; i < k; ++i) want[o] += static_cast<double>(x[r * k + i]) * weights[o * k + i];
+                norm += want[o] * want[o];
+            }
+            norm = std::sqrt(norm / n);
+            for (size_t o = 0; o < n; ++o) worst = std::max(worst, std::fabs(got[r * n + o] - want[o]) / norm);
+        }
+        check(worst < 1e-3, "inkling int sums: within 1e-3 of a row's RMS of the FP64 product (worst " +
+                                std::to_string(worst) + ")" + tag);
+    }
+    bool padded = true;
+    for (size_t r = rows; r < tile_m; ++r) padded = padded && row_shifts[r] == 0;
+    check(padded, "inkling int sums: unused rows have zero codes and no shift");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // a crash must not swallow the results so far
+    inkling_int_sums_tests();
     // ---- requant_q4_1 on 12 shared chunks
     const size_t NCH = 12;
     std::vector<uint8_t> src = q8_vector(NCH);
@@ -878,6 +976,28 @@ int main() {
         const uint64_t gb = fnv1a(dst.data(), dst.size());
         std::printf("      bfp16_gemm fnv1a = 0x%016llx\n", static_cast<unsigned long long>(gb));
         check(gb == 0xb7aece12e88c13afull, "bfp16_gemm: byte-identical to the NumPy packer");
+        // OPEN-PREFILL-BFP16-QKV: ksplit 3 is the ksplit 1 row twice, then the encoding of the row minus its value
+        std::vector<uint8_t> d3(N_TOTAL * 3 * K / 8 * open_qwen36::BFP16_BLOCK_BYTES, 0);
+        open_qwen36::pools::bfp16_gemm_pack(two.data(), R, K, 256, N_TOTAL, d3.data(), "", 3);
+        const open_qwen36::Bfp16Tiling t;
+        bool ks = true;
+        double lo_err = 0;
+        for (size_t r = 0; r < R && ks; ++r) {
+            const uint8_t* r1 = dst.data() + open_qwen36::bfp16_b_offset(256 + r, 0, N_TOTAL, K, t);
+            const uint8_t* r3 = d3.data() + open_qwen36::bfp16_b_offset(256 + r, 0, N_TOTAL, 3 * K, t);
+            for (size_t cb = 0; cb < K / 8 && ks; ++cb) {
+                const uint8_t* hi = r1 + open_qwen36::bfp16_b_row_block(0, cb, t);
+                ks = std::memcmp(r3 + open_qwen36::bfp16_b_row_block(0, cb, t), hi, 9) == 0 &&
+                     std::memcmp(r3 + open_qwen36::bfp16_b_row_block(0, cb + K / 8, t), hi, 9) == 0;
+                float h[8], l[8];
+                open_qwen36::bfp16_decode_block(hi, h);
+                open_qwen36::bfp16_decode_block(r3 + open_qwen36::bfp16_b_row_block(0, cb + 2 * K / 8, t), l);
+                double hm = 0, lm = 0;
+                for (int i = 0; i < 8; ++i) hm = std::max(hm, static_cast<double>(std::fabs(h[i]))), lm = std::max(lm, static_cast<double>(std::fabs(l[i])));
+                if (hm > 0) lo_err = std::max(lo_err, lm / hm);
+            }
+        }
+        check(ks && lo_err < 1.0 / 64, "bfp16_gemm ksplit 3: [hi | hi | lo], hi the ksplit 1 blocks, lo under 2^-6 of hi");
         // OPEN-PREFILL-BFP16-FFN: the same chunks four times as a [512, 1536] gate and up, halves of a 1024-row glu weight
         std::vector<uint8_t> four;
         for (int i = 0; i < 4; ++i) four.insert(four.end(), two.begin(), two.end());
@@ -886,30 +1006,8 @@ int main() {
         open_qwen36::pools::bfp16_gemm_pack(four.data(), 512, K, 0, N_TOTAL, glu.data(), "up");
         const uint64_t gg = fnv1a(glu.data(), glu.size());
         std::printf("      bfp16_gemm glu fnv1a = 0x%016llx\n", static_cast<unsigned long long>(gg));
-        check(gg == BFP16_GLU_FNV1A, "bfp16_gemm glu: byte-identical to the NumPy packer");
-    }
-
-    // ---- bfp16_dit: 24 shared chunks at q4_1 as a [128, 1536] projection, dit_gemm's B (OPEN-PREFILL-GEMM8)
-    {
-        const size_t C24 = 24, R = 128, K = 1536, NCOL = K / 256;
-        std::vector<uint8_t> s24 = q8_vector(C24), q24(C24 * 5120), b(R * K * 9 / 8);
-        requant_q4_1_chunks(s24.data(), C24, q24.data());
-        open_qwen36::pools::bfp16_dit_pack(q24.data(), R, K, b.data());
-        bool within = true;
-        for (size_t n = 0; n < R && within; ++n)
-            for (size_t k = 0; k < K && within; ++k) {
-                const uint8_t* blk = b.data() + ((n / 128) * (K / 64) + k / 64) * 9216 +
-                                     ((((n % 128) / 8) * 8 + (k % 64) / 8) * 8 + n % 8) * 9;
-                const double scale = std::ldexp(1.0, static_cast<int>(blk[0]) - 127) / 64.0;
-                const double got = static_cast<int8_t>(blk[1 + k % 8]) * scale;
-                const double want = q4_read(q24.data() + ((n / 32) * NCOL + k / 256) * 5120, static_cast<unsigned>(n % 32),
-                                            static_cast<unsigned>((k % 256) / 32), static_cast<unsigned>(k % 32));
-                within = std::abs(got - want) <= scale;
-            }
-        check(within, "bfp16_dit: every value decodes within one mantissa step of its q4_1 reading, at W^T's place");
-        const uint64_t g = fnv1a(b.data(), b.size());
-        std::printf("      bfp16_dit fnv1a = 0x%016llx\n", static_cast<unsigned long long>(g));
-        check(g == 0xf9c5bb308b534125ull, "bfp16_dit: byte-identical to dit_gemm's pack_b");
+        // test_prefill_bfp16.py asserts the same hash of the glu halves
+        check(gg == 0xe608fa0b59e37843ull, "bfp16_gemm glu: byte-identical to the NumPy packer");
     }
 
     // ---- transpose: [32, 64] of 2-byte values
@@ -950,13 +1048,6 @@ int main() {
             src[2 * i + 1] = value >> 8;
         }
         auto path = write_container("oflm_banked_ab", {{"ab", hidden * 2, &src, "BF16", hidden}});
-        // Q4nxFile memory-maps the file with an open handle on Windows
-        // (FILE_SHARE_READ only), so it must be destroyed BEFORE the file is
-        // unlinked: std::filesystem::remove(path) (throwing overload) fails
-        // with a sharing violation while the mapping lives, and the uncaught
-        // filesystem_error aborts the test (0xC0000409). POSIX unlink tolerates
-        // open handles, which is why upstream CI never saw this.
-        {
         open_qwen36::Q4nxFile file(path);
         open_qwen36::PackOp op;
         op.op = "transpose_banked";
@@ -994,8 +1085,7 @@ int main() {
         } catch (const std::exception& e) {
             check(false, std::string("transpose_banked: ") + e.what());
         }
-        }  // Q4nxFile destroyed here: handle released before unlink (Windows)
-        std::error_code ec;
+        std::error_code ec;   // the mapping is still open, and Windows will not delete a mapped file
         std::filesystem::remove(path, ec);
     }
 

@@ -33,10 +33,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 from ml_dtypes import bfloat16
@@ -57,7 +59,7 @@ import aie.iron as iron                              # noqa: E402
 from aie.iron.device import from_name                # noqa: E402
 from gemm_pretiled import pretiled_array             # noqa: E402
 from npue import gemm_b_layout, layout_hash          # noqa: E402
-from toolchain_provenance import write_toolchain_json  # noqa: E402
+from toolchain_provenance import write_toolchain_json, xclbin_identical_mod_uuid  # noqa: E402
 
 # THE SEQUENCE LENGTH, and the only thing in this file that decides it.
 #
@@ -233,56 +235,6 @@ def purge(markers, cols, what):
         print(f"  {what}: purged {n} cache candidate(s)")
 
 
-def xclbin_identical_mod_uuid(a: bytes, b: bytes):
-    """Do these two xclbins carry the SAME static configuration?
-
-    0029's version was `size equal and <= 80 differing bytes`, the 80 fitted
-    to one observed pair (67 bytes: a 16-byte UUID at 0x1a0, its 32-char hex
-    rendering in the build metadata, a second partition UUID, and four
-    single-byte fragments).
-
-    THE BOUND WAS FITTED TO ONE SAMPLE AND IT IS TOO TIGHT (tasks/0152). A
-    legitimate bge-base export was refused at **81** bytes, and the diff
-    showed why: BOTH UUIDs get a 32-character hex rendering, not just the
-    first, so the metadata footprint alone runs to ~110 bytes and whether a
-    given pair lands under 80 depends on how many hex digits two random UUIDs
-    happen to share. Measured across eight legitimate pairs: 70-81 bytes in
-    11-13 runs, every run <= 32 bytes.
-
-    So the test is STRUCTURAL now rather than a count. What a real divergence
-    looks like is qualitatively different: the AIE_PARTITION section carries
-    the core ELFs and the whole DMA/lock topology, so two genuinely different
-    static configurations differ in contiguous kilobytes. Metadata differs in
-    short, isolated runs. The rule is therefore:
-
-      * identical size, and
-      * no differing run longer than 32 bytes (a UUID is 16, its hex
-        rendering 32), and
-      * at most 32 runs and 192 bytes in total -- generous against the
-        measured 13 runs / 81 bytes, and still three orders of magnitude
-        below any real configuration change.
-
-    The detail string reports the run structure, not just the total, so the
-    two failure modes are distinguishable in a log written months ago.
-    """
-    if len(a) != len(b):
-        return False, f"sizes differ: {len(a)} vs {len(b)}"
-    runs = []
-    for i, (x, y) in enumerate(zip(a, b)):
-        if x == y:
-            continue
-        if runs and i == runs[-1][1] + 1:
-            runs[-1][1] = i
-        else:
-            runs.append([i, i])
-    total = sum(e - s + 1 for s, e in runs)
-    longest = max((e - s + 1 for s, e in runs), default=0)
-    detail = (f"{total} differing bytes in {len(runs)} runs, "
-              f"longest {longest} B")
-    ok = longest <= 32 and len(runs) <= 32 and total <= 192
-    return ok, detail
-
-
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=str(REPO / "runtime" / "artifacts"))
@@ -306,6 +258,12 @@ def main() -> int:
                     help="ffn_up emits BOTH halves of a gated FFN "
                          "(N = 2*intermediate), as SwiGLU/GeGLU need, while "
                          "ffn_down still takes K = intermediate. tasks/0069.")
+    ap.add_argument("--bert-gate", choices=("gelu", "silu"),
+                    help="experimental on-core gate for GTE or Nomic")
+    ap.add_argument("--bert-attention-head-major", action="store_true",
+                    help="read head-major BF16 input for the attention output projection")
+    ap.add_argument("--keep-elf-projects", action="store_true",
+                    help="export the MLIR and objects needed to compose a gated full ELF")
     ap.add_argument("--seq", type=int, default=DEFAULT_SEQ,
                     help="sequence length this design is built for. Enters "
                          "only as M = batch*seq, so it trades against --batch "
@@ -373,12 +331,20 @@ def main() -> int:
                          "Raising it trades shim BDs for fewer barriers; "
                          "tasks/0152 measures what that is worth.")
     args = ap.parse_args()
+    if args.bert_attention_head_major and (not args.bert_gate or args.seq not in (2048, 4096, 8192)):
+        ap.error("--bert-attention-head-major requires --bert-gate and a 2048-, 4096-, or 8192-token tier")
+    if args.keep_elf_projects and not args.bert_gate:
+        ap.error("--keep-elf-projects is for exports with --bert-gate")
+    if args.bert_gate and (not args.gated_ffn or not args.c_bf16 or args.int8 or
+                           (args.hidden, args.intermediate or 4 * args.hidden, args.qkv_n or 3 * args.hidden)
+                           != (768, 3072, 2304) or (args.m, args.k, args.n, args.cols) != (64, 64, 48, 8)):
+        ap.error("--bert-gate requires gated width-768 BERT and the 8-column BF16 C design")
     tiers = ([int(x) for x in args.batches.split(",")] if args.batches
              else [args.batch])
     tiers = sorted(set(tiers))
     for b in tiers:
-        if b % 4:
-            raise SystemExit(f"batch {b}: must be a multiple of 4")
+        if b <= 0:
+            raise SystemExit(f"batch {b}: must be positive")
     if max(tiers) != args.batch:
         raise SystemExit(f"--batch {args.batch} must be the largest tier "
                          f"(tiers are {tiers})")
@@ -397,7 +363,7 @@ def main() -> int:
             raise SystemExit(
                 f"--seq {args.seq} x batch tier {b} gives M = {b * args.seq}, "
                 f"which is not a multiple of m*rows = {args.m * 4}. Pick a "
-                f"tier or a seq whose product divides it.")
+                "tier or sequence length that aligns the row count.")
     if args.seq != DEFAULT_SEQ:
         print(f"  seq        {args.seq} (default {DEFAULT_SEQ}). M = "
               f"batch*seq, so tiers {tiers} give "
@@ -447,23 +413,39 @@ def main() -> int:
         c_bytes_out = 2 if args.c_bf16 else 4
 
     dirs = {}
+    gated_builds = TemporaryDirectory(prefix="bert-gate-") if args.bert_gate else None
+    gate_source_hash = 0
+    if args.bert_gate:
+        sources = Path(__file__).resolve().parents[2] / "open_kernels" / "designs" / "bert_fused"
+        names = ("gated_epilogue.cc", "bert_wide.h", f"{args.bert_gate}_lut.h", "../../include/vecmath.h")
+        gate_source_hash = int(hashlib.sha256(b"".join((sources / n).read_bytes() for n in names)).hexdigest()[:8], 16)
     for b in tiers:
         shapes_b = shapes_for(b, args.hidden, args.intermediate, args.gated_ffn,
                               args.qkv_n, args.seq)
         for name in STREAM_ORDER:
             sh = shapes_b[name]
-            mk = markers_for(sh, args.m, args.k, args.n, c_marker, a_str)
-            purge(mk, args.cols, f"{name}@b{b}")
             M, K, N = sh["M"], sh["K"], sh["N"]
-            pretiled_array.specialize(M=M, K=K, N=N, m=args.m, k=args.k,
+            design = pretiled_array.specialize(M=M, K=K, N=N, m=args.m, k=args.k,
                            n=args.n, n_aie_cols=args.cols,
                            dtype_in_str=a_str, dtype_out_str=acc_str,
                            emulate_bf16_mmul_with_bfp16=args.emulate_bfp16,
                            pretiled=True, trace_config=None, rtp=True,
                            c_bf16=args.c_bf16,
+                           bert_gate=args.bert_gate, gate_pairs=bool(args.bert_gate and name == "ffn_up"),
+                           gate_source_hash=gate_source_hash,
+                           attention_sequence=args.seq if args.bert_attention_head_major and name == "attn_out" else 0,
                            tb_max_n_rows=args.tb_rows,
-                           tg_depth=args.tg_depth).compile()
-            dirs[(name, b)] = find_cache(mk, args.cols, f"{name}@b{b}")
+                           tg_depth=args.tg_depth)
+            if gated_builds:
+                build = Path(gated_builds.name) / f"{name}_b{b}"
+                build.mkdir()
+                design.compile(xclbin_path=str(build / "final.xclbin"), inst_path=str(build / "insts.bin"))
+                dirs[(name, b)] = build
+            else:
+                mk = markers_for(sh, args.m, args.k, args.n, c_marker, a_str)
+                purge(mk, args.cols, f"{name}@b{b}")
+                design.compile()
+                dirs[(name, b)] = find_cache(mk, args.cols, f"{name}@b{b}")
             print(f"  b{b:<4} {name:<9} {str([M, K, N]):>20} -> "
                   f"{dirs[(name, b)].name}")
 
@@ -480,7 +462,7 @@ def main() -> int:
                 "static configurations diverged -- the streams do NOT share "
                 "an xclbin, refusing to export a lying artifact")
 
-    out = Path(args.out) / "gemm_rtp"
+    out = Path(args.out) / ("gemm_rtp_gated" if args.bert_gate else "gemm_rtp")
     out.mkdir(parents=True, exist_ok=True)
     for f in out.glob("insts_*.bin"):
         f.unlink()                        # never leave a stale tier behind
@@ -503,6 +485,16 @@ def main() -> int:
                                 "file": fn, "M": sh["M"], "K": sh["K"],
                                 "N": sh["N"],
                                 "src": dirs[(name, b)].name})
+            if args.bert_gate and name == "ffn_up":
+                stream_meta[-1]["output_n"] = sh["N"] // 2
+            if args.keep_elf_projects:
+                relative = Path("elf-projects") / f"{name}_b{b}"
+                destination = out / relative
+                destination.mkdir(parents=True, exist_ok=True)
+                project = dirs[(name, b)] / "final.prj"
+                for path in [project / "aie.mlir", *project.glob("*.o")]:
+                    shutil.copy2(path, destination / path.name)
+                stream_meta[-1]["elf_project"] = relative.as_posix()
 
     biggest = shapes_for(max(tiers), args.hidden, args.intermediate,
                         args.gated_ffn, args.qkv_n, args.seq)
@@ -515,7 +507,8 @@ def main() -> int:
         "M": biggest["qkv"]["M"],        # batch inference in the runtime
         "buffers": [max(sh["M"] * sh["K"] * a_bytes for sh in biggest.values()),
                     max(sh["K"] * sh["N"] * a_bytes for sh in biggest.values()),
-                    max(sh["M"] * sh["N"] * c_bytes for sh in biggest.values())],
+                    max(sh["M"] * sh["N"] * c_bytes // (2 if args.bert_gate and name == "ffn_up" else 1)
+                        for name, sh in biggest.items())],
         # The runtime must READ this, never assume it. An artifact that is
         # bf16 and says nothing looks exactly like an fp32 one to a parser
         # that defaults -- the eighth fail-open in CLAUDE.md is a literal that
@@ -580,6 +573,10 @@ def main() -> int:
         "tg_depth": args.tg_depth,
         "streams": stream_meta,
     }
+    if args.bert_gate:
+        meta["bert_gate"] = args.bert_gate
+    if args.bert_attention_head_major:
+        meta["bert_attention_head_major"] = True
     (out / "design.json").write_text(json.dumps(meta, indent=2),
                                      encoding="utf-8")
     # T39 (tasks/0106): record which toolchain built this. Sidecar, not a

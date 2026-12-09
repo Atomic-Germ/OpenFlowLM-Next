@@ -14,6 +14,9 @@ a Gemma3 that answers nonsense -- so they are pinned here.
 """
 from __future__ import annotations
 
+from dataclasses import replace
+from pathlib import Path
+
 import pytest
 
 from recipes.load import load_spec
@@ -22,7 +25,7 @@ from recipes.spec import ModelSpec
 
 
 def _spec(stem):
-    return load_spec(__import__("pathlib").Path(__file__).resolve().parents[3]
+    return load_spec(Path(__file__).resolve().parents[3]
                      / "open_kernels" / "recipes" / "specs" / f"{stem}.json")
 
 
@@ -51,7 +54,6 @@ def test_reads_gguf_names_both_gguf_quant_laws():
     """`q4_1_f32` (the dropped f32 twin) and `q4_1_gguf` (the q4_1 law with GGUF ops) both
     mean "these weights are a GGUF file"; every decision that asks that must use the
     predicate, not one of the names."""
-    from dataclasses import replace
     s = _spec("qwen3-4b")
     for q, want in (("q4_1", False), ("q4_1_f32", True), ("q4_1_gguf", True), ("q8", False)):
         assert replace(s, quant=q).reads_gguf is want, q
@@ -68,9 +70,9 @@ def test_the_moe_gguf_section_packs_three_d_experts():
     g = m["gguf"]
     for lt in ("linear_attention", "full_attention"):
         pool = [o["op"] for o in g["layer_types"][lt]["pack"]["pool"]]
-        assert pool[:2] == ["expert_stripes_gguf", "expert_down_gguf"]
-        assert pool[2:5] == ["std_perm_gguf"] * 3
-        assert "transpose" in [o["op"] for o in g["layer_types"][lt]["pack"]["consts"]]
+        assert pool[:2] == ["q35_stripes", "q35_down"]       # Q4_K experts keep their codes
+        assert pool[2:5] == ["q35_mat"] * 3
+        assert "q35_t" in [o["op"] for o in g["layer_types"][lt]["pack"]["consts"]]
         # the container plan keeps its own readers
         base = [o["op"] for o in m["layer_types"][lt]["pack"]["pool"]]
         assert base[:2] == ["expert_stripes", "expert_down"]
@@ -98,12 +100,15 @@ def test_a_qwen2vl_checkpoint_hashes_to_its_text_sibling():
     hash to the plain text set -- otherwise every VL model needs a duplicate kernel set
     that differs in nothing the NPU executes."""
     vl = ModelSpec.from_gguf_metadata(QWEN25VL_GGUF)
-    text = _spec("qwen25-3b")
+    shipped = _spec("qwen25-3b")
+    text = replace(shipped, intermediate=11008)
     assert vl.family == "qwen2" and text.family == "qwen2"
     assert (vl.hidden, vl.num_layers, vl.intermediate) == (2048, 36, 11008)
     assert vl.rope_theta == text.rope_theta == 1_000_000.0
     assert vl.qk_norm is False
     assert vl.kernel_hash() == text.kernel_hash()
+    assert shipped.intermediate == 11264
+    assert vl.kernel_hash() != shipped.kernel_hash()
 
 
 def test_a_speculative_mtp_tail_is_not_part_of_the_kernel_geometry():

@@ -10,12 +10,12 @@
 // MIT. See open_kernels/PROVENANCE.md.
 //
 // MODIFIED for Whisper's encoder (NpuEmbeddings tasks/0180 Parts 5 and 7):
-//   - apply_length_mask(): a key-length mask (compile-time valid_len, 1500 of
-//     1536 rows), run unconditionally on the non-causal path. Upstream masks
-//     only causally, so zero-padded keys took softmax mass.
+//   - apply_length_mask(): a key-length mask (1500 of 1536 rows for Whisper,
+//     with an optional runtime length for other encoders). The noncausal path
+//     uses it to prevent zero-padded keys from taking softmax mass.
 //   - FP32_STATE: the online-softmax running sum kept in fp32 (sp and its
 //     cascade-merge copies; zero_fill_sp_f32, widen_bf16_to_f32,
-//     vector_copy_32elems_f32, accum_sp_r_s_f32, div_gp_sp_f32), and the
+//     vector_copy_32elems_f32, accum_sp_r_s_f32, whisper_normalize_output), and the
 //     rescale exponential computed by a software exp2 polynomial -- copied
 //     from mlir-aie's aie_kernels/aie2p/exp2f_vec.cc (Apache-2.0 WITH
 //     LLVM-exception, attributed where it is used below) -- because
@@ -34,7 +34,7 @@
 //      tripped a bounds check, only delivered elements in the wrong order.
 //   2. IRON's default core stack (1024 B) is half of what AIR emits for
 //      this design (`stack_size = 2048` on every core, read straight off
-//      AIR's own lowered MLIR). `exp_g_minus_u` below is the one function
+//      AIR's own lowered MLIR). `exp_and_sum_g` below is the one function
 //      in this file that spills onto the stack under vexp2 (~1.5 KB); on
 //      IRON's default it silently overflowed upward into this core's own
 //      buffers (gp/g/etc., allocated just above the stack) -- deterministic
@@ -87,18 +87,32 @@
 #define dv_full dv
 #endif
 
+#ifndef valid_len
+#define valid_len 2147483647 // INT32_MAX: effectively unmasked if unset
+#endif
+
+template <typename T>
+static inline aie::vector<T, 8> reduce_8x8_rows(aie::vector<T, 64> m) {
+  const auto t = aie::transpose(m, 8, 8);
+  const auto a = aie::max(t.template extract<32>(0), t.template extract<32>(1));
+  const auto b = aie::max(a.template extract<16>(0), a.template extract<16>(1));
+  return aie::max(b.template extract<8>(0), b.template extract<8>(1));
+}
+
 // Column-major B matmul with compile-time transpose control.
 // transpose_b: true  = apply aie::transpose before mac (K DMA: inner [n_in,
 // k_in])
 //              false = load B as-is, hardware mul_8x8_8x8T transposes (V DMA:
 //              inner [k_in, n_in])
-// A and C are always column-major tiled.
+// A and C are always column-major tiled. QK can also collect maxima from
+// the rounded BF16 scores before storing them.
 template <typename T_in, typename T_out, unsigned rowA, unsigned colA,
           unsigned colB, unsigned r, unsigned s, unsigned t,
-          bool transpose_b = true>
+          bool transpose_b = true, bool accumulate = true, bool store_max = false>
 static inline void matmul_vectorized_2x2_mmul(const T_in *__restrict pA,
                                               const T_in *__restrict pB,
-                                              T_out *__restrict pC) {
+                                              T_out *__restrict pC,
+                                              T_out *__restrict maxima = nullptr) {
 
   using MMUL = aie::mmul<r, s, t, T_in, T_in, accauto>;
 
@@ -108,6 +122,12 @@ static inline void matmul_vectorized_2x2_mmul(const T_in *__restrict pA,
     chess_prepare_for_pipelining chess_loop_range(2, ) {
       T_out *__restrict pC1 = pC + (z)*MMUL::size_C;
       T_out *__restrict pC2 = pC + ((z + 1)) * MMUL::size_C;
+
+      aie::vector<T_out, 64> max0, max1;
+      if constexpr (store_max) {
+        max0 = aie::broadcast<uint16_t, 64>(0xff7f).template cast_to<T_out>();
+        max1 = max0;
+      }
 
       for (unsigned j = 0; j < colB; j += 2)
 #ifdef OPT_PERF_ENABLED
@@ -119,19 +139,13 @@ static inline void matmul_vectorized_2x2_mmul(const T_in *__restrict pA,
           const T_in *__restrict pB1 = pB + (j)*colA * MMUL::size_B;
           const T_in *__restrict pB2 = pB + (j + 1) * colA * MMUL::size_B;
 
-          aie::vector<T_out, MMUL::size_C> acc_C00 =
-              aie::load_v<MMUL::size_C>(pC1);
-          aie::vector<T_out, MMUL::size_C> acc_C01 =
-              aie::load_v<MMUL::size_C>(pC1 + MMUL::size_C * rowA);
-          aie::vector<T_out, MMUL::size_C> acc_C10 =
-              aie::load_v<MMUL::size_C>(pC2);
-          aie::vector<T_out, MMUL::size_C> acc_C11 =
-              aie::load_v<MMUL::size_C>(pC2 + MMUL::size_C * rowA);
-
-          MMUL C00(acc_C00);
-          MMUL C01(acc_C01);
-          MMUL C10(acc_C10);
-          MMUL C11(acc_C11);
+          MMUL C00, C01, C10, C11;
+          if constexpr (accumulate) {
+            C00 = MMUL(aie::load_v<MMUL::size_C>(pC1));
+            C01 = MMUL(aie::load_v<MMUL::size_C>(pC1 + MMUL::size_C * rowA));
+            C10 = MMUL(aie::load_v<MMUL::size_C>(pC2));
+            C11 = MMUL(aie::load_v<MMUL::size_C>(pC2 + MMUL::size_C * rowA));
+          }
 
           for (unsigned i = 0; i < colA; ++i)
 #ifdef OPT_PERF_ENABLED
@@ -171,15 +185,27 @@ static inline void matmul_vectorized_2x2_mmul(const T_in *__restrict pA,
               C11.mac(A1, B1);
             }
 
-          aie::store_v(pC1, C00.template to_vector<T_out>());
+          const auto v00 = C00.template to_vector<T_out>();
+          const auto v01 = C01.template to_vector<T_out>();
+          const auto v10 = C10.template to_vector<T_out>();
+          const auto v11 = C11.template to_vector<T_out>();
+          aie::store_v(pC1, v00);
           pC1 += MMUL::size_C * rowA;
-          aie::store_v(pC1, C01.template to_vector<T_out>());
+          aie::store_v(pC1, v01);
           pC1 += MMUL::size_C * rowA;
-          aie::store_v(pC2, C10.template to_vector<T_out>());
+          aie::store_v(pC2, v10);
           pC2 += MMUL::size_C * rowA;
-          aie::store_v(pC2, C11.template to_vector<T_out>());
+          aie::store_v(pC2, v11);
           pC2 += MMUL::size_C * rowA;
+          if constexpr (store_max) {
+            max0 = aie::max(aie::max(max0, v00), v01);
+            max1 = aie::max(aie::max(max1, v10), v11);
+          }
         }
+      if constexpr (store_max) {
+        aie::store_v(maxima + z * 8, reduce_8x8_rows(max0));
+        aie::store_v(maxima + (z + 1) * 8, reduce_8x8_rows(max1));
+      }
     }
 
   event1();
@@ -313,7 +339,7 @@ matmul_vectorized_2x2_mmul_rt(const T_in *__restrict pA,
 
 // bf16 MatMul kernel with bf16 outputs.
 // transpose_b: controls whether B blocks are software-transposed before mac.
-template <unsigned m, unsigned k, unsigned n, bool transpose_b = true>
+template <unsigned m, unsigned k, unsigned n, bool transpose_b = true, bool accumulate = true>
 static inline void
 matmul_vectorized_8x8x8_bf16_bf16(const bfloat16 *__restrict pA,
                                   const bfloat16 *__restrict pB,
@@ -327,7 +353,7 @@ matmul_vectorized_8x8x8_bf16_bf16(const bfloat16 *__restrict pA,
 
 #ifdef AIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16
   return matmul_vectorized_2x2_mmul<bfloat16, bfloat16, (m / r), (k / s),
-                                    (n / t), r, s, t, transpose_b>(pA, pB, pC);
+                                    (n / t), r, s, t, transpose_b, accumulate>(pA, pB, pC);
 #else
   return matmul_vectorized_2x2_mmul_rt<bfloat16, bfloat16, (m / r), (k / s),
                                        (n / t), r, s, t>(pA, pB, pC,
@@ -345,16 +371,21 @@ matmul_vectorized_8x8x8_bf16_bf16(const bfloat16 *__restrict pA,
 #define dk_full dk
 #endif
 
-constexpr double constexpr_sqrt_dk = (dk_full == 64)    ? 8.0
+constexpr double constexpr_sqrt_dk = (dk_full == 32)    ? 5.656854249492381
+                                     : (dk_full == 64)  ? 8.0
                                      : (dk_full == 128) ? 11.313708498984761
                                      : (dk_full == 256) ? 16.0
                                      : (dk_full == 512) ? 22.627416997969522
                                                         : 8.0;
-static_assert(dk_full == 64 || dk_full == 128 || dk_full == 256 ||
+static_assert(dk_full == 32 || dk_full == 64 || dk_full == 128 || dk_full == 256 ||
                   dk_full == 512,
               "Unsupported dk_full value: update constexpr_sqrt_dk");
 
+#ifdef FA_ATTENTION_SCALE_ONE
+#define log2e 1.44269504089
+#else
 #define log2e (1.44269504089 / constexpr_sqrt_dk)
+#endif
 
 __attribute__((always_inline)) v8bfloat16 getExpBf16(v8bfloat16 x) {
 
@@ -388,7 +419,8 @@ template <int n>
 static inline __attribute__((always_inline)) void
 exp_g_minus_u_cols(bfloat16 *__restrict p, aie::vector<bfloat16, 32> uvec,
                    aie::vector<bfloat16, 32> lowest_vec,
-                   aie::vector<bfloat16, 16> log2e_vec16) {
+                   aie::vector<bfloat16, 16> log2e_vec16,
+                   aie::accum<accfloat, 32> &sum) {
   constexpr int block_stride = lqp * 8;
   using V = aie::vector<bfloat16, 32>;
   V v[n];
@@ -407,9 +439,23 @@ exp_g_minus_u_cols(bfloat16 *__restrict p, aie::vector<bfloat16, 32> uvec,
     v[cb] = d;
   }
 #pragma clang loop unroll(full)
-  for (int cb = 0; cb < n; cb++)
+  for (int cb = 0; cb < n; cb++) {
     aie::store_v(p + cb * block_stride, v[cb]);
+    // Keep the original column-block accumulation order.
+    sum = aie::add(sum, v[cb]);
+  }
 }
+
+#if FP32_STATE && lqp == 64 && lkp == 64 && dk_full == 64 && !defined(FA_ATTENTION_SCALE_ONE)
+#include "rescale_bf16.hpp"
+#define WHISPER_RESCALE_LOOKUP 1
+#else
+#define WHISPER_RESCALE_LOOKUP 0
+#endif
+
+#ifdef WHISPER_FA_PACKED_QK
+#include "packed_qk.hpp"
+#endif
 
 extern "C" {
 
@@ -425,6 +471,12 @@ extern "C" {
 #endif
 
 // Copy tile_size_q×dk elements from src to dst (single-pass vector copy)
+#ifdef WHISPER_FA_PACKED_QK
+void copy_tile_packed_qk(const uint32_t *src, uint32_t *dst) {
+  for (int word = 0; word < 1152; word += 16)
+    aie::store_v(dst + word, aie::load_v<16>(src + word));
+}
+#else
 void copy_tile(bfloat16 *src, bfloat16 *dst) {
   SET_ROUNDING();
   constexpr int VecLen = 32;
@@ -439,6 +491,7 @@ void copy_tile(bfloat16 *src, bfloat16 *dst) {
       pd += VecLen;
     }
 }
+#endif
 
 // Copy the lc-th tile_size_q×dk tile out of a 2-tile src buffer into dst.
 // Mirrors the per-column q offset (q + col*lq*dh): a 2-way Q broadcast
@@ -474,8 +527,28 @@ void matmul_a_b_bf16(bfloat16 *a_in, bfloat16 *b_in, bfloat16 *out) {
   // A: [lqp, dk] = [32, 64]
   // B: [lkp, dk] = [96, 64]  (K row-major, aie::transpose per block)
   // Out: [lqp, lkp] = [32, 96]
+    // QK owns this scratch tile and overwrites its previous contents.
+#ifdef AIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16
+  matmul_vectorized_8x8x8_bf16_bf16<lqp, dk, lkp, true, false>(a_in, b_in, out);
+#else
+  zero_vectorized<bfloat16, lqp, lkp, 32>(out);
   matmul_vectorized_8x8x8_bf16_bf16<lqp, dk, lkp>(a_in, b_in, out);
+#endif
 }
+
+#ifdef WHISPER_FA_PACKED_QK
+void whisper_qk_and_max(const bfp16ebs8 *q, const bfp16ebs8 *k,
+                        bfloat16 *score, bfloat16 *maxima) {
+  SET_ROUNDING();
+  packed_qk_and_max(q, k, score, maxima);
+}
+#else
+void whisper_qk_and_max(bfloat16 *q, bfloat16 *k, bfloat16 *score, bfloat16 *maxima) {
+  SET_ROUNDING();
+  matmul_vectorized_2x2_mmul<bfloat16, bfloat16, lqp / 8, dk / 8, lkp / 8,
+                             8, 8, 8, true, false, true>(q, k, score, maxima);
+}
+#endif
 
 void matmul_g_b_bf16(bfloat16 *g_in, bfloat16 *b_in, bfloat16 *out) {
   SET_ROUNDING();
@@ -500,6 +573,11 @@ void matmul_g_b_bf16(bfloat16 *g_in, bfloat16 *b_in, bfloat16 *out) {
       g_in, b_in, out);
 }
 
+void whisper_first_matmul_g_b(bfloat16 *g, bfloat16 *v, bfloat16 *gp) {
+  SET_ROUNDING();
+  matmul_vectorized_8x8x8_bf16_bf16<lqp, lkp, dv, false, false>(g, v, gp);
+}
+
 void zero_fill_gp_bf16(bfloat16 *c_out) {
   SET_ROUNDING();
   // Buffer shape: [lqp, dv] = [32, 64]
@@ -510,12 +588,6 @@ void zero_fill_sp_bf16(bfloat16 *c_out) {
   SET_ROUNDING();
   // Buffer shape: [lqp, 1] = [32, 1]
   zero_vectorized<bfloat16, lqp, 1, 32>(c_out);
-}
-
-void zero_fill_g_bf16(bfloat16 *c_out) {
-  SET_ROUNDING();
-  // Buffer shape: [lqp, lkp] = [32, 96]
-  zero_vectorized<bfloat16, lqp, lkp, 32>(c_out);
 }
 
 void neg_inf_fill_up_bf16(bfloat16 *c_out) {
@@ -552,11 +624,7 @@ void max_g_bf16(bfloat16 *in, bfloat16 *out) {
       chess_prepare_for_pipelining chess_loop_range(8, ) {
         m = aie::max(m, aie::load_v<64>(p + cb * block_stride));
       }
-    aie::vector<bfloat16, 64> t = aie::transpose(m, 8, 8);
-    aie::vector<bfloat16, 32> a = aie::max(t.extract<32>(0), t.extract<32>(1));
-    aie::vector<bfloat16, 16> b = aie::max(a.extract<16>(0), a.extract<16>(1));
-    aie::vector<bfloat16, 8> c = aie::max(b.extract<8>(0), b.extract<8>(1));
-    aie::store_v(out + rb * 8, c);
+    aie::store_v(out + rb * 8, reduce_8x8_rows(m));
   }
 }
 
@@ -578,9 +646,10 @@ void maximum_up_u_bf16(bfloat16 *up, bfloat16 *u) {
   }
 }
 
-void exp_g_minus_u(bfloat16 *u, bfloat16 *g) {
+void exp_and_sum_g(bfloat16 *u, bfloat16 *g, bfloat16 *s) {
   SET_ROUNDING();
-  // G = exp(G - u) in-place. G is column-major 8x8 tiled.
+  // Convert G in-place and accumulate its row sums from the same BF16 values.
+  // G is column-major 8x8 tiled.
   // VecLen=32 processes 4 rows at once (half a block).
   // exp2 native width is 16, so split 32 into 2x16 for exp.
   // With bf16 lowest (not -inf), lowest - lowest = 0 (not NaN).
@@ -591,7 +660,7 @@ void exp_g_minus_u(bfloat16 *u, bfloat16 *g) {
   // keeps the live vectors (and the stack) bounded instead of spilling. The
   // group loop stays rolled: unrolling it too overflows the 16 KB program
   // memory.
-  static_assert(lqp % 32 == 0, "exp_g_minus_u loads u 32 rows at a time");
+  static_assert(lqp % 32 == 0, "exp_and_sum_g loads u 32 rows at a time");
   constexpr int col_blocks = lkp / 8;
   constexpr int col_chunk = exp_col_chunk(col_blocks);
   constexpr int col_chunks = col_blocks / col_chunk;
@@ -627,16 +696,25 @@ void exp_g_minus_u(bfloat16 *u, bfloat16 *g) {
   for (int gi = 0; gi < row_groups; gi++) {
     V uvec = aie::load_v<32>(u_rep + gi * 32);
     bfloat16 *__restrict p = g + gi * 32;
+    auto sum = aie::zeros<accfloat, 32>();
     if constexpr (col_chunks == 1) {
-      exp_g_minus_u_cols<col_chunk>(p, uvec, lowest_vec, log2e_vec16);
+      exp_g_minus_u_cols<col_chunk>(p, uvec, lowest_vec, log2e_vec16, sum);
     } else {
       // Rolled, so the compiler cannot hoist one chunk's loads over the
       // previous chunk's stores and keep two chunks' vectors live at once.
 #pragma clang loop unroll(disable)
       for (int c = 0; c < col_chunks; c++)
         exp_g_minus_u_cols<col_chunk>(p + c * col_chunk * block_stride, uvec,
-                                      lowest_vec, log2e_vec16);
+                                      lowest_vec, log2e_vec16, sum);
     }
+    // Reduce four rows in parallel with the same 4, 2, 1 addition tree.
+    const auto values = sum.to_vector<float>();
+    const auto pairs = aie::add(aie::filter_even(values, 4), aie::filter_odd(values, 4));
+    const auto groups = aie::add(aie::filter_even(pairs, 2), aie::filter_odd(pairs, 2));
+    const auto rows = aie::add(aie::filter_even(groups, 1), aie::filter_odd(groups, 1));
+#pragma clang loop unroll(full)
+    for (int row = 0; row < 4; ++row)
+      s[4 * gi + row] = (bfloat16)rows[row];
   }
 }
 
@@ -656,10 +734,8 @@ void exp_g_minus_u(bfloat16 *u, bfloat16 *g) {
 // therefore changes exactly two things: exp_up_minus_u's exp2 call, and
 // `sp`'s storage dtype (plus the small kernels that read/write it) -- NOT
 // `up`, NOT the G score tile (which must stay bf16 for the MMAC PV matmul
-// regardless), NOT the per-chunk `s_tmp` scratch fused_softmax itself
-// produces (fused_softmax is UNCHANGED by this variant; its own signature
-// stays all-bfloat16*, so the widen from its bf16 output into the fp32
-// running sum happens explicitly, once, via widen_bf16_to_f32 below).
+// regardless), NOT the per-chunk `s_tmp` scratch softmax produces. The widen from the BF16
+// output into the FP32 running sum happens via widen_bf16_to_f32 below.
 #ifndef FP32_STATE
 #define FP32_STATE 0
 #endif
@@ -685,8 +761,6 @@ static __attribute__((noinline)) aie::vector<float, 16>
 exp2f_poly16(aie::vector<float, 16> x) {
   constexpr int N = 16;
   x = aie::max(x, aie::broadcast<float, N>(-111.0f));
-  aie::mask<N> overflow = aie::ge(x, aie::broadcast<float, N>(128.0f));
-  x = aie::min(x, aie::broadcast<float, N>(127.999f));
   aie::vector<int32_t, N> ki = aie::to_fixed<int32_t>(x);
   aie::vector<float, N> kf = aie::to_float<float>(ki);
   aie::vector<int32_t, N> one = aie::broadcast<int32_t, N>(1);
@@ -703,14 +777,10 @@ exp2f_poly16(aie::vector<float, 16> x) {
   p = aie::add(aie::mul(p, f).to_vector<float>(),
                aie::broadcast<float, N>(0.6931471805f));
   p = aie::add(aie::mul(p, f).to_vector<float>(), aie::broadcast<float, N>(1.0f));
-  aie::vector<int32_t, N> ebits =
-      aie::upshift(aie::add(ki, aie::broadcast<int32_t, N>(127)), 23);
-  aie::vector<float, N> p2k = ebits.template cast_to<float>();
-  aie::vector<float, N> result = aie::mul(p, p2k).to_vector<float>();
-  aie::vector<int32_t, N> pos_inf_bits =
-      aie::broadcast<int32_t, N>(0x7f800000);
-  aie::vector<float, N> pos_inf = pos_inf_bits.template cast_to<float>();
-  return aie::select(result, pos_inf, overflow);
+  // Online softmax only rescales down. The lower clamp keeps every
+  // result normal, so adding the binary exponent is an exact scale.
+  return aie::add(p.template cast_to<int32_t>(), aie::upshift(ki, 23))
+      .template cast_to<float>();
 }
 #endif // FP32_STATE
 
@@ -736,22 +806,38 @@ void exp_up_minus_u(bfloat16 *up, bfloat16 *u, bfloat16 *r) {
     // Clamp extreme negative values
     diff = aie::max(diff, lowest_vec);
 #if FP32_STATE
-    // Same inputs (up/u are lossless in bf16, see comment above), same
-    // log2e-scaled argument (aie::mul of two bf16 vectors already widens
-    // through its accfloat accumulator -- to_vector<float>() on THAT accum
-    // is what the bf16 branch below already does too), but the exp2
-    // EVALUATION ITSELF now runs the software poly (exp2f_poly16, see its
-    // own comment for why aie::exp2<float> is not available on this
-    // hardware), narrowed to bf16 only at the final store.
-    aie::vector<float, VecLen> arg_f =
-        aie::mul(diff, log2e_vec).to_vector<float>();
-    aie::vector<float, VecLen> exp_val_f = exp2f_poly16(arg_f);
-    // aie::vector<float,N> has no to_vector<bfloat16>() directly -- narrow
-    // through an accfloat accumulator instead, same pattern as this
-    // toolchain's own aie_kernels/aie2p/cast_f32_bf16.cc.
-    aie::accum<accfloat, VecLen> exp_val_acc;
-    exp_val_acc.from_vector(exp_val_f);
-    aie::vector<bfloat16, VecLen> exp_val = exp_val_acc.template to_vector<bfloat16>();
+    aie::vector<bfloat16, VecLen> exp_val;
+#if WHISPER_RESCALE_LOOKUP
+    const auto magnitude = aie::bit_and(uint16_t{0x7fff}, diff.cast_to<uint16_t>());
+    if (aie::gt(magnitude, whisper_rescale::last).empty()) {
+      const auto bounded = aie::max(magnitude, whisper_rescale::first);
+      alignas(32) uint16_t indices[VecLen], output[VecLen];
+      aie::store_v(indices, aie::sub(bounded, whisper_rescale::first));
+      for (int lane = 0; lane < VecLen; ++lane)
+        chess_prepare_for_pipelining chess_loop_range(16, 16) {
+          output[lane] = whisper_rescale::table[indices[lane]];
+        }
+      exp_val = aie::load_v<VecLen>(output).cast_to<bfloat16>();
+    } else
+#endif
+    {
+      // Same inputs (up/u are lossless in bf16, see comment above), same
+      // log2e-scaled argument (aie::mul of two bf16 vectors already widens
+      // through its accfloat accumulator -- to_vector<float>() on THAT accum
+      // is what the bf16 branch below already does too), but the exp2
+      // EVALUATION ITSELF now runs the software poly (exp2f_poly16, see its
+      // own comment for why aie::exp2<float> is not available on this
+      // hardware), narrowed to bf16 only at the final store.
+      aie::vector<float, VecLen> arg_f =
+          aie::mul(diff, log2e_vec).to_vector<float>();
+      aie::vector<float, VecLen> exp_val_f = exp2f_poly16(arg_f);
+      // aie::vector<float,N> has no to_vector<bfloat16>() directly -- narrow
+      // through an accfloat accumulator instead, same pattern as this
+      // toolchain's own aie_kernels/aie2p/cast_f32_bf16.cc.
+      aie::accum<accfloat, VecLen> exp_val_acc;
+      exp_val_acc.from_vector(exp_val_f);
+      exp_val = exp_val_acc.template to_vector<bfloat16>();
+    }
 #else
     aie::vector<bfloat16, VecLen> exp_val =
         aie::exp2<bfloat16>(aie::mul(diff, log2e_vec).to_vector<float>());
@@ -785,7 +871,7 @@ void zero_fill_sp_f32(float *c_out) {
   }
 }
 
-// Widens fused_softmax's own bf16 per-chunk rowsum output (s_tmp) into a
+// Widens the BF16 per-chunk rowsum output (s_tmp) into a
 // float scratch, once, so accum_sp_r_s_f32 below can FMA it into the fp32
 // running sum without ever rounding the RUNNING TOTAL itself to bf16.
 void widen_bf16_to_f32(bfloat16 *src, float *dst) {
@@ -850,9 +936,10 @@ void accum_sp_r_s_f32(float *sp, bfloat16 *r, float *s) {
   }
 }
 
-// Gp = Gp / sp (final normalization), sp read as float, Gp stays bf16 --
-// same as div_gp_sp but reading the higher-precision running sum.
-void div_gp_sp_f32(float *sp, bfloat16 *gp) {
+// Normalize each BF16 score into the output FIFO. The memory tile then
+// converts its 8x8 blocks to rows for the next projection.
+void whisper_normalize_output(const float *sp, const bfloat16 *gp,
+                              bfloat16 *out, int first_row) {
   SET_ROUNDING();
   constexpr int VecLen = 32;
   constexpr int BlockSize = 64;
@@ -888,10 +975,17 @@ void div_gp_sp_f32(float *sp, bfloat16 *gp) {
         int off = base + cb * block_stride;
         aie::vector<bfloat16, VecLen> v = aie::load_v<VecLen>(gp + off);
         aie::accum<accfloat, VecLen> acc = aie::mul(v, sp_inv);
-        aie::store_v(gp + off, acc.to_vector<bfloat16>());
+        aie::store_v(out + off, acc.to_vector<bfloat16>());
       }
     }
   }
+  if (first_row < 0 || first_row + lqp <= valid_len)
+    return;
+  const auto zero = aie::zeros<bfloat16, ColsPerBlock>();
+  const int live_rows = first_row < valid_len ? valid_len - first_row : 0;
+  for (int cb = 0; cb < col_blocks; ++cb)
+    for (int row = live_rows; row < lqp; ++row)
+      aie::store_v(out + cb * block_stride + row * ColsPerBlock, zero);
 }
 #endif // FP32_STATE
 
@@ -939,46 +1033,6 @@ void mul_r_gp(bfloat16 *r, bfloat16 *gp) {
       for (int cb = 0; cb < col_blocks; cb++)
         aie::store_v(p + cb * block_stride, v[cb]);
     }
-  }
-}
-
-void sum_g(bfloat16 *g, bfloat16 *s) {
-  SET_ROUNDING();
-  // s = sum(G, axis=-1, keepdims=True)
-  // G is column-major 8×8 tiled. VecLen=32 loads 4 rows at once.
-  constexpr int VecLen = 32;
-  constexpr int BlockSize = 64;
-  constexpr int ColsPerBlock = 8;
-  constexpr int RowsPerBlock = 8;
-  constexpr int col_blocks = lkp / ColsPerBlock;
-  constexpr int row_blocks = lqp / RowsPerBlock;
-  constexpr int block_stride = lqp * ColsPerBlock;
-
-  bfloat16 *__restrict ps = s;
-  for (int rb = 0; rb < row_blocks; rb++) {
-    for (int half = 0; half < 2; half++) {
-      // Accumulate sum across column blocks for 4 rows
-      aie::accum<accfloat, VecLen> sum_acc = aie::zeros<accfloat, VecLen>();
-      int base = rb * BlockSize + half * VecLen;
-      for (int cb = 0; cb < col_blocks; cb++)
-        chess_prepare_for_pipelining chess_loop_range(8, ) {
-          aie::vector<bfloat16, VecLen> v =
-              aie::load_v<VecLen>(g + base + cb * block_stride);
-          sum_acc = aie::add(sum_acc, v);
-        }
-      // Reduce each 8-element row slice to get per-row sum.
-      // Use f32 for reduce_add to preserve precision.
-      aie::vector<float, VecLen> sum_v = sum_acc.to_vector<float>();
-      aie::vector<float, 8> r0 = sum_v.extract<8>(0);
-      aie::vector<float, 8> r1 = sum_v.extract<8>(1);
-      aie::vector<float, 8> r2 = sum_v.extract<8>(2);
-      aie::vector<float, 8> r3 = sum_v.extract<8>(3);
-      ps[half * 4 + 0] = (bfloat16)aie::reduce_add(r0);
-      ps[half * 4 + 1] = (bfloat16)aie::reduce_add(r1);
-      ps[half * 4 + 2] = (bfloat16)aie::reduce_add(r2);
-      ps[half * 4 + 3] = (bfloat16)aie::reduce_add(r3);
-    }
-    ps += RowsPerBlock;
   }
 }
 
@@ -1069,17 +1123,47 @@ void div_gp_sp(bfloat16 *sp, bfloat16 *gp) {
   }
 }
 
-// Fused softmax: delegates to existing optimized VecLen=32 kernels.
-// On return: up=new_max, sp=sum(exp(G)), r=rescale_factor, G=exp(G-max).
-void fused_softmax(bfloat16 *g, bfloat16 *up, bfloat16 *sp, bfloat16 *r) {
+#if defined(FA_RUNTIME_VALID_LEN) && FA_RUNTIME_VALID_LEN
+void apply_length_mask(bfloat16 *g, int32_t kv_block_idx, int32_t key_length);
+#define WHISPER_LENGTH_PARAM , int32_t key_length
+#define WHISPER_LENGTH_ARG , key_length
+#else
+void apply_length_mask(bfloat16 *g, int32_t kv_block_idx);
+#define WHISPER_LENGTH_PARAM
+#define WHISPER_LENGTH_ARG
+#endif
+
+static inline void whisper_mask_and_max(bfloat16 *g, bfloat16 *row_max,
+                                        int32_t kv_block_idx WHISPER_LENGTH_PARAM) {
+#if !defined(FA_RUNTIME_VALID_LEN) || !FA_RUNTIME_VALID_LEN
+  constexpr int32_t key_length = valid_len;
+#endif
+  if ((kv_block_idx + 1) * lkp > key_length) {
+    apply_length_mask(g, kv_block_idx WHISPER_LENGTH_ARG);
+    max_g_bf16(g, row_max);
+  }
+}
+
+// Update the running maximum and reuse each exponent vector for the rowsum.
+// QK already reduced the BF16 scores. Only the padded key tile needs a
+// second reduction after masking.
+void whisper_softmax_with_max(bfloat16 *g, bfloat16 *up, bfloat16 *sp, bfloat16 *r,
+                             int32_t kv_block_idx WHISPER_LENGTH_PARAM) {
   SET_ROUNDING();
-  max_g_bf16(g, r);
+  whisper_mask_and_max(g, r, kv_block_idx WHISPER_LENGTH_ARG);
   maximum_up_u_bf16(up, r);
-  exp_g_minus_u(r, g);
   exp_up_minus_u(up, r, sp);
   vector_copy_32elems(0, r, up);
   vector_copy_32elems(0, sp, r);
-  sum_g(g, sp);
+  exp_and_sum_g(up, g, sp);
+}
+
+void whisper_first_softmax(bfloat16 *g, bfloat16 *up, bfloat16 *sp, bfloat16 *r,
+                           int32_t kv_block_idx WHISPER_LENGTH_PARAM) {
+  SET_ROUNDING();
+  whisper_mask_and_max(g, r, kv_block_idx WHISPER_LENGTH_ARG);
+  vector_copy_32elems(0, r, up);
+  exp_and_sum_g(up, g, sp);
 }
 
 void add_gp_g(bfloat16 *gp, bfloat16 *g) {
@@ -1128,13 +1212,15 @@ void add_gp_g(bfloat16 *gp, bfloat16 *g) {
 //
 // Called UNCONDITIONALLY in the non-causal path (attn_npu2.py wires it in
 // regardless of `causal`) -- there is nothing else that would mask a padded
-// key. With valid_len >= lk (the unset/no-truncation default below) every
+// key. With valid_len >= lk (the unset/no-truncation default) every
 // block is "fully valid" and the function is a no-op, so it is safe to
 // leave wired in for non-Whisper shapes too.
-#ifndef valid_len
-#define valid_len 2147483647 // INT32_MAX: effectively unmasked if unset
-#endif
+#if defined(FA_RUNTIME_VALID_LEN) && FA_RUNTIME_VALID_LEN
+void apply_length_mask(bfloat16 *g, int32_t kv_block_idx, int32_t key_length) {
+#else
 void apply_length_mask(bfloat16 *g, int32_t kv_block_idx) {
+  constexpr int32_t key_length = valid_len;
+#endif
   SET_ROUNDING();
   uint16_t neg_inf_u16 = (uint16_t)0xff80;
   bfloat16 neg_inf_val = *(bfloat16 *)&neg_inf_u16;
@@ -1143,7 +1229,7 @@ void apply_length_mask(bfloat16 *g, int32_t kv_block_idx) {
   const int32_t block_start = kv_block_idx * lkp;
 
   // 1. Whole block past the valid length: all -inf.
-  if (block_start >= valid_len) {
+  if (block_start >= key_length) {
     constexpr int VecLen = 32;
     aie::vector<bfloat16, VecLen> neg_inf_vec =
         aie::broadcast<bfloat16, VecLen>(neg_inf_val);
@@ -1156,7 +1242,7 @@ void apply_length_mask(bfloat16 *g, int32_t kv_block_idx) {
   }
 
   // 2. Whole block fully inside the valid length: nothing to mask.
-  if (block_start + lkp <= valid_len) {
+  if (block_start + lkp <= key_length) {
     return;
   }
 
@@ -1166,7 +1252,7 @@ void apply_length_mask(bfloat16 *g, int32_t kv_block_idx) {
   // follow-up could precompute sel_bits per col_blk once, outside the row
   // loop, since it never varies with `row` -- left as a documented
   // opportunity rather than taken, to keep this change small and reviewable.
-  const int32_t local_bound = valid_len - block_start; // 0 < local_bound < lkp
+  const int32_t local_bound = key_length - block_start; // 0 < local_bound < lkp
   aie::vector<bfloat16, BlkDim> mask_vec =
       aie::broadcast<bfloat16, BlkDim>(neg_inf_val);
 

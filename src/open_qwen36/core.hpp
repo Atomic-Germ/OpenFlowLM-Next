@@ -48,6 +48,7 @@
 #include "open_qwen36/manifest.hpp"
 #include "open_qwen36/pools.hpp"
 #include "open_qwen36/q4nx_file.hpp"
+#include "open_qwen36/tap_ring.hpp"
 #include "open_qwen36/weight_file.hpp"
 #include "stream_patch.hpp"
 #include "open_qwen36/prefill_precision.hpp"
@@ -63,7 +64,7 @@ struct CoreConfig {
     size_t max_ctx = 4096;   ///< KV rows per attention layer and RoPE records: the context capacity
     unsigned timeout_ms = 60000;  ///< per dispatch; 0 blocks
     bool verbose = true;
-    std::string prefill_mode;  ///< OPEN-PREFILL-MODE: fast | lean | bfp16, "" = the default route (core.cpp kDefaultPrefillRoute)
+    std::string prefill_mode = "fast";  ///< OPEN-PREFILL-MODE: fast | lean (accurate is lean) | bfp16
     prefill_precision_switch::Mode prefill_precision =
         prefill_precision_switch::kDefault;  ///< OPEN-PREFILL-PRECISION: products per projection
     /// PHASE 23 attribution: when non-empty, ONLY these projection roles run
@@ -74,6 +75,8 @@ struct CoreConfig {
     prefill_precision_switch::Mode prefill_role_mode =
         prefill_precision_switch::Mode::three_term;  ///< what the named roles run
     bool draft = false;      ///< pack the model's draft adapter (uno.q4nx) if it has one; off unless asked (OPEN-UNO-DECODE)
+    bool verify = false;     ///< load the verify pass when every layer has one (OPEN-VERIFY-ROWS-QWEN36MOE); also OFLM_OPEN_VERIFY=1
+    bool mtp = false;        ///< load the MTP layer when the GGUF has one and verify is on (OPEN-SPEC-MTP-QWEN36MOE); also OFLM_OPEN_MTP=1
 };
 
 /// Everything a request needs to be resumed later (the app's checkpoint/restore).
@@ -124,10 +127,11 @@ struct StepTiming {
     double moe_run_ms = 0;    ///< the mx dispatch itself
     double moe_read_ms = 0;   ///< xres back
     double shared_ms = 0;     ///< the shared expert over the block (its GEMMs are in part0)
+    double qkv_scatter_ms = 0;  ///< Stage 2.5 Gate A: y_qkv3 columns into gact Q/K/V rows + the device sync (used to sit inside gemm_tr_ms)
     double prep_ms = 0;       ///< OPEN-PREFILL-GLUE-PREP: the prep dispatches (rope, Q pack, cache write), host-blocked time
     double rope_ms = 0, qpack_ms = 0, qsync_ms = 0;   ///< the host path's rope + cache write, Q pack, and the Q / cache syncs (of mid)
-    double qkv_scatter_ms = 0;  ///< Stage 2.5 Gate A: y_qkv3 columns into gact Q/K/V rows + the device sync (used to sit inside gemm_tr_ms)
-    /// per layer-major dense GEMM step: the host stage before it, its pack, syncs, NPU wait, untile and the stage after
+    /// per layer-major dense GEMM step (the attn_fa route): the host stage before it, its pack, syncs, NPU wait, untile
+    /// and the stage after
     struct GemmStageMs { double prep = 0, pack = 0, sync = 0, wait = 0, untile = 0, post = 0; };
     GemmStageMs gemm_stage[6];
 };
@@ -168,6 +172,8 @@ public:
     /// Pack every layer's pools and consts straight into resident device
     /// buffers. Minutes on first touch of a 22 GB file, ~1 min warm.
     void load_weights(const std::function<void(int done, int total)>& progress = {});
+    /// The weight file a Core reads from `model_dir`: model.gguf only when no model.q4nx is there.
+    static bool reads_gguf(const std::string& model_dir);
 
     /// Start a new context: zero the linear states, position 0.
     void reset();
@@ -210,6 +216,7 @@ public:
     bool mrope_active() const { return mrope_on_; }
     /// config.json's image_token_id (-1 when the model has none).
     int image_token_id() const { return image_token_id_; }
+    int video_token_id() const { return video_token_id_; }
     /// Time every kernel the layer's block route names under conditions the route puts them
     /// in, to say where a dispatch's time goes. Writes its table to stderr; needs
     /// load_weights(), and the buffers' contents do not affect the timing.
@@ -273,29 +280,6 @@ public:
     /// only: it is how you tell a stage that computes the wrong thing from a stage that
     /// never ran, without inferring either from the logits.
     void read_act(int layer, size_t off, size_t n, uint8_t* dst);
-
-    // ---- Phase 26: the block-vs-sequential oracle's view of the persistent state ----
-    //
-    // Bring-up only, like read_act: nothing on the production path calls these, and the
-    // default route is untouched by their existence. They exist because the oracle has to
-    // compare the state a block produces against the state a token-at-a-time run produces,
-    // and because it has to PROVE production does not write outside its own region rather
-    // than infer it from the numbers.
-    /// The state BO's real size for this layer. A `linear` layer's BO is the manifest's
-    /// `state_bytes`; a `kv` layer's is `(max_ctx + slack) * state_row`, which is why this
-    /// is a call and not a manifest field lookup.
-    size_t state_region_bytes(int layer) const;
-    /// `n` bytes of a layer's state BO at `off`, straight off the device.
-    void read_state(int layer, size_t off, size_t n, uint8_t* dst);
-    /// Bring-up: read part of a named GLOBAL buffer (the position records `ptab`, xres, hn).
-    /// The position record lives in a global rather than a layer's state, so read_state
-    /// cannot reach it, and Phase 29's addressing probe needs the cos/sin the engine
-    /// actually wrote at a high position rather than a re-derivation of them.
-    void read_global(const std::string& name, size_t off, size_t n, uint8_t* dst);
-    /// Fill [off, off+n) of a layer's state BO with `pattern` and push it to the DEVICE
-    /// before the run. A region production must not touch can then be read back and
-    /// required to be unchanged. Destroys whatever was there: bring-up only.
-    void write_state_canary(int layer, size_t off, size_t n, uint8_t pattern);
     /// T = gemm_block_t() tokens through every layer on the block route: the
     /// projections as whole-array GEMM dispatches, the stages between them
     /// per layer-type kind (dense: T single-token attention dispatches and
@@ -304,7 +288,7 @@ public:
     /// pads a short tail with any in-range id and passes the REAL count as
     /// `t_real`: only those tokens touch the state, and only they advance the
     /// position. Logits, like step(), only for the last real token, only when
-    /// asked.
+    /// asked. The fused GLU route processes the block with the layer-major schedule.
     void step_gemm_block(const std::vector<int>& ids, size_t t_real, bool want_logits);
     /// The WHOLE prompt on the block route, layer-major: every T-wide block through
     /// layer l's projections and host stages before layer l + 1, with the layer's MoE
@@ -314,36 +298,39 @@ public:
     /// (at 2582 tokens: ~81 of its tokens a layer instead of ~8, so the visits an
     /// expert costs fall by the same factor). The caller passes the prompt unpadded;
     /// the tail block is padded here with the last id, exactly as the caller did.
-    /// Only for the MoE kinds (linear / full) -- layer_major_ok() says so.
+    /// The MoE kinds (linear / full) here; the dense kind goes to step_gemm_prompt_dense --
+    /// layer_major_ok() says whether either can run.
     void step_gemm_prompt(const std::vector<int>& ids, bool want_logits);
-    /// Whether step_gemm_prompt() can RUN this kernel set: a block route whose every layer
-    /// carries a gemm_block program. This is a capability, not a preference, and it ignores
-    /// OFLM_OPEN_LAYER_MAJOR on purpose -- an operator cannot force a schedule onto a set
-    /// with no kernels for it. The force is applied in layer_major_preferred().
+    /// step_gemm_prompt with input rows and M-RoPE positions of the caller's (OPEN-VISION-BLOCK): row t is
+    /// embeds[t] (hidden floats: an image patch from the vision tower) when that is not null, else token
+    /// ids[t]'s embedding, and turns by the (t, h, w) position at mpos[3 t]. Starts the M-RoPE counter
+    /// (mrope_begin) and leaves it at `next_mpos`, the position the next text token takes. The MoE layer-major
+    /// route only (moe_layer_major_ok()); a text prompt after an image goes through step_gemm_prompt, which
+    /// takes the counter's positions by itself.
+    void step_gemm_prompt_mrope(const std::vector<int>& ids, const std::vector<const float*>& embeds,
+                                const std::vector<int64_t>& mpos, int64_t next_mpos, bool want_logits);
+    /// Whether step_gemm_prompt() can run this kernel set: a block route whose every
+    /// layer is a MoE kind, or the dense kind where dense_layer_major_ok() says so, and
+    /// OFLM_OPEN_LAYER_MAJOR not set to 0 -- or GPT-OSS's own route (gptoss_prefill_ok()).
     bool layer_major_ok() const;
-    bool host_attn_fits() const;
-
-    /// Whether layer-major is also the schedule to USE for this kernel set, which is a
-    /// different question from whether it can run.
-    ///
-    /// `step_gemm_prompt` pads the prompt to whole blocks (`TOT = B * T`) and runs every one
-    /// of them at full width, while the block loop steps a short tail token by token. For a
-    /// kernel set whose layers carry no routed experts, the layer-major body IS the block
-    /// body -- `layer_linear_staged` / `layer_full_staged` call the same kernels with the
-    /// same host stages -- so the only thing layer-major adds is a padded block for the
-    /// tail. Measured on Qwen3.8-27B (Phase 28.2, Phase 28.5's exact-multiple control):
-    /// block-loop is never slower and is 1.8x faster at 264 engine tokens, decaying to
-    /// parity as the tail becomes a negligible fraction of the prompt.
-    ///
-    /// For the MoE kinds the answer stays YES: there `step_gemm_prompt` runs each layer once
-    /// over the whole prompt, so one expert's weights stream once per layer instead of once
-    /// per block, which is the measured win layer-major was built for (Qwen3.6-35B).
-    ///
-    /// OFLM_OPEN_LAYER_MAJOR overrides this: `1` (or any nonzero value) selects layer-major
-    /// wherever the set is capable, and `0` disables it. Unset leaves the rule above in
-    /// force. The decision itself is `open_qwen36::layer_major::preferred()`, a pure
-    /// function, so the operator contract is tested without a device.
     bool layer_major_preferred() const;
+    /// OPEN-PREFILL-GPTOSS: the set carries GPT-OSS's block prefill (manifest gptoss_prefill) and
+    /// OFLM_OPEN_GPTOSS_PREFILL is not 0. step_gemm_prompt() then runs step_gptoss_prompt().
+    bool gptoss_prefill_ok() const { return gp_on_; }
+    /// The shortest prompt the block route takes by default: the kernel set's own crossover where it measured
+    /// one (gptoss_prefill.min_prompt), else the 64 the Qwen3.6 MoE route measured.
+    size_t block_prefill_min() const { return gp_on_ && w_->gptoss.min_prompt ? w_->gptoss.min_prompt : 64; }
+    /// The whole prompt through each layer before the next on GPT-OSS's route: q|k|v and o as
+    /// gemm_bfp16 dispatches of T tokens, attention with the sinks on the host, the router on the
+    /// host, each routed expert's gate|up and down as MXFP4 GEMM dispatches over its own tokens
+    /// (T at a time), the clamped SwiGLU and the weighted sum on the host. The KV rows land in the
+    /// cache as the decode kernels keep them (bf16), so decode continues from pos + ids.size().
+    void step_gptoss_prompt(const std::vector<int>& ids, bool want_logits);
+    /// Whether the dense attn_fa route runs the prompt (OPEN-PREFILL-ATTN-FA / OPEN-PREFILL-HOST-ATTN): every layer the
+    /// plain dense shape (no attn_block, q/k norm, window, sandwich or gate; silu), layer-major and stage-major.
+    bool dense_fa_ok() const { return fa_route_; }
+    /// The shape dense_fa_ok() needs, before the operator's switches.
+    bool dense_fa_fits() const;
     /// Validation: logits for EVERY real token of the next blocks (one lm_head pass each),
     /// read back with block_logits() -- what a position-for-position diff against the
     /// sequential path needs. Off by default; costs a tail per token.
@@ -351,9 +338,28 @@ public:
     const std::vector<std::vector<float>>& block_logits() const { return block_logits_; }
 
     // OPEN-DECODE-ROWS: step_rows writes the L rows' KV but does not move the position; the caller seeks.
-    size_t rows_l() const { return gguf_ ? 0 : man_.rows.l; }  // the rows kernels read bf16-scale pools only
+    // the loaded view's own rows: a GGUF view carries one only where its pools are what the rows kernels read
+    size_t rows_l() const { return w_ ? w_->rows.l : 0; }
     // draft: the OPEN-UNO-LORA pass, the LoRA on every row but row 0.
     void step_rows(const int* ids, int* argmax, bool want_logits = false, bool draft = false);
+    // OPEN-VERIFY-ROWS-QWEN36MOE: verify_rows() tokens through every layer in one weight pass, each row bit-identical
+    // to a decode step; writes the rows' KV and state slots but does not move the position (verify_commit does)
+    size_t verify_rows() const { return verify_on_ ? verify_rows_ : 0; }
+    /// every loaded pass's rows, ascending; the last is verify_rows() (a set may carry narrower passes too)
+    std::vector<size_t> verify_widths() const;
+    /// rows: the pass to run (0 = the widest); ids holds that many tokens
+    void step_verify(const int* ids, int* argmax, bool want_logits = false, size_t rows = 0);
+    const float* verify_logits(size_t r) const { return verify_logits_.at(r).data(); }
+    /// keep rows 0 .. n - 1 of the last step_verify: their state becomes the committed one, the position moves n
+    void verify_commit(size_t n);
+    double verify_ms() const { return verify_ms_; }
+    // OPEN-SPEC-MTP-QWEN36MOE: the GGUF's MTP layer (blk.<layers>), packed as one more full-attention layer when
+    // OFLM_OPEN_MTP=1. mtp_step writes MTP cache row `pos` from (token, h) -- h the main model's pre-norm output at
+    // position pos, token the one after it -- and returns its guess for the token after that (-1 unless want).
+    bool mtp_ready() const { return mtp_on_; }
+    int mtp_step(int token, const float* h, int pos, bool want);
+    /// the main model's pre-norm output after the last step (row 0) or verify pass (row r)
+    std::vector<float> hidden_row(bool verify, size_t r);
     bool has_draft() const { return !lora_.empty(); }
     /// The draft rows' noise ids are [1, uno_noise_bound()): the adapter's uno_noise_high, else the vocab.
     size_t uno_noise_bound() const { return noise_high_ ? noise_high_ : man_.vocab; }
@@ -369,6 +375,8 @@ public:
     size_t max_ctx() const { return cfg_.max_ctx; }
     int num_layers() const { return nl_; }
     bool is_attention_layer(int l) const { return types_[l]->state_kind == "kv"; }
+    /// Bring-up: the size of a layer's `act` scratch, for whole-buffer dumps.
+    size_t act_bytes(int l) const { return types_[l]->act_bytes; }
     const StepTiming& last_timing() const { return timing_; }
 
     // ---- OFLM_OPEN_PROFILE: per-layer accounting, for the performance plan's PR #1 ----
@@ -407,12 +415,26 @@ public:
     size_t real_vocab() const { return weights().real_vocab; }
 
     Snapshot checkpoint() const;
+    /// Save recurrent state and positions when the same device retains the KV prefix.
+    Snapshot checkpoint_recurrent() const;
     void restore(const Snapshot& s);
 
-    /// One cached row of an attention layer's K or V (bf16, kv_row / 4 elements).
+    /// One cached row of an attention layer's K or V (bf16, kv_row_bytes(layer) / 4 elements).
     void kv_row(int layer, int row, bool value, uint16_t* out);
+    /// A layer's own KV cache row in bytes; Gemma 4's global layers are wider than layout.kv_row.
+    size_t kv_row_bytes(int layer) const { return types_.at(static_cast<size_t>(layer))->state_row; }
 
     const WeightFile& file() const { return *file_; }
+
+    // ---- DFlash 2 drafter hook (OPEN-DECODE-TAPS): the drafter borrows the device, the head pool and the taps.
+    xrt::device& device() { return *dev_; }
+    xrt::bo& global_bo(const std::string& name) { return globals_.at(name); }
+    /// Keep the residual after each of `layers` (0-based) for the last `window` positions; empty = off.
+    void set_taps(const std::vector<int>& layers, size_t window = 2048);
+    size_t tap_width() const { return tap_ring_.width(); }
+    /// Position `pos`'s taps (f32, valid until the next pass), or nullptr.
+    const float* tap_row(long pos) const { return tap_ring_.row(pos); }
+    void clear_taps() { tap_ring_.clear(); }
 
 private:
     struct Kern {
@@ -426,8 +448,19 @@ private:
         size_t slots = 0;                            ///< moebatch: expert slots the stream carries
         std::vector<stream_patch::AttnPatch> attn;
         std::vector<stream_patch::AttnRowPatch> attn_rows;   ///< attnrows: the L-row pass's sites
+        std::vector<stream_patch::AttnPatchV> attnv;         ///< attnposv: one window per verify position
+        std::vector<stream_patch::FwPatch> fw;      ///< fawpos: the K / V fills and the cores' position RTPs
+        size_t fw_hd = 0, fw_kv_ld = 0;
+        size_t fw_pos0 = ~size_t{0}, fw_win = ~size_t{0};   ///< fawpos: what the instruction BO holds now
         stream_patch::AttnGeometry geom;     ///< attnpos: the manifest's rows plus this kernel's window
-        std::map<int, xrt::run> runs;        ///< per layer: the decode walk's commands, built once and restarted
+        /// gxexpert (OPEN-PREFILL-GPTOSS): every buffer-0 address word of the stream, compiled for
+        /// expert 0, and its compiled offset -- set to offset + e * stride to run expert e
+        std::vector<std::pair<size_t, uint32_t>> gx_sites;
+        /// gxexpert: a second copy of the stream, so the expert of the next run can be patched in while this one
+        /// executes (consecutive runs of one kernel alternate between the two)
+        std::unique_ptr<xrt::bo> instr_alt;
+        bool use_alt = false;
+        bool verify = false;                 ///< a verify pass's stream: step() leaves its patches alone
         uint32_t* iw() { return instr->map<uint32_t*>(); }
     };
 
@@ -435,6 +468,8 @@ private:
     Manifest man_;
     const Manifest* w_ = nullptr;              ///< the weights view (man_ or man_.gguf.get())
     bool gguf_ = false;                        ///< the weights are a GGUF (model.gguf)
+    size_t had_block_ = 0;                     ///< OPEN-HADAMARD: PrismML's rotation block; 0 = none
+    std::vector<float> had_og_;                ///< the attention-output-wide signs the GEMM input takes first
     std::unique_ptr<WeightFile> file_;
     int nl_ = 0;
     std::vector<const LayerType*> types_;      ///< per layer
@@ -465,6 +500,12 @@ private:
     xrt::bo lora_none_;                         ///< what the verify stream's unused LoRA argument binds to
     size_t noise_high_ = 0;                     ///< the LoRA's uno_noise_high; 0 = the whole vocab
     std::map<std::string, xrt::bo> globals_;              ///< the manifest's globals (xres, ptab, lmpool, gact, ...)
+    // ---- taps (OPEN-DECODE-TAPS); the routes call tap_layer() after each layer's residual is on the host
+    std::vector<int> tap_layers_, tap_index_;
+    TapRing tap_ring_;
+    bool tap_on(int l) const { return !tap_index_.empty() && tap_index_[l] >= 0; }
+    void tap_rows(int l, const double* x, size_t n, long pos0);
+    void tap_rows(int l, const float* x, size_t n, long pos0);
     bool weights_loaded_ = false;
     int pos_ = 0;
     /// Dispatch bookkeeping, for the intermittent dx timeout. A failure needs to say
@@ -484,10 +525,13 @@ private:
     ///     only as the probe that established that. Never a default.
     /// OFLM_OPEN_SUBMIT_AHEAD sets it.
     int submit_ahead_ = 0;
-    bool run_reuse_ = true;                    ///< one-dispatch layers and a shared-context tail restart their run (OFLM_OPEN_RUN_REUSE=0 builds anew)
     int step_trace_ = 0;                       ///< OFLM_OPEN_STEP_TRACE (2 also prints one step dispatch by dispatch)
     bool merged_q41_ = false;
     bool layer_nan_ = false;                   ///< OFLM_OPEN_LAYER_NAN: per-layer xres census
+public:
+    /// --verify-check's bisection: each layer's output rows, decode (serial path) and verify alike, when set
+    std::vector<std::vector<float>>* layer_dump_ = nullptr;
+private:
     size_t dump_seq_ = 0;
     void layer_nan_check(xrt::bo& xres, int layer);                  ///< OFLM_GGUF_POOL_Q41 rewrote the gguf section onto the q4_1 twin
     /// OFLM_OPEN_SPIN_US: poll a command's state for this long before blocking on it. A PROBE,
@@ -506,8 +550,16 @@ private:
     std::vector<int> mrope_section_;          ///< empty: no M-RoPE (every model but the VLMs)
     bool mrope_interleaved_ = false;
     int image_token_id_ = -1;
+    int video_token_id_ = -1;
     bool mrope_on_ = false;
     int64_t mrope_pos_ = 0;
+    // step_gemm_prompt's M-RoPE inputs (step_gemm_prompt_mrope, or the counter after an image): row t of the
+    // prompt starting at position mpos_base_ takes mpos_block_[3 t..]; embeds_ replaces some rows' embeddings
+    const int64_t* mpos_block_ = nullptr;
+    size_t mpos_base_ = 0;
+    const std::vector<const float*>* embeds_ = nullptr;
+    /// the AttnGeom's M-RoPE fields for a block starting at position pos0 (nothing without a prompt's mpos)
+    void block_mrope(size_t pos0, host::AttnGeom& g) const;
     size_t ptab_dirty_ = 0;                    ///< rows [0, dirty) hold per-request records; reset() restores them
 
     // ---- the block route (manifest.hpp's GemmBlockProgram)
@@ -515,14 +567,18 @@ private:
     std::string prefill_route_;  ///< "fast" | "lean" on a set that carries both, "" on a set with one route
     bool moe_batch_on_ = true;   ///< the token-batched expert kernel where the set carries it (OFLM_OPEN_MOE_BATCH=0 off)
     bool attn_block_on_ = true;  ///< the attention products on the NPU where the set carries them (OFLM_OPEN_ATTN_BLOCK=0 off)
-    bool attn_fa_on_ = true;     ///< a dense set's attn_fa in place of the host attention (OFLM_OPEN_ATTN_FA=0 off)
-    size_t af_blocks_ = 0;       ///< af_q#b / af_o#b buffers allocated: one Q and one O a 256-token block
-    bool attn_prep_on_ = false;  ///< attn_fa prep stream does the bfp16 route rope / Q pack / cache write (on with the bfp16 route; OFLM_OPEN_PREFILL_PREP=0 / 1 forces)
-    bool prep_run_ = false;      ///< this prompt runs it (prep_setup)
-    size_t prep_pos0_ = 0;       ///< its first position
-    std::map<std::tuple<int, size_t, size_t>, xrt::bo> kv_sub_;   ///< (layer, block, pos0) -> the cache rows the block writes
-    layer_major::Force layer_major_force_ = layer_major::Force::Auto; ///< OFLM_OPEN_LAYER_MAJOR, as the operator set it
+    bool fa256_on_ = true;       ///< a full layer's block attention as one attn_fa256 dispatch where the set carries it (OFLM_OPEN_ATTN_FA=0 off)
+    bool layer_major_on_ = true; ///< the whole prompt through each layer before the next (OFLM_OPEN_LAYER_MAJOR=0 off)
+    /// Gemma 4 E-series block attention: 2 auto (the default, and OFLM_OPEN_ATTN_WIDE=auto): the host's while a block ends
+    /// at or before attn_wide_after_ tokens (OFLM_OPEN_ATTN_WIDE_AFTER, default 4096), fa_wide past it; never fa_wide on a
+    /// model without per-layer inputs. 1 fa_wide always (=1); 0 the host's always (OFLM_OPEN_ATTN_WIDE set to anything else).
+    int attn_wide_mode_ = 2;
+    size_t attn_wide_after_ = 4096;
+    bool attn_wide_loaded() const { return attn_wide_mode_ == 1 || (attn_wide_mode_ == 2 && w_ && w_->ple.present()); }
     bool stage_major_on_ = true; ///< each GEMM step over every block, overlapping the host (OFLM_OPEN_STAGE_MAJOR=0 off)
+    bool attn_shl_on_ = true;    ///< the staged attention's hi / lo scores as one stacked product where the set has it (OFLM_OPEN_ATTN_SHL=0 off)
+    bool gelu32_on_ = true;      ///< the bfp16 route's GELU-tanh FFN act in fp32 (gelu_bfp16_a; OFLM_OPEN_GELU32=0 keeps act_fp64)
+    int dense_layer_major_ = -1; ///< OFLM_OPEN_DENSE_LAYER_MAJOR: -1 auto (Gemma 4's set), 0 off, 1 on
     bool dispatch_log_ = false;  ///< OFLM_OPEN_DISPATCH_LOG: keep per-kernel dispatch times
     int omp_threads_ = 0;        ///< OFLM_OPEN_OMP_THREADS, or 0 for the runtime's own count
     /// Put omp_threads_ in force for the CALLING thread: omp_set_num_threads sets a
@@ -531,7 +587,6 @@ private:
     void apply_thread_budget() const;
     bool moe_redispatch_ = false;  ///< OFLM_OPEN_MOE_REDISPATCH: run each MoE pass twice and print both
     std::vector<float> gout_, sg_ug_, sg_y_;   ///< the block route's GEMM outputs, kept across layers
-    bool y_rows_ = false;   ///< gemm_phase hands `post` y as [T, N] token rows (a bfp16 step), not [N, T]
     std::map<std::string, std::vector<float>> split_y_;   ///< a split step's hi + lo, per y global (gemm_run)
     std::map<std::string, DispatchStat> dispatch_stats_;
     // Per weight name, per layer: a dedicated buffer holding a contiguous run of
@@ -539,6 +594,22 @@ private:
     // byte 0 of their own buffer; an XRT sub-buffer view is untested here).
     // Built once in load_weights() from the same host bytes the pool upload uses.
     std::map<std::string, std::vector<xrt::bo>> gemm_w_;
+    // ---- OPEN-PREFILL-GPTOSS (the route's weights live in gemm_w_ by their manifest names)
+    bool gp_on_ = false;
+    int gp_fa_mode_ = 0;                  ///< OFLM_OPEN_GPTOSS_ATTN=full | window: the NPU attention on one layer type only (a bisect)
+    bool gp_fa_on_ = false;               ///< OFLM_OPEN_GPTOSS_ATTN=host turns the NPU attention off
+    bool gp_hilo_ = true;                 ///< OFLM_OPEN_GPTOSS_HILO: activations as [hi ; lo] rows, T / 2 tokens a dispatch
+    bool gp_hilo_x_ = true;               ///< OFLM_OPEN_GPTOSS_HILO_EXPERTS: the same for the experts' GEMMs alone
+    struct GpHost {                       ///< one layer's small tensors, f32 from the GGUF
+        std::vector<float> ln, post, bqkv, bo, sinks, router, router_b, bg, bu, bd;
+    };
+    std::vector<GpHost> gp_host_;
+    struct GpScratch {                    ///< reused across layers and prompts
+        std::vector<float> a, gate, up, h, y;
+    } gp_scr_;
+    void gp_load_layer(int l);
+    void gp_layer(int l, std::vector<float>& x, size_t N, size_t pos0);
+    void gp_expert(Kern& k, uint64_t e, uint64_t stride);
     // dense: the two norm weights (bf16) the host RMSNorm reads, captured from consts
     std::vector<std::vector<uint16_t>> ln_w_bf16_, post_ln_w_bf16_;
     // dense, sandwich only (gemm_block.sandwich): the two extra norms Gemma 3's chain reads,
@@ -575,6 +646,7 @@ private:
         std::vector<float> xn;          ///< [T, hid] pre-norm rows
         std::vector<float> part[4];     ///< the GEMM output's transposed parts: qkv/z, or q/k/v/gate
         std::vector<float> og;          ///< [T, vw] or [T, qw] mid-stage output
+        std::vector<uint16_t> kvb;      ///< the 8-bit cache's rows as bf16 for the host's attention
         std::vector<float> qrope;       ///< full: attention_prep's normed, roped queries
         std::vector<float> sh;          ///< the shared expert's silu(gate) * up
         std::vector<uint16_t> qb;       ///< attention_npu: one KV group's queries as bf16
@@ -585,6 +657,9 @@ private:
         /// the dense route's token rows: o / gate / up / down outputs, silu(gate) * up, the residual
         std::vector<float> d_o, d_gate, d_up, d_down, d_h;
         std::vector<double> d_res, d_row;
+        std::vector<float> d_xn, d_xm, d_w;   ///< the entry and FFN norms' rows; a sandwich norm's f32 weight
+        std::vector<double> d_act;      ///< a whole block's act(gate) [ff, T] (c-tiled on bfp16), between gate and up
+        std::vector<float> d_un;        ///< a short block's bfp16 output untiled to [N, t] (OPEN-PREFILL-BFP16)
         std::vector<size_t> pos;        ///< attention_npu: each product row's absolute position
         /// `v` grown to at least `n` (never shrunk) and its data pointer.
         template <class T>
@@ -596,22 +671,46 @@ private:
     BlockScratch bs_;
     /// A stage-major layer's rows that outlive one step, for every block of the prompt.
     struct StageScratch {
-        std::vector<float> xn, og, h, q, gate;
+        std::vector<float> xn;  ///< the two normalization blocks in flight on the linear path
+        std::vector<float> og, h, q, gate;
     };
     StageScratch ss_;
-    /// The dense kind's layer-major rows: residual after attention, normed rows, silu(gate) * up, host K / V windows.
-    struct DenseScratch {
+    /// dense_layer_staged's rows: every block's queries and attention output, and a pair of
+    /// blocks' FFN input, residual, up output and down projection input.
+    struct DenseStaged {
+        std::vector<std::vector<float>> q, og;
+        std::vector<float> xm[2], up[2], s_hi, w_post;
+        std::vector<double> res[2];
+        std::vector<uint8_t> a[2];
+    };
+    DenseStaged ds_;
+    /// The attn_fa route's layer-major rows: residual after attention, normed rows, gate, host K / V windows, and the
+    /// next layer's input norm when the down pass fused it.
+    struct FaScratch {
         std::vector<float> og, xm, gate, K, V, q, xn_next;
         std::vector<double> res1;
     };
-    DenseScratch ds_;
-    int xn_ready_ = -1;     ///< the layer whose input norm ds_.xn_next already holds, or -1
+    FaScratch fs_;
+    int xn_ready_ = -1;     ///< the layer whose input norm fs_.xn_next already holds, or -1
+    bool y_rows_ = false;   ///< gemm_phase hands `post` y as [T, N] token rows (a bfp16 step), not [N, T]
     bool block_logits_all_ = false;
     std::vector<std::vector<float>> block_logits_;     ///< per real token of the last block, when asked
 
     std::vector<float> logits_host_;
     double rows_ms_ = 0;
     RowsPhase rows_phase_;
+    // Gemma 4's per-layer inputs (manifest `ple`), host-resident f32 because they run between dispatches
+    struct PleWeights {
+        std::vector<float> model_proj, model_norm, scalar;
+        std::vector<std::vector<float>> gate, proj, norm;
+    };
+    PleWeights ple_w_;
+    std::vector<float> ple_in_;                ///< [L * dim]: this token's per-layer inputs
+    void ple_load();
+    /// This token's per-layer inputs from its id and its scaled embedding `emb` (hidden).
+    void ple_prepare(size_t token, const float* emb);
+    /// After layer l's dispatch: xres += rms(proj(gelu(gate(xres)) * ple_l)) * norm, then *= scalar.
+    void ple_layer(int l);
     StepTiming timing_;
     /// Stage 2.5 Gate A: per-dxB-dispatch phase log (OFLM_OPEN_DXB_LOG=path.csv).
     /// Records layer,pos,patch/prep/submit/wait/read per token dispatch so the
@@ -625,6 +724,7 @@ private:
     bool profile_first_ = true;               ///< one "header" line per file, for the reader
     std::string profile_what_;                ///< "gemm-block" / "gemm-prompt" / phase-neutral "step"
     size_t profile_tokens_ = 0, profile_blocks_ = 0;
+    int profile_position_ = 0;                ///< first token position for this request row
     std::vector<LayerTiming> profile_rows_;
     StepTiming profile_base_;
     std::chrono::steady_clock::time_point profile_t0_{};
@@ -644,6 +744,11 @@ private:
     /// Split/copy/accumulate are disjoint windows around the precision fold; the dispatch
     /// time is NOT included. Written as one JSONL row per measured step/block.
     FILE* fold_profile_ = nullptr;
+    prefill_precision_switch::Role gemm_role(const Step& s, int layer) const;
+    /// The arithmetic a role runs under the current configuration.
+    prefill_precision_switch::Mode gemm_mode_for(prefill_precision_switch::Role role) const;
+    const float* gemm_dispatch(const Step& s, const float* x, size_t T, size_t K, size_t N, int layer);
+    std::map<std::string, prefill_precision::Workspace> precision_workspaces_;
     FoldProfile fold_profiler_;
     bool fold_dedup_input_split_ = false;
     /// det_step: every router record route() read this step (probs, idx, weights), per layer
@@ -668,6 +773,19 @@ private:
     bool host_attn_decode_on_ = false;
     /// Manifest::host_attention_refusal(): empty when the host attention computes this model (OPEN-HOST-ATTN-GUARD).
     std::string host_attn_refusal_;
+    bool fa_route_ = false;      ///< dense_fa_ok(): the plain dense shape's layer-major route (OFLM_OPEN_HOST_ATTN=0 off)
+    bool attn_fa_on_ = true;     ///< attn_fa in that route where the set carries it (OFLM_OPEN_ATTN_FA=0: host attention)
+    bool qwen_prompt_fa_on_ = true;
+    size_t fa_min_rows_ = 512;   ///< a window of this many rows or fewer takes the host attention (OFLM_OPEN_ATTN_FA_MIN)
+    size_t af_blocks_ = 0;       ///< af_q#b / af_o#b (and af_tbl#b / af_y#b) buffers allocated: one set a 256-token block
+    bool attn_prep_on_ = true;   ///< attn_fa's prep stream on a bfp16 qkv step (OFLM_OPEN_PREFILL_PREP=0 off)
+    bool prep_run_ = false;      ///< this prompt runs it (prep_setup)
+    size_t prep_pos0_ = 0;       ///< its first position
+    std::map<std::tuple<int, size_t, size_t>, xrt::bo> kv_sub_;   ///< (layer, block, pos0) -> the cache rows the block writes
+    struct KvShadow { xrt::bo bo; size_t rows = 0, cap = 0; };
+    std::map<uint64_t, KvShadow> kv_shadow_;   ///< 8-bit cache's bf16 copy fa_wide reads in a prefill, by cache address
+    xrt::bo* kv_shadow_cur_ = nullptr;          ///< the copy the current fa_wide dispatch reads ("kvshadow")
+    size_t kv_shadow_end_ = 0;                  ///< pos_ after the last block that kept the copies
     /// Stage 2.7 Gate A: the RUNTIME decode route selector. The 2.6 env stays
     /// as the constructor-time default (compat/debug: env on -> initial route
     /// Host); set_decode_route() overrides it any time -- including between
@@ -720,18 +838,74 @@ void step_impl(int token, const float* x, bool want_logits, const int64_t* mpos,
         double submit_ms = 0;    ///< set_arg + start
         double gap_ms = -1;      ///< host gap since the previous dispatch RETURNED (the timeout diagnostic's)
         bool ctx_change = false; ///< the dispatch before it ran in another hardware context
+        uint64_t id = 0;         ///< dispatches_ after its start: equal at the wait means nothing queued behind it
         std::chrono::steady_clock::time_point t0, t1;   ///< entry, and the moment start() returned
         xrt::run r;
         bool active() const { return k != nullptr; }
     };
-    /// Build the command (or, with `reuse`, restart this layer's last one), set its arguments and start() it. Nothing waits.
-    Inflight start_run(Kern& k, const std::vector<std::string>& args, int layer, bool reuse = false);
+    /// Build the command, set its arguments and start() it. Nothing waits.
+    Inflight start_run(Kern& k, const std::vector<std::string>& args, int layer);
     /// Wait for `f`, with run_split's timeout / "late or hung" handling, and record it in the
     /// trace. Returns {elapsed, blocked}: elapsed is start() to done (the dispatch's own cost),
     /// blocked is how long THIS call sat in wait() -- the same number serially, and the only
     /// honest one to add up once a dispatch has been running while the host did something else.
     std::pair<double, double> wait_run(Inflight& f);
     void route(Kern& k, int layer, uint64_t act_off);
+    /// A program step that is not a dispatch: moeroute2 (route) or gptoss_route.
+    void host_step(const Step& s, int layer);
+    /// GPT-OSS's router on the host between gx_att and gx_moe (manifest.hpp Step::gptoss_route).
+    void gptoss_route(const Step& s, int layer);
+    /// gptoss_route's per-layer F32 weights, read from the file on first use.
+    struct GxRouter {
+        std::vector<float> w, bias, down_bias;   ///< [experts][hidden_real], [experts], [experts][hidden_real]
+    };
+    std::map<int, GxRouter> gx_router_;
+    struct SharedQ8 {
+        host::Q8Rows ug, down;   ///< [up | gate] rows, down
+        std::vector<float> gw;   ///< the sigmoid gate's weights
+    };
+    std::map<int, SharedQ8> shared_q8_;
+    /// add == nullptr: res += shared(xm) in act. Otherwise add = shared(xm), act untouched (the overlapped decode path).
+    void shared_q8(const Step& s, int layer, float* add = nullptr, xrt::bo* actp = nullptr);
+    void route_rows(Kern& k, int layer, const std::vector<uint64_t>& offs, xrt::bo& act);
+    bool verify_on_ = false;
+    bool mtp_on_ = false;
+    const LayerType* mtp_type_ = nullptr;
+    host::Q8Rows mtp_eh_;
+    std::vector<float> mtp_enorm_, mtp_hnorm_, out_norm_;
+    double mtp_eps_ = 1e-6;
+    size_t verify_rows_ = 0;
+    std::vector<size_t> verify_narrow_rows_;   ///< the loaded narrower passes' rows, ascending
+    size_t verify_last_rows_ = 0;              ///< rows of the last step_verify, what verify_commit may keep
+    // a linear layer's state_ is a view of its ring at state_base_: a commit moves the view, not the state
+    static constexpr size_t kStateRing = 16;
+    static uint64_t slot_stride(const LayerType& lt) { return lt.verify.slot_bytes ? lt.verify.slot_bytes : lt.state_bytes; }
+    std::vector<xrt::bo> state_ring_;          ///< per layer: the kStateRing-slot parent, empty when not a ring
+    size_t state_base_ = 0;
+    std::vector<xrt::bo> vact_;                ///< per layer: the verify pass's [row][act] scratch
+    std::map<std::string, xrt::bo> vrow_sub_;  ///< `name@r` row views of the verify globals
+    std::vector<std::vector<float>> verify_logits_;
+    double verify_ms_ = 0;
+    std::vector<float> shared_add_;
+    bool recover_lost_ = true;
+    uint64_t recovered_ = 0;
+    uint64_t force_recover_at_ = 0;
+    bool in_step_ = false;
+    int lost_layer_ = -1;                        ///< a decode layer whose routed dispatch was lost, to run again
+    std::vector<xrt::run> lost_runs_;
+    std::vector<std::unique_ptr<xrt::kernel>> dead_kerns_;
+    std::vector<std::unique_ptr<xrt::hw_context>> dead_ctxs_;
+    /// xres and the recurrent state before a layer's first dispatch, in slot l & 1
+    struct Snap { int state_layer = -1, xres_layer = -1; std::vector<uint8_t> state, xres; };
+    Snap snap_[2];
+    void snapshot_state(int l);
+    void snapshot_xres(int l);
+    Snapshot checkpoint_impl(bool include_kv) const;
+    bool recoverable(const Inflight& f) const;
+    void redo_layer(int l, bool with_shared);
+    /// A lost command leaves its hardware context dead: make a new one and new kernel objects on it.
+    void rebuild_context(const std::string& ctx);
+    bool shared_overlap_ = true;
     void log(const std::string& s) const;
 
     // ---- the block route's helpers (core.cpp)
@@ -750,12 +924,6 @@ void step_impl(int token, const float* x, bool want_logits, const int64_t* mpos,
     /// mapping is returned, so a caller that is going to slice the output can transpose
     /// straight into its own arrays. Valid until the next GEMM on the same buffer.
     const float* gemm_run(const Step& s, const float* x, size_t T, size_t K, size_t N, int layer);
-    /// Which separable projection a step is, from its position in the exported program.
-    prefill_precision_switch::Role gemm_role(const Step& s, int layer) const;
-    /// The arithmetic a role runs under the current configuration.
-    prefill_precision_switch::Mode gemm_mode_for(prefill_precision_switch::Role role) const;
-    const float* gemm_dispatch(const Step& s, const float* x, size_t T, size_t K, size_t N, int layer);
-    std::map<std::string, prefill_precision::Workspace> precision_workspaces_;
     /// The tail (final norm, lm_head) for one residual row into logits_host_.
     void tail_logits(const float* row);
     void softcap_logits();                  ///< the manifest's final_logit_softcapping, in place
@@ -792,11 +960,60 @@ void step_impl(int token, const float* x, bool want_logits, const int64_t* mpos,
     /// (T dxB dispatches, or the products when the set declares attn_block.prep) -> GEMM o ->
     /// residual + post-attn RMSNorm -> GEMM gate, up -> host SwiGLU -> GEMM down -> residual.
     /// `xres` is T*hidden fp64, updated in place; t_real (0 = T) is how many of the T are real.
-    void step_gemm_block_layer(int l, std::vector<double>& xres, size_t T, size_t t_real = 0);
+    /// `stages` picks which of the three parts run -- the qkv3 GEMM (into *y_io), the attention
+    /// (*y_io -> *og_io, at position pos_) and the rest (*og_io -> xres) -- so a layer-major
+    /// prompt can run each over every block in turn; all three (the default) keep both local.
+    static constexpr int kStageQkv = 1, kStageAttn = 2, kStageRest = 4, kStageAll = 7;
+    void step_gemm_block_layer(int l, std::vector<double>& xres, size_t T, size_t t_real = 0, int stages = kStageAll,
+                               std::vector<float>* y_io = nullptr, std::vector<float>* og_io = nullptr);
+    /// step_gemm_prompt for the dense kind: the whole prompt through each layer, stage by stage
+    /// (every block's qkv3 GEMM, then every block's attention in order, then the rest), so a
+    /// layer pays its two context switches -- GEMM to attention and back -- once, not per block.
+    void step_gemm_prompt_dense(const std::vector<int>& ids, bool want_logits);
+    /// Whether the dense layer-major schedule runs: every layer the dense kind, and
+    /// OFLM_OPEN_DENSE_LAYER_MAJOR (default: on where every layer's attention is the NPU
+    /// products with Gemma 4's qkvnorm_rope host half, the only family gated on it; 1 forces it
+    /// for the other dense families, 0 turns it off) and OFLM_OPEN_LAYER_MAJOR not 0.
+    bool dense_layer_major_ok() const;
+    /// The MoE kinds' half of layer_major_ok().
+    bool moe_layer_major_ok() const;
     /// The dense route's attention as the two NPU products (OPEN-PREFILL-ATTN), for a layer
     /// whose attn_block.prep is "qknorm_rope": y_qkv3 [n_qkv3, T] in, og [T, qw] out, the
     /// layer's KV rows [pos_, pos_ + t_real) written on the host and synced to the device.
     void dense_attention_block(int l, const std::vector<float>& y_qkv3, size_t T, size_t t_real, std::vector<float>& og);
+    /// One NPU job of a pipeline(): the kernel, its arguments, the output synced back before
+    /// the job's post, and the job whose post its inputs come from (-1: none).
+    struct PipeJob {
+        Kern* k = nullptr;
+        std::vector<std::string> args;
+        std::string out;
+        size_t out_bytes = 0;
+        long dep = -1;
+        const char* tag = "";    ///< the step it is, for OFLM_OPEN_PIPE_LOG's table
+    };
+    /// OFLM_OPEN_PIPE_LOG: per step, the host's stage / post time and how long it waited on the NPU
+    /// (elapsed is start() to the wait's return, so it includes any host work done meanwhile)
+    struct PipeStat {
+        size_t n = 0;
+        double stage_ms = 0, post_ms = 0, blocked_ms = 0, elapsed_ms = 0;
+    };
+    std::map<std::string, PipeStat> pipe_stats_;
+    bool pipe_log_ = false;
+    /// The jobs in order, one run outstanding: job j + 1's inputs are staged while j runs and
+    /// j's outputs read while j + 1 runs, unless j + 1 reads what post(j) writes (dep == j),
+    /// when the two take turns. Neighbours alternate "#1" twins of their buffers. The host's
+    /// time blocked on the NPU, submits included, adds to wait_ms.
+    void pipeline(int l, const std::vector<PipeJob>& jobs, const std::function<void(size_t)>& stage,
+                  const std::function<void(size_t)>& post, double& wait_ms);
+    /// Whether step_gemm_prompt_dense runs dense_layer_staged: the dense layer-major schedule
+    /// with every layer's attention the NPU products, and OFLM_OPEN_STAGE_MAJOR not 0.
+    bool dense_staged_ok() const;
+    /// The dense layer-major prompt's layer l, step-major (OFLM_OPEN_STAGE_MAJOR): the qkv3
+    /// GEMM over every block with each block's attention host half after it, the attention
+    /// products over every (block, kv head), then o, up, gate and down over the blocks in pairs,
+    /// each through pipeline(). Every block sees step_gemm_block_layer's operations on the
+    /// same data, so the bits are the same; x[b] is block b's residual, updated in place.
+    void dense_layer_staged(int l, std::vector<std::vector<double>>& x, size_t B, size_t T, size_t N, size_t pos0);
     /// Stage 2.6 Gate B: one decode step on the host route (see
     /// host_attn_decode_on_). The layer = step_gemm_block_layer at T=1 with
     /// host attention forced; the residual rides the xres global between
@@ -805,6 +1022,11 @@ void step_impl(int token, const float* x, bool want_logits, const int64_t* mpos,
     void step_host_decode(int token, const float* x, bool want_logits);
     /// The route a step at the current position takes (internal convenience).
     inline bool decode_step_is_host() const { return decode_route_at(static_cast<size_t>(pos_ < 0 ? 0 : pos_)) == "host"; }
+    /// Gemma 4's block (kind gemma4, OPEN-PREFILL-G4): every layer's GEMMs on the NPU, attention and the per-layer
+    /// inputs' elementwise stages on the host. ple is [T, layers * dim], the block's per-layer inputs.
+    void step_block_gemma4(const std::vector<int>& ids, size_t t_real, bool want_logits);
+    void gemma4_layer(int l, std::vector<double>& xres, size_t T, size_t t_real, const std::vector<float>& ple);
+    void ple_block(const std::vector<int>& ids, const std::vector<double>& xres, size_t T, std::vector<float>& out);
     /// The MoE families' block (kinds linear / full): xres as f32 [T, hidden].
     void step_block_moe(const std::vector<int>& ids, size_t t_real, bool want_logits);
     /// The shared expert over a whole block: up|gate then down as GEMMs, silu and the
@@ -827,27 +1049,30 @@ void step_impl(int token, const float* x, bool want_logits, const int64_t* mpos,
     /// layer-major one; the cached rows below it are pulled off the device on `first` only.
     void block_layer_full(int l, float* xres, size_t T, size_t t_real, size_t pos0, size_t row0, bool first);
     /// One GEMM step over B blocks: block b + 1 runs on the NPU while post(b, [N, T] y) runs on the host.
-    /// `raw`: a bfp16 step hands post the c-tiled y itself (block_host bfp16_c_row reads it), not token rows.
-    /// `y_dev`: block b's y stays on the device in the global y_dev[b] and nothing reads it back (post is not called).
+    /// `slot` names the StepTiming::gemm_stage it adds to. `raw`: a bfp16 step hands post the c-tiled y itself
+    /// (bfp16_c_row reads it), not token rows. `before_last_post` runs once the last GEMM is done. `y_dev`: block b's
+    /// y stays on the device in the global y_dev[b] and nothing reads it back (post is not called).
     void gemm_phase(int l, const Step& s, size_t B, size_t T, size_t K, size_t N,
                     const std::function<const float*(size_t)>& prep,
                     const std::function<void(size_t, const float*)>& post, int slot = -1, bool raw = false,
                     const std::function<void()>& before_last_post = nullptr,
                     const std::vector<std::string>* y_dev = nullptr);
-    /// Decide whether the prompt's blocks go through attn_fa's prep stream and, if so, write each block's table and records.
-    void prep_setup(size_t B, size_t T, size_t N, size_t pos0);
-    /// OPEN-PREFILL-BFP16-FFN gate|up then down from H per block; one H buffer, as down(b) ends before gate|up(b + 1) starts
+    /// OPEN-PREFILL-BFP16-FFN: gate|up then down from H per block; one H buffer, as down(b) ends before gate|up(b + 1)
     void glu_phase(int l, const Step& gu, const Step& dn, size_t B, size_t T, size_t hid,
                    const std::function<const float*(size_t)>& prep,
                    const std::function<void(size_t, const float*)>& post);
+    /// The attn_fa route over the whole prompt: host or attn_fa attention, each GEMM step over every block.
+    void step_gemm_prompt_fa(const std::vector<int>& ids, bool want_logits);
+    void layer_fa_staged(int l, std::vector<double>& xres, size_t B, size_t T, size_t N, size_t pos0);
+    /// attn_fa's per-block Q / O (and with a prep stream its table / qkv y) for at least B blocks.
+    void ensure_af_blocks(size_t B);
+    /// Decide whether the prompt's blocks go through attn_fa's prep stream and, if so, write each block's table and records.
+    void prep_setup(size_t B, size_t T, size_t N, size_t pos0);
     /// block_layer_linear / block_layer_full over all B blocks, same arithmetic per block, steps reordered.
     void layer_linear_staged(int l, float* xres, size_t B, size_t T, size_t N);
     void layer_full_staged(int l, float* xres, size_t B, size_t T, size_t N, size_t pos0);
-    /// The dense kind over the whole prompt (OPEN-PREFILL-HOST-ATTN): host attention, each GEMM step over every block.
-    void step_gemm_prompt_dense(const std::vector<int>& ids, bool want_logits);
-    void layer_dense_staged(int l, std::vector<double>& xres, size_t B, size_t T, size_t N, size_t pos0);
     /// Block b's residual, post-norm and router after the out / o GEMM, into moe_ at row b * T.
-    void staged_tail(int l, size_t b, size_t T, size_t N, const float* y, const float* xres);
+    void staged_tail(int l, size_t b, size_t T, size_t N, const float* y, float* xres);
     /// ffn_block's two GEMMs as two phases over the layer's rows; a dense FFN writes the output into xres.
     void ffn_staged(int l, const std::vector<Step>& prog, size_t ff, float* xres, size_t B, size_t T, size_t N,
                     const std::vector<float>* gate_w);
@@ -868,9 +1093,13 @@ void step_impl(int token, const float* x, bool want_logits, const int64_t* mpos,
     /// per kv head, the group's queries against the window's K rows for the scores, the row
     /// softmax on the host, then against the V rows. Q [T, nh*hd] as attention_prep leaves it,
     /// kv the layer's cache with the block's rows already written; og [T, nh*hd] out, gated by
-    /// sigmoid(gate) -- or ungated when gate is null (a dense layer). `sub` (0 = g.T): tokens per product row block.
+    /// sigmoid(gate) -- or ungated when gate is null (a dense layer).
     void attention_npu(int l, const host::AttnGeom& g, const float* Q, const float* gate, const uint16_t* kv,
-                       size_t kv_row_elems, float* og, size_t sub = 0);
+                       size_t kv_row_elems, float* og);
+    /// The attn_fa256 stream for a window that ends at `rows`, or null when the set has none or the cache is shorter.
+    const std::string* fa256_tier(int l, size_t rows);
+    /// The block's attention as one attn_fa256 dispatch; the block's cache rows must already be on the device.
+    void attention_fa256(int l, const host::AttnGeom& g, const float* Q, const float* gate, float* og);
 };
 
 }  // namespace open_qwen36

@@ -96,6 +96,7 @@ def lx(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, *, part: Com
 
     # ---- fifos
     of_w, of_y, of_x = XL.main_fifos(t)
+    w_src = of_w if DENSE else XL.weight_ring(of_w, t)   # OPEN-DECODE-STREAM-LX
     of_lni, of_lno = XL.ln_fifos(tl)
     of_side, of_gact, of_gout, of_pin, of_pout = XL.glue_post_fifos(g)
 
@@ -107,7 +108,7 @@ def lx(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, *, part: Com
             # ONE stream: qkv | z, DeltaNet, the out projection, then the dense FFN tail.
             X.prep_bands(win, xin, yout, B, K, HID, XN_ELEMS, QKV_PC + Z_PC, "linear", fp32=D.XN_F32)
             X.dn_body(win, yout, B, K)
-            X.prep_bands(win, xin, yout, B, K, OUT_K, OG_ELEMS, OUT_PC, "linear_out", fp32=D.POST_F32)
+            X.prep_bands(win, xin, yout, B, K, OUT_K, OG_ELEMS, OUT_PC, "linear_out")
             X.ffn_body(win, xin, yout, B, K)
             return
         # part 0: qkv | z against xn, then this core's DeltaNet heads
@@ -123,7 +124,7 @@ def lx(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, *, part: Com
         X.role_gemv_bands(win, yout, B, K, "linear_out", OUT_PC, OUT_K)
         xin.release(2)
         # part 1: the MoE block
-        X.moe_body(win, xin, yout, B, K)
+        X.moe_body(win, xin, yout, B, K, nx=X.NX_DECODE)
 
     workers = ([XL.ln_worker(of_lni, of_lno, tl, L, entry_fp32=D.XN_F32)] + XL.main_workers(main_body, of_w, of_x, of_y, t, K)
                + XL.glue_post_workers(of_side, of_gact, of_gout, of_pin, of_pout, g, GK, Tile(2, 3)))
@@ -134,7 +135,7 @@ def lx(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, *, part: Com
 
     # ---- host sequences (one per instruction stream)
     def dense_sequence(a_pool, c_xres, a_consts, a_state, a_act, lni, lno, w_prods, x_prod, y_conss,
-                       side_p, gact_p, gout_c, pin_p, pout_c):
+                       side_p, gact_p, gout_c, pin_p, pout_c, stop=99):
         """ONE instruction stream: the MoE stream's steps 1-6 with the router dropped, then
         designs/dense/dx.py's steps 5-7 (residual + norm, the FFN, the output residual)."""
         # 1. layer-entry norm: xn -> act[A_XN]
@@ -189,16 +190,23 @@ def lx(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, *, part: Com
                 pipe.fill(gact_p, a_state, rows3(tt))
             pipe.finish()                                    # the records are in DDR
         ps.finish()
+        if stop == 1:                                    # LX_STOP debug truncation (lx.py)
+            pw.finish()
+            px.finish()
+            return
         # 4. DeltaNet on the main cores: S in place, o -> act[A_O]
         X.dn_sequence(pw, py, a_state, a_act, w_prods, y_conss, A_BYTES, A_VEC, A_O, STATE_BYTES, STATE_S_OFF,
                       S_HEAD_BYTES)
         py.finish()                                      # o is in DDR
+        if stop == 2:                                    # LX_STOP debug truncation (lx.py)
+            pw.finish()
+            px.finish()
+            return
         # 5. post: og -> act[A_OG] (z from act, o from DeltaNet)
         pipe = Pipeline(3)
         pipe.fill(pin_p, a_consts, bt(C_BYTES, C_NW, ELEM))
         for g in range(NG):
-            pipe.drain(pout_c, a_act, bt(A_BYTES, A_OG + g * G * (4 if D.POST_F32 else 2),
-                                       G * (4 if D.POST_F32 else 2)))
+            pipe.drain(pout_c, a_act, bt(A_BYTES, A_OG + g * G * 2, G * 2))
             pipe.fill(pin_p, a_act, bt(A_BYTES, A_O + g * G * 4, G * 4))
             pipe.fill(pin_p, a_act, bt(A_BYTES, A_Z + g * G * 4, G * 4))
         pipe.finish()                                    # og is in DDR
@@ -244,18 +252,24 @@ def lx(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, *, part: Com
     def sequence(a_pool, c_xres, a_consts, a_state, a_act, lni, lno, w_prods, x_prod, y_conss, side_p, gact_p, gout_c, pin_p, pout_c):
         if DENSE:
             dense_sequence(a_pool, c_xres, a_consts, a_state, a_act, lni, lno, w_prods, x_prod, y_conss,
-                           side_p, gact_p, gout_c, pin_p, pout_c)
+                           side_p, gact_p, gout_c, pin_p, pout_c, stop=STOP)
+        elif part == 0 and XL.X_SEQ and STOP == 99:      # OPEN-DECODE-STREAM-LX: ux's issue order
+            XL.linear_sequence_seq(a_pool, c_xres, a_consts, a_state, a_act, lni, lno, w_prods, x_prod, y_conss,
+                                   side_p, gact_p, gout_c, pin_p, pout_c, A_BYTES, C_BYTES, STATE_BYTES,
+                                   early_out=XL.X_WORDER)
         elif part == 0:
             XL.linear_sequence(a_pool, c_xres, a_consts, a_state, a_act, lni, lno, w_prods, x_prod, y_conss,
-                               side_p, gact_p, gout_c, pin_p, pout_c, stop=STOP)
+                               side_p, gact_p, gout_c, pin_p, pout_c, stop=STOP, early_out=XL.X_WORDER)
         else:
             # 8. the MoE block (moeroute2 has pointed the routed slots' fills at the router's choice)
             X.moe_sequence(Pipeline(3), Pipeline(3), Pipeline(3), a_pool, a_consts, a_act, c_xres, w_prods, x_prod, y_conss,
-                           A_BYTES, C_BYTES, A_XM, A_ROUT, A_RES, A_HP, C_SGW)
+                           A_BYTES, C_BYTES, A_XM, A_ROUT, A_RES, A_HP, C_SGW, nx=X.NX_DECODE,
+                           early_down=XL.X_WORDER and not DENSE, ug_bd=XL.X_SEQ and not DENSE,
+                           early_ug=XL.X_WORDER and XL.X_WUG and not DENSE)
 
     rt = Runtime(sequence, [pool_ty, xres_ty, consts_ty, state_ty, act_ty,
                             of_lni.prod(tile=Tile(0, 0)), of_lno.cons(tile=Tile(0, 0)),
-                            [of_w[c].prod(tile=Tile(c, 0)) for c in range(N_CORES)],
+                            [w_src[c].prod(tile=Tile(c, 0)) for c in range(N_CORES)],
                             of_x.prod(tile=Tile(1, 0)),
                             [of_y[c].cons(tile=Tile(c, 0)) for c in range(N_CORES)],
                             of_side.prod(tile=Tile(2, 0)), of_gact.prod(tile=Tile(3, 0)), of_gout.cons(tile=Tile(2, 0)),
@@ -269,6 +283,6 @@ _src = b"".join(sorted(f.read_bytes() for f in HERE.glob("*.cc")) + sorted(f.rea
                 + sorted(f.read_bytes() for f in GLUE.glob("*.cc")) + sorted(f.read_bytes() for f in GLUE.glob("*.h"))
                 + sorted(f.read_bytes() for f in POST.glob("*.cc")) + sorted(f.read_bytes() for f in X.RT.glob("*.cc"))
                 + [(X.LN / "ln.cc").read_bytes(), (X.LN / "ln.h").read_bytes(), (X.LINL / "ln_nr.cc").read_bytes(), (GEMV / "gemv_q4.h").read_bytes(),
-                   (GEMV / "gemv_tab.h").read_bytes(), (HERE.parent.parent / "include" / "vecmath.h").read_bytes(),
+                   (GEMV / "gemv_tab.h").read_bytes(), (GEMV / "wht.h").read_bytes(), (GEMV / "wht_int.h").read_bytes(), (GEMV / "gemv_t2.h").read_bytes(), (HERE.parent.parent / "include" / "vecmath.h").read_bytes(),
                    SPEC.spec_hash().encode()])
 SPECIALIZE = {"part": PART, "stop": STOP, "srchash": int(hashlib.sha1(_src).hexdigest()[:8], 16)}
