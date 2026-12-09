@@ -23,7 +23,6 @@ from recipes.catalogue import OpRangeError
 from recipes.spec import (FULL, LAYER_TYPES, SHORT_CONV, ModelSpec, SpecError,
                           quant_map_from_chunk_sizes)
 
-# C:\Users\josha\.flm\models\LFM2-1.2B-NPU2\config.json, verbatim.
 HF_LFM2_1_2B = {
     "architectures": ["Lfm2ForCausalLM"],
     "block_auto_adjust_ff_dim": True,
