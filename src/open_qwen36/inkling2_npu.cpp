@@ -148,6 +148,13 @@ struct ElfSets {
     struct Configure {
         xrt::kernel kernel;
         xrt::run run;
+        bool pending = false;
+
+        bool finish(std::chrono::milliseconds timeout) {
+            if (pending && run.wait(timeout) != ERT_CMD_STATE_COMPLETED) return false;
+            pending = false;
+            return true;
+        }
     };
     xrt::hw_context context;
     std::map<std::string, Route> routes;  // by the bundle's instruction file
@@ -200,15 +207,29 @@ struct ElfSets {
         if (set == current) return;
         static const bool sync = std::getenv("INKLING2_TEST_SYNC_CONFIGURE") != nullptr;
         current.clear();
-        auto& [kernel, run] = configure.at(set)[turn & 1];
-        if (!run) run = xrt::run(kernel);
-        else if (!sync && run.wait(timeout) != ERT_CMD_STATE_COMPLETED)
+        auto& command = configure.at(set)[turn & 1];
+        if (!command.run) command.run = xrt::run(command.kernel);
+        if (!command.finish(timeout))
             throw std::runtime_error("Inkling 2 NPU: could not configure the prefill set " + set);
-        run.start();
-        if (sync && run.wait(timeout) != ERT_CMD_STATE_COMPLETED)
+        command.run.start();
+        command.pending = true;
+        if (sync && !command.finish(timeout))
             throw std::runtime_error("Inkling 2 NPU: could not configure the prefill set " + set);
         ++turn;
         current = set;
+    }
+
+    void retire_configures(std::chrono::milliseconds timeout) noexcept {
+        // XRT needs an explicit completion check on the last configure runs,
+        // even after the kernels that followed them have finished.
+        for (auto& entry : configure) {
+            for (auto& command : entry.second) {
+                try {
+                    if (command.finish(timeout)) continue;
+                } catch (...) {}
+                try { command.run.abort(); } catch (...) {}
+            }
+        }
     }
 };
 
@@ -2508,6 +2529,7 @@ public:
     ~NpuExperts() override {
         // Buffers are released only after the launch in flight has retired.
         release_lanes();
+        if (elf_) elf_->retire_configures(timeout_);
     }
 
     bool grouped_overlap() const override { return grouped_rows_ && prefill_overlap_available(); }
