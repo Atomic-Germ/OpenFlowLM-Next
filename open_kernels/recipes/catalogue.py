@@ -164,7 +164,7 @@ class Template:
 CATALOGUE: dict[str, Template] = {t.name: t for t in [
     Template("gemv_q4", "designs/gemv_q4/gemv_q4.h",
              {"K": values(1024, 2048, 3072, 3584, 3840, 4096, 2560, 5120, 6144, 8192, 9216, 9728, 10240,
-                          10752, 11264, 12288, 14336, 15360, 10496, 11008),
+                          10752, 11264, 12288, 14336, 15360, 7168, 11776, 10496, 1536, 8960, 5376, 13824, 11520, 13312, 6912, 4608, 768, 11008),
                                                  # 2048 / 4096: the 27B layers; 2560 / 9728: Qwen3-4B;
                                                  # 14336: Llama 3.1 8B; 10240: Gemma 3 4B; 12288: Qwen3-8B;
                                                  # 6144: Qwen3-1.7B; 1024 / 3072: Qwen3-0.6B;
@@ -175,20 +175,43 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                                                  # 11264: Qwen2.5-3B (OPEN-ATTN-QKV-BIAS, 2026-09-12);
                                                  # 5120: Qwen3.8-27B (OPEN-FAMILY-QWEN35, 2026-10-01; its
                                                  # FF 17408 runs as K 8192 + 9216, qwen36moe.down_split)
+                                                 # 7168 / 11776: Nanbeige4.3-33B (hidden 7168; FF 22016 runs as
+                                                 # K 10240 + 11776, the last piece partial), its 8-layer slice
+                                                 # and whole model against the fp64 GGUF reference
+                                                 # (OPEN-FAMILY-NANBEIGE, 2026-11-07)
               "rs": values(2, 4),                # band row split: standard layout / expert stripes
               "rows_per_core": multiple_of(64),  # one y element per 64-row band
-              "per_call": values(2, 1)},         # chunks per w element (10 KB; 5 KB when the table is wide)  # Nanbeige4.1-3B (designs/gemv_q4 fixture, K=10496 PASS)  # qwen25-3b (utilities/op-gate.py: the gemv_q4 fixture at this geometry)
+              "per_call": values(2, 1)},         # chunks per w element (10 KB; 5 KB when the table is wide)
              note="a new K needs gemv_q4/make_test.py + compare.py at that K first"),
     Template("gemv_q8", "designs/gemv_q4/gemv_q8.h",
-             {"K": values(2048, 4096),           # 2048: the 35B's qkv / z / q / k / v / gate;
+             {"K": values(2048, 4096, 5120, 6144, 8192, 9216),
+                                                 # 2048: the 35B's qkv / z / q / k / v / gate;
                                                  # 4096: its out and o projections. Both entered with
                                                  # OPEN-QUANT-Q8's hardware pass (Ornith-1.0-35B-A3B).
+                                                 # 5120 / 6144 / 8192 + 9216 (the down split): the all-q8
+                                                 # Qwen3.8-27B, Underdog Saluki 27B's 8-layer slice against
+                                                 # the fp64 GGUF reference (OPEN-FAMILY-SALUKI, 2026-11-06)
               "rs": values(4),                   # a q8 band is four 16-row half-tiles per k-tile
               "rows_per_core": multiple_of(64),  # one y element per 64-row band, as the q4 GEMV
               "per_call": values(2, 1)},         # half-tiles per w element (same 5120 B element)
              note="a q8 projection streams 16-row half-tiles of the container's chunks; a new K needs "
                   "the OPEN-QUANT-Q8 procedure (the 8-layer slice against the container's own q8 values) "
                   "at that K first"),
+    Template("gemv_t2", "designs/gemv_q4/gemv_t2.h",
+             {"K": values(5120, 6144, 8192, 9216),   # Ternary Bonsai 2 27B (Qwen3.8-27B's widths;
+                                                     # FF 17408 as K 8192 + 9216). Probe 0a measured
+                                                     # gate [17408 x 5120] and down [5120 x 8192] at
+                                                     # their DMA floor (designs/gemv_t2).
+              "rs": values(2),
+              "rows_per_core": multiple_of(64),
+              "per_call": values(1)},                # one 2176 B chunk per w element (probe 0a: same DMA floor)
+             note="2-bit ternary chunks from an exact-q4_1 ternary container (OPEN-QUANT-T2)"),
+    Template("gemv_t2n", "designs/gemv_t2n/gemv_t2n.cc",
+             {"N": multiple_of(64),                  # whole 64-row bands; the plan splits them over cores
+              "K": values(4096, 5120, 17408, 25600)},  # the DFlash 2 drafter's widths (OPEN-DRAFT-DFLASH2):
+                                                       # o, every hidden-input matrix and the head, down, fc
+             note="eight rows on gemv_t2.h's chunks, K sliced at 8 k-tiles with host tables; a new K "
+                  "needs designs/gemv_t2n/make_test.py at that K first"),
     Template("gemv_q4_prep_f32", "designs/gemv_q4/gemv_tab.h",
              {"K": values(512)},                 # the expert hidden h (moe_experts' law)
              note="validated through the whole-layer MoE block only"),
@@ -203,7 +226,8 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                  (256, 16, 8, 256, True, False, False, False),    # Gemma 3 12B: 16 heads over 8 kv, RB 1 (OPEN-FAMILY-GEMMA3)
                  (128, 32, 8, 128, True, False, True, False),     # Hy-MT2-7B, qk-norm AFTER RoPE (OPEN-FAMILY-HUNYUAN)
                  (128, 16, 8, 128, True, False, False, False),    # Qwen3-1.7B / 0.6B: a GQA group of 2 (OPEN-FAMILY-QWEN3)
-                 (128, 16, 8, 128, False, False, False, False),   # MiniCPM5-2B: 42-layer llama3, GQA group 2 (OPEN-FAMILY-LLAMA3)
+                 (128, 16, 8, 128, False, False, False, False),   # validated by #85 as MiniCPM5-2B, whose checkpoint has 2 kv heads (OPEN-FAMILY-LLAMA3)
+                 (128, 16, 2, 128, False, False, False, False),   # MiniCPM5-2B: 42-layer llama3, GQA group 8, 2026-11-10 (OPEN-FAMILY-LLAMA3)
                  (128, 24, 8, 128, False, False, False, False),   # Llama 3.2 3B: GQA group 3, OG_AOUT_ELEMS 3 (OPEN-FAMILY-LLAMA3)
                  (64, 32, 8, 64, False, False, False, False),     # Llama 3.2 1B: head dim 64 (OPEN-FAMILY-LLAMA3)
                  (64, 32, 8, 64, True, False, False, False),      # LFM2-1.2B's six attention layers: the Llama 3.2 1B
@@ -216,8 +240,13 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                  (256, 24, 4, 64, True, True, False, False),     # Qwen3.8-27B: 24 heads over 4 kv, six cores x 4 (OPEN-FAMILY-QWEN35)
                  (128, 16, 2, 128, False, False, False, True),   # Qwen2.5-3B: a q/k/v bias, and the narrowest
                                                                  # attention element yet at 512 B (OPEN-ATTN-QKV-BIAS)
-                 (128, 40, 8, 128, True, False, False, False),   # qwen3-14b (the attention gate, designs/attn/probe_dense.py)
-                 (512, 16, 2, 128, True, False, False, False),   # Gemma 4 12B's global layers: head dim 512, one kv head, proportional RoPE; attention gate PASS on Krackan NPU2 2026-11-12 (PR #225 verified on Strix Point)
+                 (64, 16, 8, 64, True, False, False, False),     # Qwen3-0.6B: head dim 64, a GQA group of 2 (the attention gate)
+                 (128, 40, 8, 128, True, False, False, False),   # Qwen3-14B: 40 heads over 8 kv, five cores of eight (the attention gate)
+                 (128, 56, 8, 128, False, False, False, False),  # Nanbeige4.3-33B: 56 heads over 8 kv, seven cores of eight on
+                                                                 # the row-4 placement (OPEN-FAMILY-NANBEIGE, 2026-11-07)
+                 (64, 24, 8, 64, True, False, False, False),     # lfm2-700m-gguf (the attention gate, designs/attn/probe_dense.py)
+                 (128, 12, 2, 128, False, False, False, True),   # qwen2.5-1.5b-instruct-gguf (the attention gate, designs/attn/probe_dense.py)
+                 (128, 32, 4, 128, True, False, False, False),   # qwen3-coder-30b-a3b-instruct-gguf (the attention gate, designs/attn/probe_dense.py)
                  keys=("head_dim", "num_heads", "num_kv_heads", "rotary_dim",
                        "qk_norm", "attn_gate", "qk_norm_post_rope", "qkv_bias"),
                  # the MoE and Qwen3.5 recipes predate the post-RoPE and bias knobs and never set them
@@ -229,8 +258,6 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                  # here only after OPEN-FAMILY-GEMMA4's hardware pass.
                  combination(
                      (False, 0.0, 0),
-                     (True, 1.0, 0),  # Gemma 4 12B's sliding (dense_local) layers: weightless V RMSNorm, score scale 1.0; attention gate PASS on Krackan NPU2 2026-11-12
-                     (True, 1.0, 256), # Gemma 4 12B's global (dense) layers: same knobs, RoPE pair distance 256; attention gate PASS on Krackan NPU2 2026-11-12
                      keys=("v_norm", "attn_scale", "rope_pair"),
                      defaults={"v_norm": False, "attn_scale": 0.0, "rope_pair": 0})),
              note="ATTN_* are compile-time macros, and the geometry is validated as a WHOLE "
@@ -238,6 +265,15 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                   "(128, 16, 8) -- a GQA group of 2 at head dim 128 -- through silently, "
                   "because each value came from a different model. A new tuple needs a family "
                   "procedure run at exactly that configuration"),
+    # Gemma 4 E-series kinds: the 12B's knobs (ATTN_SCALE, ATTN_VNORM, ATTN_ROPE_PAIR) plus ATTN_KV_SHARED and one kv head
+    Template("attn_gemma4", "designs/attn/attn.h",
+             combos=(combination(
+                 # E4B's four kinds, 2026-10-16: the 6- and 30-layer slices and the whole model against the fp64 replica
+                 (256, 8, 2, 256, False), (512, 8, 2, 128, False), (256, 8, 2, 256, True), (512, 8, 2, 128, True),
+                 # E2B's four at one kv head, the same day: its 6- and 20-layer slices and the whole model
+                 (256, 8, 1, 256, False), (512, 8, 1, 128, False), (256, 8, 1, 256, True), (512, 8, 1, 128, True),
+                 keys=("head_dim", "num_heads", "num_kv_heads", "rotary_dim", "kv_shared")),),
+             note="OPEN-FAMILY-GEMMA4's procedure: the replica slice through these kinds"),
     Template("deltanet", "designs/layer_x/dnx.h",
              {"heads": values(16, 32, 48), "dim": values(128), "key_heads": values(16), "conv_kernel": values(4)},
              note="Qwen3-Next / 3.5 / 3.6 families only; heads/key_heads is the value heads per "
@@ -245,13 +281,13 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                   "to 32 lanes; 16 entered with OPEN-FAMILY-QWEN35's 2B / 0.8B pass, 48 (64 lanes, "
                   "glue_ab_w.cc) with its 27B pass"),
     Template("short_conv", "designs/short_conv/sc.h",
-             {"taps": values(3), "width": values(2048)},
+             {"taps": values(3), "width": values(2048, 1536, 1024)},  # lfm2-700m-gguf (utilities/op-gate.py: the short_conv fixture at this geometry)  # lfm2-350m-gguf (utilities/op-gate.py: the short_conv fixture at this geometry)
              note="LFM2's depthwise causal conv, which REPLACES attention in a layer. (3, 2048) is "
                   "LFM2-1.2B, OPEN-SHORT-CONV-KERNEL's procedure through oflm serve on 2026-09-13; "
                   "the core holds taps - 1 state rows, so another tap count is a design change, "
                   "not a knob"),
     Template("ln", "designs/ln/ln.cc",
-             {"width": values(1024, 2048, 2560, 3072, 3840, 4096, 5120)},
+             {"width": values(1024, 2048, 2560, 3072, 3840, 4096, 5120, 7168, 1536, 5376)},
              combos=(combination(
                  # (width, groups); 1024 / 2048 take the fused single-core path (N <= 2048),
                  # 2560 / 3072 / 4096 the split-output one, 5120 the streamed residual (ln.py
@@ -263,6 +299,11 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                  # (4096, 4): K2-Horizon-7B's GroupRMSNorm(4), make_test PASS on the NPU 2026-10-08 (OPEN-FAMILY-K2).
                  (1024, 1), (2048, 1), (2560, 1), (2560, 2), (3072, 1), (3840, 1), (4096, 1), (4096, 4),
                  (5120, 1),
+                 # (7168, 1): Nanbeige4.3-33B's quarter-element norm (ln_nrq.cc); make_test PASS on
+                 # the NPU and the whole model, 2026-11-07 (OPEN-FAMILY-NANBEIGE).
+                 (7168, 1),
+                 (1536, 1),  # qwen2.5-1.5b-instruct-i1-gguf (utilities/op-gate.py: the ln fixture at this geometry)
+                 (5376, 1),  # gemma-3-27b-it-i1-gguf (utilities/op-gate.py: the ln fixture at this geometry)
                  keys=("width", "groups"),
                  defaults={"groups": 1}),),),
     Template("router", "designs/router/router.h",
@@ -271,14 +312,32 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
              {"ff": values(512), "experts": values(256), "topk": values(8), "shared_expert": values(True),
               "hidden": values(2048), "n_cores": values(8)}),
     Template("lm_head_q8", "designs/lm_head_q8/lm_head_q8.h",
-             {"K": values(1024, 2048, 2560, 4096, 5120), "vocab": multiple_of(128)},
+             {"K": values(1024, 2048, 2560, 3584, 4096, 5120, 7168), "vocab": multiple_of(128)},
              note="K is LMHEAD_K, a compile-time knob of the kernel and of the pool's supertile "
                   "order (pack.py lmhead_q8 reads it as in_dim); 2560 entered with OPEN-FAMILY-QWEN35, "
                   "then 4096 (the 9B) and 1024 (the 0.8B) with the rest of that family, 5120 with "
-                  "the 27B"),
+                  "the 27B, 7168 (one chunk a call) with OPEN-FAMILY-NANBEIGE's whole-model pass, "
+                  "3584 (f32 scales) with OPEN-FAMILY-XING's whole-model pass"),
+    Template("xg", "designs/xing/xg.py",
+             combos=(combination((3584, 768, 576, 6144, 4096, 1024, 5, 9),
+                                 keys=("hidden", "q_lora", "kv_a", "q_b", "o_k", "ff", "moe_slots", "dense_slots")),),
+             note="Xing's one-image program (OPEN-FAMILY-XING): the three attention GEMVs and the gated expert "
+                  "streams. Xing4.0-29B-A4B's point passed the stream fixtures (designs/xing/check_xg.py), the "
+                  "1-, 3- and 8-layer cuts and the whole model against the fp64 GGUF reference (2026-11-08)"),
+    Template("xmb", "designs/xing_batch/xmb.py",
+             combos=(combination((3584, 1024, 8, 64),
+                                 keys=("hidden", "ff", "nt", "slots_max")),),
+             note="Xing's token-batched experts (OPEN-FAMILY-XING block route): mbl on the Q4_0-native pool, read in "
+                  "place from POOL_EXP. Xing4.0-29B-A4B's point passed the stream fixtures "
+                  "(designs/xing_batch/check_xmb.py, with every q4_0 GEMM shape of the route), the 1-, 3- and 8-layer "
+                  "cuts and the whole model against the fp64 GGUF reference (2026-11-08)"),
     Template("lm_head_q4", "designs/lm_head_q4/lm_head_q4.py",
-             {"K": values(1024, 2048, 2560, 3072, 3840, 4096, 5120), "vocab": multiple_of(64)},  # qwen3-14b (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)
+             {"K": values(1024, 2048, 2560, 3072, 3840, 4096, 5120, 1536, 5376), "vocab": multiple_of(64)},  # qwen3-14b (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # qwen2.5-1.5b-instruct-i1-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # gemma-3-27b-it-i1-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)
              note="the q4 head is the gemv_q4 kernel with lm_head_q8's uneven band split; validated per K"),
+    Template("lm_head_t2", "designs/lm_head_t2/lm_head_t2.py",
+             {"K": values(5120), "vocab": multiple_of(64)},
+             note="a rotated-basis ternary head (Ternary Bonsai 2): gemv_t2.h's tile on unpadded 2176 B "
+                  "chunks, wht.h's FWHT in the prep (OPEN-QUANT-T2); validated at the 27B's K"),
 ]}
 
 

@@ -39,16 +39,22 @@ from __future__ import annotations
 import copy
 
 import os
-
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from . import gguf as GGUF
 from .catalogue import LIMITS, OpRangeError, check_buffer_args, require
 from .qwen36moe import ATTN_LMAX  # Path A: the widest attention GEMM stream (window chunk)
 from .qwen36moe import (BAND_ROWS, CHUNK, ELEM, GEMM_T, MB, _op_index, band_bytes, chunk_bytes, core_l1,
-                        down_split, norm_split, q4_bytes, proj_op, q4_chunks, mixed_check, quant_check,
-                        require_gemv, role_bytes, roundup, tab_bytes)
-from .spec import DENSE, DENSE_LOCAL, ModelSpec
+                        down_split, gguf_direct, norm_split, q4_bytes, proj_op, q4_chunks, mixed_check, NORM_L1,
+                        quant_check, require_gemv, role_bytes, roundup, tab_bytes)
+from .spec import DENSE, DENSE_LOCAL, DENSE_LOCAL_SHARED, DENSE_SHARED, ModelSpec
+from .dense_precision import projection_spec, q8_projections
+
+
+def _kv_shared(spec: ModelSpec) -> bool:
+    """A Gemma 4 E-series layer kind (recipes/gemma4e.py hands dense one kind at a time) that has no
+    K / V of its own and attends over an earlier layer's cache."""
+    return bool(spec.layer_types) and set(spec.layer_types) <= {DENSE_SHARED, DENSE_LOCAL_SHARED}
 
 
 @dataclass(frozen=True)
@@ -78,7 +84,6 @@ class DenseGeometry:
     QKVB: bool                                                      # q/k/v carry a per-channel bias (Qwen2)
     PTAB_ELEMS: int; PTAB_CS_ELEM: int                              # fifo elements per position record; which one holds cos / sin
     EPS: float; ACT: str; SANDWICH: bool; WINDOW: int
-    ROPE_IL: bool                                                   # interleaved RoPE pairs (llama.cpp's NORM archs)
     PER_CALL: int; CALL_BYTES: int                                  # chunks per weight element (1 when the table is wide)
     QW: int; KVW: int
     Q_PC: int; KV_PC: int; O_PC: int; UP_PC: int; DOWN_PC: int      # bands per core
@@ -92,12 +97,21 @@ class DenseGeometry:
     ACORES: int; NHL: int; RB: int                                  # attention cores; heads each owns; rows per call
     DOWN_SPLIT: tuple = ()                                          # the down GEMV's K pieces; () when the FF fits whole
     NORM_SPLIT: bool = False                                        # the norm helper streams instead of holding five elements
+    NORM_Q: bool = False                                            # ... in HID-byte quarter elements (norm_quarter)
     # Gemma 4 (OPEN-FAMILY-GEMMA4); the defaults are every other family, whose flags then
-    # stay off the build line (dx.py / attn_flags), so their kernels compile byte for byte as before
+    # stay off the build line (dx.py), so their kernels compile byte for byte as before
     VNORM: int = 0                                                  # attn.h ATTN_VNORM: weightless RMSNorm on V
     SCALE: float = 0.0                                              # attn.h ATTN_SCALE; 0 = 1/sqrt(HD)
     ROPE_PAIR: int = 0                                              # attn.h ATTN_ROPE_PAIR; 0 = ROT/2
     QLOCAL: int = 0                                                 # attn.h ATTN_QLOCAL: a core keeps only its q heads
+    AWIDE: int = 0                                                  # dx.py: attention cores on row 4, og joined in memtiles
+    KVSLICE: int = 0                                                # dx.py: rows a per-core window element holds; 0 = attnknobs.kvslice
+    KVSHARE: int = 1                                                # gx.py KVSLICE: kv heads a window stream carries (attnknobs.kv_slices share)
+    KVJOIN: int = 0                                                 # dx.py: k | v split as one 2*KVW projection (kv_join_cores)
+    PTAB_CS_OFF: int = 512                                          # where cos / sin sit in the position record
+    KV_SHARED: bool = False                                         # E-series: no k / v, attend over another layer's cache
+    KVBFP: int = 0                                                  # E-series: the 8-bit global cache (designs/attn/kvbfp.py)
+    KVB_SPLIT: int = 0                                              # KVBFP at one kv head: cores split the blocks, not the heads
 
 
 @dataclass(frozen=True)
@@ -119,34 +133,66 @@ QKNORM_POST_ROPE = ("hunyuan",)
 # FAST_ATTENTION does. The manifest says so as attn_block.prep, which the engine refuses to
 # guess: a dense attn_block without it is left to the dxB route.
 BLOCK_ATTN_QKNORM_ROPE = ("qwen3",)
-# OPEN-PREFILL-GEMM8: the 8-bit route's block (designs/dit_gemm streams are built per M)
-DIT_T = 1024
 # the same with no q/k norm: the rotation alone (attn_block.prep "rope")
-BLOCK_ATTN_ROPE = ("k2",)
+BLOCK_ATTN_ROPE = ("k2", "llama3")
 # families whose block attention is one causal flash-attention dispatch a block (OPEN-PREFILL-ATTN-FA,
 # designs/attn_fa: head dim 64, full rotary, no q/k norm, no gate, no window), by measurement
 # against their host attention
 BLOCK_ATTN_FA = ("granite",)
-# Q as a bf16 hi / lo pair; AF_QSPLIT=0 exports the single-bf16 Q experiment (its own kernel set)
-AF_QSPLIT = os.environ.get("AF_QSPLIT", "1") != "0"# families whose q/k/v projections carry a per-channel bias. Like the post-RoPE norm this
+# single-bf16 Q families (OPEN-PREFILL-ATTN-FA); Granite lost the 64k needle with it. AF_QSPLIT forces either
+AF_QHI_FAMILIES: tuple[str, ...] = ()
+
+
+def af_qsplit(spec: ModelSpec) -> bool:
+    e = os.environ.get("AF_QSPLIT")
+    return e != "0" if e is not None else spec.family not in AF_QHI_FAMILIES
+# OPEN-PREFILL-GEMM8: the 8-bit route's block (designs/dit_gemm streams are built per M)
+DIT_T = 1024
+# families whose q/k/v projections carry a per-channel bias. Like the post-RoPE norm this
 # is a family property, not a spec field: every Qwen2 has it, and spec_hash() covers every
 # field, so a field would move every shipped model's hash.
 # o_proj and the FFN have none on the families listed here. GPT-OSS breaks both halves of
 # that - attention_bias covers its o_proj, and all three expert projections carry one - so
 # adding it here is not enough on its own; it needs a fourth consts slot (gptoss-bringup.md).
 QKV_BIAS_FAMILIES = ("qwen2",)
-DENSE_FAMILIES = ("qwen3", "llama3", "gemma3", "hunyuan", "granite", "phi3", "qwen2", "k2", "gemma4")
+DENSE_FAMILIES = ("qwen3", "llama3", "gemma3", "hunyuan", "granite", "phi3", "qwen2", "k2", "gemma4", "gemma4e")
 
 
 def qkv_bias(spec: ModelSpec) -> bool:
     return spec.family in QKV_BIAS_FAMILIES
 
 
+def attn_elem(spec: ModelSpec) -> int:
+    """The attention core's fifo element: half a KV cache row (KVH * HD bf16). With ONE kv
+    head that is too narrow for an fp32 head, so the element is the whole row [K_t | V_t]
+    (attn.h's ATTN_KVH 1)."""
+    if spec.num_kv_heads == 1:
+        return spec.head_dim * 4
+    return spec.num_kv_heads * spec.head_dim * 2
+
+
+def _ptab_cs_off(spec: ModelSpec) -> int:
+    """Where [cos | sin] start in the position record: 512, unless that would straddle two
+    attention elements -- then the next element boundary (Gemma 4's sliding layers: 1024 B
+    elements and 1024 B of cos / sin). Only gemma4e moves it, and never at one kv head, where
+    attn.h reads across the two elements; everyone else is checked below."""
+    e_a = attn_elem(spec)
+    if (spec.family == "gemma4e" and spec.num_kv_heads != 1
+            and 512 // e_a != (512 + 4 * spec.rotary_dim - 1) // e_a):
+        return roundup(512, e_a)
+    return 512
+
+
 def _ptab_row(spec: ModelSpec) -> int:
     """One position record: [pos i32 @0][nf i32 @4][cos f32[ROT/2] @512][sin @512 + 2*ROT].
     It is streamed to the attention core through the same fifo as q / k / v, so it is at
     least one element wide -- and, where the element is narrower, a whole number of them."""
-    return max(1024, spec.num_kv_heads * spec.head_dim * 2)
+    if spec.num_kv_heads == 1:
+        return roundup(max(1024, 512 + 4 * spec.rotary_dim), attn_elem(spec))
+    e_a = attn_elem(spec)
+    if spec.family == "gemma4e":
+        return max(1024, e_a, roundup(_ptab_cs_off(spec) + 4 * spec.rotary_dim, e_a))
+    return max(1024, e_a)
 
 
 def _ptab_check(spec: ModelSpec, e_a: int) -> None:
@@ -154,7 +200,8 @@ def _ptab_check(spec: ModelSpec, e_a: int) -> None:
     read cos / sin at a fixed offset into the one element it acquired. At 2 kv heads and
     head dim 128 the element is 512 B and the record 1024, which would have desynchronised
     the whole stream by an element. attn.h's ATTN_PTAB_SPLIT covers the case; these are its
-    limits."""
+    limits. With one kv head cos / sin may run across the record's two elements, which
+    attn.h reads vector by vector."""
     row = _ptab_row(spec)
     if row % e_a:
         raise OpRangeError(f"dense: a {row}-byte position record is not a whole number of "
@@ -162,9 +209,10 @@ def _ptab_check(spec: ModelSpec, e_a: int) -> None:
     if row // e_a > 2:
         raise OpRangeError(f"dense: a {row}-byte position record spans {row // e_a} "
                            f"{e_a}-byte elements; attn.h handles one or two")
-    if 512 // e_a != (512 + 4 * spec.rotary_dim - 1) // e_a:
+    cs = _ptab_cs_off(spec)
+    if spec.num_kv_heads != 1 and cs // e_a != (cs + 4 * spec.rotary_dim - 1) // e_a:
         raise OpRangeError(f"dense: cos / sin straddle two {e_a}-byte attention elements "
-                           f"(record offsets 512 to {512 + 4 * spec.rotary_dim})")
+                           f"(record offsets {cs} to {cs + 4 * spec.rotary_dim})")
 
 
 def lm_rows(spec: ModelSpec) -> int:
@@ -199,9 +247,66 @@ def cores_for(spec: ModelSpec) -> int:
     return 1
 
 
+# (family, hidden, heads, kv heads, head dim) measured faster on 8 joined-kv cores than on
+# cores_for's count, logits byte-identical. MiniCPM5-2B, 2026-11-16, quiet host, alternating:
+# decode 44.4 -> 41.1 ms/token at 1k, 91.2 -> 88.3 at 8k, 145.1 -> 140.6 at 16k.
+KVJOIN_MEASURED = (("llama3", 2048, 16, 2, 128),)
+
+
+def kv_join_cores(spec: ModelSpec) -> int:
+    """Main cores for the decode layer when k | v are split as one 2*KVW-row projection, or 0.
+
+    cores_for caps a spec at the core count whose 64-row bands divide every width, and a
+    narrow kv width (MiniCPM5-2B: 2 kv heads x 128 = 256 rows) caps it at 4 while every other
+    width divides by 8. k and v sit next to each other in the pool and in the activation
+    buffer, so the 2*KVW rows can be banded as one run: core c streams band c of [k | v]
+    (cores 0-3 k, 4-7 v at 256). Every core still runs Q_PC + (one run of) kv bands, so the
+    core body is unchanged; only the runtime sequence's offsets differ.
+
+    On for the shapes in KVJOIN_MEASURED; DENSE_KVJOIN=1 / 0 (a probe variable) forces it on
+    or off. Plain q4 attn role only: a per-tensor q8 v (tensor_quant) has its own band size
+    and symbol."""
+    forced = os.environ.get("DENSE_KVJOIN")
+    on = forced == "1" if forced is not None else (
+        (spec.family, spec.hidden, spec.num_heads, spec.num_kv_heads, spec.head_dim) in KVJOIN_MEASURED)
+    if not on or spec.tensor_quant or qkv_bias(spec):
+        return 0
+    base = cores_for(spec)
+    widths = (spec.hidden, spec.intermediate, spec.attn_q_width, 2 * spec.attn_kv_width)
+    for n in range(LIMITS["n_cols"], base, -1):
+        if all(w % (BAND_ROWS * n) == 0 for w in widths):
+            return n
+    return 0
+
+
+# (family, hidden, heads, kv heads, head dim) whose Q8_0 lm_head (lm_head_q8, bf16 scales) measured faster
+# on all 8 columns than on cores_for's count. MiniCPM5-2B, 2026-11-16, quiet host, 3 alternating rounds at 1k:
+# head 6.6 -> 5.9 ms, decode 25.4 -> 25.9 tok/s, greedy tokens identical. The head's bands split unevenly
+# (lm_head_q8.split_bands) and its pool is one contiguous run, so the pool layout does not depend on this.
+HEAD8_MEASURED = (("llama3", 2048, 16, 2, 128),)
+
+
+def head_cores(spec: ModelSpec) -> int:
+    """Cores for the Q8_0 GGUF head build: all columns for a measured shape, else cores_for."""
+    shape = (spec.family, spec.hidden, spec.num_heads, spec.num_kv_heads, spec.head_dim)
+    return LIMITS["n_cols"] if shape in HEAD8_MEASURED else cores_for(spec)
+
+
 def pool_quant(spec: ModelSpec) -> str:
     """The pool's q4 chunk layout; mixed q8 specs retain the ordinary q4 base layout."""
-    return "q4_1_f32" if spec.quant == "q4_1_f32" else "q4_1"
+    return spec.quant if gguf_direct(spec.quant) else "q4_1"
+
+
+def gguf_q8_head(spec: ModelSpec) -> bool:
+    """Opt-in dense head avoiding the ordinary GGUF path's Q4 requantization."""
+    return (spec.family in DENSE_FAMILIES and spec.quant == "q4_1_f32"
+            and os.environ.get("DENSE_GGUF_HEAD_Q8") == "1")
+
+
+def head_pool_bytes(spec: ModelSpec, layout: DenseLayout) -> int:
+    if gguf_q8_head(spec):
+        return roundup(lm_rows(spec) * spec.hidden // 8192 * 8704, MB)
+    return layout.LMHEAD_POOL_BYTES
 
 
 def _check(spec: ModelSpec) -> None:
@@ -212,11 +317,21 @@ def _check(spec: ModelSpec) -> None:
         raise OpRangeError(f"dense: activation {spec.activation!r} (silu | gelu_tanh)")
     if spec.has_local and spec.sliding_window <= 0:
         raise OpRangeError("dense: dense_local layers need a positive sliding_window")
-    if spec.quant == "q4_1_f32":
+    if gguf_direct(spec.quant):
         pass
     else:
         quant_check(spec, "dense")
     mixed_check(spec, "dense", ("attn", "ffn"))
+    if spec.tensor_quant:
+        if one_context(spec):
+            raise OpRangeError("dense tensor selector: compile-only probe requires DX_ONECTX=0")
+        # Only the V0/V1 probe is accepted until the q8 up/gate fold is gated.
+        if q8_projections(spec) - {"attn_v", "ffn_down"}:
+            raise OpRangeError("dense tensor selector: fit probe supports q8 attn_v / ffn_down only")
+        for projection, k, rows in (("attn_v", spec.hidden, spec.attn_kv_width // n),
+                                    ("ffn_down", spec.intermediate, spec.hidden // n)):
+            require_gemv(projection_spec(spec, projection),
+                         "attn" if projection == "attn_v" else "ffn", k, rows, per_call(spec))
     if spec.quant_of("experts") == "q8" or spec.quant_of("shared") == "q8" or spec.quant_of("linear") == "q8":
         raise OpRangeError("dense: this family has only the 'attn' and 'ffn' roles")
     if not spec.has_dense or spec.has_linear or spec.has_full or spec.intermediate == 0:
@@ -226,15 +341,19 @@ def _check(spec: ModelSpec) -> None:
     for what, v in (("hidden", spec.hidden), ("intermediate", spec.intermediate), ("q width", spec.attn_q_width),
                     ("kv width", spec.attn_kv_width)):
         if v % (BAND_ROWS * n):
-            raise OpRangeError(f"qwen3: {what} {v} is not a multiple of {BAND_ROWS * n} (64-row bands over {n} cores)")
+            raise OpRangeError(f"dense: {what} {v} is not a multiple of {BAND_ROWS * n} (64-row bands over {n} cores)")
     if spec.hidden % 256 or spec.intermediate % 256:
-        raise OpRangeError("qwen3: hidden and intermediate must be multiples of 256 (one q4 k-tile)")
-    if spec.num_kv_heads % 2:
-        raise OpRangeError("qwen3: an odd kv-head count does not split into ain elements")
+        raise OpRangeError("dense: hidden and intermediate must be multiples of 256 (one q4 k-tile)")
+    if spec.num_kv_heads % 2 and spec.num_kv_heads != 1:
+        raise OpRangeError("dense: an odd kv-head count above one does not split into ain elements")
     require("ln", width=spec.hidden, groups=spec.norm_groups)
-    require("attn", head_dim=spec.head_dim, num_heads=spec.num_heads, num_kv_heads=spec.num_kv_heads,
-            rotary_dim=spec.rotary_dim, rope_theta=spec.rope_theta, qk_norm=spec.qk_norm, attn_gate=spec.attn_gate,
-            qk_norm_post_rope=spec.qk_norm and spec.family in QKNORM_POST_ROPE, qkv_bias=qkv_bias(spec))
+    if spec.family == "gemma4e":
+        require("attn_gemma4", head_dim=spec.head_dim, num_heads=spec.num_heads, num_kv_heads=spec.num_kv_heads,
+                rotary_dim=spec.rotary_dim, kv_shared=_kv_shared(spec))
+    else:
+        require("attn", head_dim=spec.head_dim, num_heads=spec.num_heads, num_kv_heads=spec.num_kv_heads,
+                rotary_dim=spec.rotary_dim, rope_theta=spec.rope_theta, qk_norm=spec.qk_norm, attn_gate=spec.attn_gate,
+                qk_norm_post_rope=spec.qk_norm and spec.family in QKNORM_POST_ROPE, qkv_bias=qkv_bias(spec))
     pc = per_call(spec)
     require_gemv(spec, "attn", spec.hidden, spec.attn_q_width // n, pc)
     require_gemv(spec, "attn", spec.attn_q_width, spec.hidden // n, pc)
@@ -243,7 +362,8 @@ def _check(spec: ModelSpec) -> None:
     # K piece, and each piece is the width the core actually runs -- not the whole FF.
     for k in _ffn_split(spec) or (spec.intermediate,):
         require_gemv(spec, "ffn", k, spec.hidden // n, pc)
-    require("lm_head_q4", K=spec.hidden, vocab=lm_rows(spec))
+    head = "lm_head_q8" if gguf_q41_view(spec) or gguf_q8_head(spec) else "lm_head_q4"
+    require(head, K=spec.hidden, vocab=lm_rows(spec))
 
 
 L1_BUDGET = 60 * 1024      # a main core's 64 KB data memory less IRON's own bookkeeping
@@ -268,7 +388,7 @@ def _ffn_split(spec: ModelSpec) -> tuple[int, ...]:
         return pieces
     ch = chunk_bytes(pool_quant(spec))
     stack = 0x1400 if pool_quant(spec) == "q4_1_f32" else STACK
-    return down_split(spec, ch, stack)
+    return down_split(spec, ch, stack, partial=True)
 
 
 def per_call(spec: ModelSpec) -> int:
@@ -278,6 +398,7 @@ def per_call(spec: ModelSpec) -> int:
     The widest table is the widest activation the main cores prepare: with the down GEMV
     split (down_split) that is the widest PIECE of the FF, not the FF itself -- which is
     what lets a family with an FF of 17408 (Qwen3-14B) build on a core whose L1 holds 60 KB.
+    `extra["per_call"]` caps it (Gemma 4 E2B, whose kinds share one export's generated TUs).
     """
     wide = max(spec.hidden, spec.attn_q_width, *(_ffn_split(spec) or (spec.intermediate,)))
     ch = chunk_bytes(pool_quant(spec))
@@ -286,8 +407,9 @@ def per_call(spec: ModelSpec) -> int:
     # stack used by dx.py for f32 builds, retaining the 4 KiB safety margin.
     stack = 0x1400 if pool_quant(spec) == "q4_1_f32" else STACK
     for pc in (2, 1):
-        if core_l1(tab_bytes(wide), 2 * BAND_ROWS, 0, pc, ch, stack) <= L1_BUDGET:
-            return pc
+        if core_l1(tab_bytes(wide), 2 * BAND_ROWS, 0, pc, chunk=ch, stack=stack) <= L1_BUDGET:
+            cap = (spec.extra or {}).get("per_call")
+            return min(pc, int(cap)) if cap else pc
     raise OpRangeError(f"dense: a {wide}-wide activation table does not leave room for the streams in a core's L1")
 
 
@@ -295,41 +417,31 @@ def per_call(spec: ModelSpec) -> int:
 # MoE / Qwen3.5 recipe, which compiles the same attn.h); re-exported here because the
 # dense recipe is where they were first exposed and where cache.py and the tests look.
 from .attnknobs import (PROBE_VARS, RB_SUPPORTED, FAST_ATTENTION, MAX_ATTN_CORES,  # noqa: E402,F401
-                        fast_attention, attn_cores, knobs as attn_knobs,
-                        kvslice as attn_kvslice, dxl_kvslice)
-from .attnknobs import probe_env as attn_knobs_probe_env
-
-# The dense recipe's own probe variables. They change the COMPILED kernel, so they
-# belong in the build key (recipes/cache.py reads probe_env() off the family module):
-#   DENSE_DOWN_SPLIT  "4096+5632" -- force the down GEMV's K pieces on a width whose
-#                    FF fits whole, so the split can be compared against the whole path
-#                    on a model that is already tested end to end.
-#   DENSE_NORM_SPLIT  "1" -- force the streaming norm helper (the same, for the norm).
-DENSE_PROBE_VARS = ("DENSE_DOWN_SPLIT", "DENSE_NORM_SPLIT")
-
-
-def probe_env() -> dict[str, str]:
-    """The probe variables that are set, for the build key: the attention ones and the
-    dense ones. A probe build must not share a key with a real one -- that is how a probe
-    would ship as if it were a model."""
-    env = dict(attn_knobs_probe_env())
-    for k in DENSE_PROBE_VARS:
-        if os.environ.get(k):
-            env[k] = os.environ[k]
-    return env
+                        fast_attention, attn_cores, knobs as attn_knobs, kvslice as attn_kvslice,
+                        dxl_kvslice)
 
 # OPEN-DECODE-STREAM: families measured on dx's memtile weight ring and early weight issue (bit-identical).
 STREAM_MEASURED: tuple[str, ...] = ("granite",)
+# ... and single shapes (family, hidden, heads, kv heads, head dim) of other families. MiniCPM5-2B,
+# 2026-11-16, ring 16 + early issue against none, alternating, logits byte-identical: decode 41.1 ->
+# 38.8 ms/token at 1k (5 of 6 pairs; layers 34.2 -> 32.0 ms), 87.9 -> 85.6 at 8k. A GEMV_NULL build
+# of the ringless layer ran at the same 34.2 ms: the layer is stream-bound, not arithmetic-bound.
+STREAM_MEASURED_SHAPES: tuple[tuple, ...] = (("llama3", 2048, 16, 2, 128),)
 WRING_DEPTH = 16
 
 
 def stream_knobs(spec: ModelSpec) -> tuple[int, bool]:
     """(memtile ring depth in weight elements, 0 = shim straight to the core; early weight issue)."""
-    on = spec.family in STREAM_MEASURED and not spec.sandwich_norms and spec.quant == "q4_1"
+    shape = (spec.family, spec.hidden, spec.num_heads, spec.num_kv_heads, spec.head_dim)
+    on = ((spec.family in STREAM_MEASURED or shape in STREAM_MEASURED_SHAPES)
+          and not spec.sandwich_norms and spec.quant == "q4_1")
     ring = int(os.environ.get("DX_WRING", WRING_DEPTH if on else 0))
+    # A sandwich family (Gemma 3 / 4) gets the early issue only when DX_WORDER=1 forces it, for
+    # an A/B build: its two extra norm round trips sit between o and up | gate, where no weight
+    # await depends on them (o needs xn, up | gate band 0 needs xm). Measured on Gemma 4 12B's
+    # compact pools with DX_WRING=16 (2026-10-30, OPEN-FAMILY-GEMMA4): the same bits and no gain,
+    # since its layers stream at the rate a GEMV_NULL build does.
     order = os.environ.get("DX_WORDER", "1" if on else "0") == "1"
-    if order and spec.sandwich_norms:
-        raise OpRangeError("dense: DX_WORDER covers the plain norm sequence only")
     return ring, order
 
 
@@ -342,12 +454,37 @@ def one_context(spec: ModelSpec) -> bool:
     on = forced == "1" if forced is not None else spec.family in ONE_CTX_MEASURED
     return on and spec.quant == "q4_1" and not spec.sandwich_norms and not qkv_bias(spec)
 
+from .attnknobs import probe_env as attn_knobs_probe_env
+
+# The dense recipe's own probe variables. They change the COMPILED kernel, so they
+# belong in the build key (recipes/cache.py reads probe_env() off the family module):
+#   DENSE_DOWN_SPLIT  "4096+5632" -- force the down GEMV's K pieces on a width whose
+#                    FF fits whole, so the split can be compared against the whole path
+#                    on a model that is already tested end to end.
+#   DENSE_NORM_SPLIT  "1" -- force the streaming norm helper (the same, for the norm).
+DENSE_PROBE_VARS = ("DENSE_DOWN_SPLIT", "DENSE_NORM_SPLIT", "DENSE_GGUF_GEMM", "DENSE_GGUF_HEAD_Q8", "DENSE_GGUF_COMPACT", "DENSE_GGUF_BFP16", "DENSE_AG_SHL", "DENSE_GGUF_LAYER", "DENSE_FLASH_PREFILL", "AF_LMAX", "AF_LONG_STREAM", "DENSE_KVJOIN", "DX_KW_DEPTH", "DENSE_BFP16_DEFAULT", "DENSE_BFP16_QKV")
+DENSE_PROBE_VARS += ("DENSE_QWEN_FLASH_PREFILL", "DENSE_QWEN_FLASH_LONG")
+DENSE_PROBE_VARS += ("DENSE_QWEN_LOOKUP",)
+
+
+def probe_env() -> dict[str, str]:
+    """The probe variables that are set, for the build key: the attention ones and the
+    dense ones. A probe build must not share a key with a real one -- that is how a probe
+    would ship as if it were a model."""
+    env = dict(attn_knobs_probe_env())
+    for k in DENSE_PROBE_VARS:
+        if os.environ.get(k):
+            env[k] = os.environ[k]
+    return env
+
 
 def geometry(spec: ModelSpec) -> DenseGeometry:
     n = cores_for(spec)
+    kvj = kv_join_cores(spec)
+    n = kvj or n
     hid, ff, nh, kvh, hd = spec.hidden, spec.intermediate, spec.num_heads, spec.num_kv_heads, spec.head_dim
     qw, kvw = nh * hd, kvh * hd
-    e_a = kvw * 2
+    e_a = attn_elem(spec)
     _ptab_check(spec, e_a)
     hpe = e_a // (hd * 4)                     # q/k/v heads (f32) per ain element = KVH/2
     hpo = e_a // (hd * 2)                     # og heads (bf16) per aout element = KVH
@@ -359,16 +496,19 @@ def geometry(spec: ModelSpec) -> DenseGeometry:
     # it; every other family's artifacts stay byte-identical until it has been.
     A = attn_knobs(spec, nh, hpo)
     vexp, acores, nhl, mls, rb = A.VEXP, A.ACORES, A.NHL, A.MLS, A.RB
+    aw = wide_attention(nh, hpe, hpo, A)
+    if aw:
+        acores, nhl, mls, rb = aw.ACORES, aw.NHL, aw.MLS, aw.RB
     return DenseGeometry(
         N_CORES=n, HID=hid, FF=ff, NH=nh, KVH=kvh, HD=hd, ROT=spec.rotary_dim, GATE=spec.attn_gate,
         QKNORM=spec.qk_norm, QKNORM_POST=spec.qk_norm and spec.family in QKNORM_POST_ROPE,
         QKVB=qkv_bias(spec),
-        PTAB_ELEMS=_ptab_row(spec) // e_a, PTAB_CS_ELEM=512 // e_a,
+        # one kv head: cos / sin end in the record's second element, which dx.py hands attn_meta
+        PTAB_ELEMS=_ptab_row(spec) // e_a, PTAB_CS_ELEM=1 if kvh == 1 else _ptab_cs_off(spec) // e_a,
         EPS=spec.norm_eps, ACT=spec.activation, SANDWICH=spec.sandwich_norms,
-        WINDOW=spec.sliding_window if spec.has_local else 0, ROPE_IL=spec.rope_interleaved,
-        PER_CALL=pc, CALL_BYTES=pc * ch,
+        WINDOW=spec.sliding_window if spec.has_local else 0, PER_CALL=pc, CALL_BYTES=pc * ch,
         QW=qw, KVW=kvw,
-        Q_PC=qw // BAND_ROWS // n, KV_PC=kvw // BAND_ROWS // n, O_PC=hid // BAND_ROWS // n,
+        Q_PC=qw // BAND_ROWS // n, KV_PC=0 if kvj else kvw // BAND_ROWS // n, O_PC=hid // BAND_ROWS // n,
         UP_PC=ff // BAND_ROWS // n, DOWN_PC=hid // BAND_ROWS // n,
         XN_ELEMS=roundup(hid * 2, ELEM) // ELEM, XN_BLOCKS=hid // 32,
         OG_ELEMS=roundup(qw * 2, ELEM) // ELEM, OG_BLOCKS=qw // 32,
@@ -380,15 +520,93 @@ def geometry(spec: ModelSpec) -> DenseGeometry:
         VEXP=vexp, MLS=mls, ACORES=acores, NHL=nhl, RB=rb,
         DOWN_SPLIT=split,
         NORM_SPLIT=os.environ.get("DENSE_NORM_SPLIT") == "1" or norm_split(spec),
+        NORM_Q=norm_quarter(spec),
+        **({"AWIDE": 1, "QLOCAL": 1} if aw else {}),
+        **({"KVJOIN": 1} if kvj else {}),
+        PTAB_CS_OFF=_ptab_cs_off(spec), KV_SHARED=_kv_shared(spec),
     )
+
+
+def wide_attention(nh: int, hpe: int, hpo: int, A):
+    """The attention split for a head count the default one cannot serve, or None.
+
+    `attn_cores` takes the largest head-count divisor up to MAX_ATTN_CORES (dx.py's Tile(2 + c, 3)
+    row has six free columns). A core then has to emit whole og elements of min(NHL, HPO) heads.
+    Nanbeige4.3-33B is where that fails: 56 heads over 8 kv heads put 14 heads on each of 4 cores,
+    and 14 is not a whole number of 8-head og elements. The fix is the Gemma 4 placement dx.py
+    already has (AWIDE: the attention cores on row 4, their og joined in memtiles) at the smallest
+    core count past six that divides the heads into whole og elements, with each core keeping only
+    its own q heads (ATTN_QLOCAL: 8 heads of q instead of 56, 4 KB instead of 28 KB of L1 at head
+    dim 128), which needs a core's heads to be whole q elements. Every geometry whose default split
+    works returns None, so its kernels compile exactly as before."""
+    if not A.VEXP or A.NHL % min(A.NHL, hpo) == 0:
+        return None
+    for cores in range(MAX_ATTN_CORES + 1, LIMITS["n_cols"] + 1):
+        if nh % cores:
+            continue
+        nhl = nh // cores
+        if nhl % min(nhl, hpo) or nhl % hpe:
+            continue
+        lanes = max(nhl, 8)                                  # attnknobs.block_lanes
+        rb = max((r for r in (4, 2, 1) if (r * lanes) in (8, 16, 32)), default=1)
+        rb = int(os.environ.get("ATTN_RB", rb))              # the probe, as attnknobs._probe_rb
+        return replace(A, ACORES=cores, NHL=nhl, MLS=((nhl + 31) // 32) * 32, RB=rb)
+    raise OpRangeError(f"dense: {nh} heads split over no core count up to {LIMITS['n_cols']} into whole "
+                       f"{hpo}-head og elements and {hpe}-head q elements")
+
+
+def norm_quarter(spec: ModelSpec) -> bool:
+    """True when even the split norm helper does not fit its core. The 2026-10-26 compile probe at
+    Nanbeige4.3's 7168 found four HID * 2-byte input buffers (the depth-3 fifo's three-element
+    acquire) and one output buffer beside the 0x1800 stack: 5 x 14336 + 6144 B, over the 64 KB.
+    The quarter form streams HID-byte elements -- the residual a quarter at a time, the norm
+    weights and the output by halves -- and holds at most five inputs and one output
+    (designs/ln/ln_nrq.cc). Every width the split form serves (the 27B's 5120: 57 344 B by the
+    same count) keeps it."""
+    return norm_split(spec) and 5 * spec.hidden * 2 + STACK > NORM_L1
+
+
+def attn_flags(G: DenseGeometry, probe_env=()) -> list[str]:
+    """The compile-time macros attn.h is built with for this geometry.
+
+    One list, two callers: the layer design (designs/dense/dx.py) and the attention
+    gate (designs/attn/probe_dense.py) that validates a geometry without a model.
+    The gate has to build the SHIPPED kernel's configuration, so the flags live
+    here rather than in the design that happens to use them today -- a second copy
+    would drift, and a drifted gate validates a kernel nobody ships.
+
+    `probe_env` are the probe overrides (ATTN_NULL / ATTN_ABL / ...): they change
+    the compiled kernel, so they belong in the build key, not in a default.
+    """
+    flags = [f"-DATTN_NH={G.NH}", f"-DATTN_KVH={G.KVH}", f"-DATTN_HD={G.HD}", f"-DATTN_ROT={G.ROT}", "-DATTN_GATE=0",
+             f"-DATTN_QKNORM={1 if G.QKNORM else 0}", f"-DATTN_QKNORM_POST={1 if G.QKNORM_POST else 0}",
+             f"-DATTN_EPS={G.EPS:g}f", f"-DATTN_VEXP={G.VEXP}", f"-DATTN_NHL={G.NHL}"]
+    if G.RB > 1:                                           # attn.h defaults it to 1; adding the flag
+        flags.append(f"-DATTN_RB={G.RB}")                 # would change every other family's build line
+    if G.QKVB:                                            # same: only a family that has a bias sees the flag
+        flags.append("-DATTN_QKV_BIAS=1")
+    if G.VNORM:                                           # Gemma 4 (OPEN-FAMILY-GEMMA4); like the two above,
+        flags.append("-DATTN_VNORM=1")                    # only a family that has them sees these flags
+    if G.SCALE:
+        flags.append(f"-DATTN_SCALE={G.SCALE!r}f")
+    if G.ROPE_PAIR:
+        flags.append(f"-DATTN_ROPE_PAIR={G.ROPE_PAIR}")
+    if G.QLOCAL:
+        flags.append("-DATTN_QLOCAL=1")
+    if G.PTAB_ELEMS > 1:                                 # the position record spans two elements
+        flags.append("-DATTN_PTAB_SPLIT=1")
+    for k, v in probe_env:
+        if k not in ("ATTN_RB", "ATTN_FAST"):             # RB is in the flags above via G.RB; FAST picks G itself.
+            flags.append(f"-D{k}={v}")                    # In the build key -- recipes/cache.py.
+    return flags
 
 
 def layout(spec: ModelSpec, max_ctx: int = 4096) -> DenseLayout:
     n = cores_for(spec)
     hid, ff = spec.hidden, spec.intermediate
     G = geometry(spec)
-    eln, e_a = hid * 2, G.KVW * 2
-    if 2 * G.HD * 2 > e_a or 512 + 4 * spec.rotary_dim > _ptab_row(spec):
+    eln, e_a = hid * 2, attn_elem(spec)
+    if 2 * G.HD * 2 > e_a or _ptab_cs_off(spec) + 4 * spec.rotary_dim > _ptab_row(spec):
         raise OpRangeError("dense: qn | kn or the RoPE record do not fit the attention element")
     _ptab_check(spec, e_a)
     # consts
@@ -417,14 +635,16 @@ def layout(spec: ModelSpec, max_ctx: int = 4096) -> DenseLayout:
     # pool
     p: dict[str, int] = {}
     off = 0
-    for name, role, rows, cols in (("q", "attn", G.QW, hid), ("k", "attn", G.KVW, hid),
-                                   ("v", "attn", G.KVW, hid), ("o", "attn", hid, G.QW),
+    kvp = 0 if G.KV_SHARED else G.KVW        # a KV-shared layer has no k / v projection
+    for name, role, rows, cols in (("q", "attn", G.QW, hid), ("k", "attn", kvp, hid),
+                                   ("v", "attn", kvp, hid), ("o", "attn", hid, G.QW),
                                    ("up", "ffn", ff, hid), ("gate", "ffn", ff, hid),
                                    ("down", "ffn", hid, ff)):
         p[name] = off
-        off += role_bytes(spec, role, rows, cols)
+        projection = {"o": "attn_output"}.get(name, ("attn_" if role == "attn" else "ffn_") + name)
+        off += role_bytes(projection_spec(spec, projection), role, rows, cols)
     pool_bytes = roundup(off, MB)
-    kv_row = 2 * e_a
+    kv_row = 4 * G.KVW                        # [K_t | V_t] bf16
     ptab_row = _ptab_row(spec)
     band = band_bytes(hid, pool_quant(spec))
     bands = lm_rows(spec) // BAND_ROWS
@@ -442,41 +662,23 @@ def layout(spec: ModelSpec, max_ctx: int = 4096) -> DenseLayout:
     )
 
 
-def attn_flags(G: DenseGeometry, probe_env=()) -> list[str]:
-    """The compile-time macros attn.h is built with for this geometry.
-
-    One list, two callers: the layer design (designs/dense/dx.py) and the attention
-    gate (designs/attn/probe_dense.py) that validates a geometry without a model.
-    The gate has to build the SHIPPED kernel's configuration, so the flags live
-    here rather than in the design that happens to use them today -- a second copy
-    would drift, and a drifted gate validates a kernel nobody ships.
-
-    `probe_env` are the probe overrides (ATTN_NULL / ATTN_ABL / ...): they change
-    the compiled kernel, so they belong in the build key, not in a default.
-    """
-    flags = [f"-DATTN_NH={G.NH}", f"-DATTN_KVH={G.KVH}", f"-DATTN_HD={G.HD}", f"-DATTN_ROT={G.ROT}", "-DATTN_GATE=0",
-             f"-DATTN_QKNORM={1 if G.QKNORM else 0}", f"-DATTN_QKNORM_POST={1 if G.QKNORM_POST else 0}",
-             f"-DATTN_EPS={G.EPS:g}f", f"-DATTN_VEXP={G.VEXP}", f"-DATTN_NHL={G.NHL}"]
-    if G.RB > 1:                                           # attn.h defaults it to 1; adding the flag
-        flags.append(f"-DATTN_RB={G.RB}")                 # would change every other family's build line
-    if G.QKVB:                                            # same: only a family that has a bias sees the flag
-        flags.append("-DATTN_QKV_BIAS=1")
-    if G.ROPE_IL:                                         # same: interleaved RoPE pairs (the NORM archs)
-        flags.append("-DATTN_ROPE_IL=1")
-    if G.VNORM:                                           # Gemma 4 (OPEN-FAMILY-GEMMA4); same: only a family that has them sees these flags
-        flags.append("-DATTN_VNORM=1")
-    if G.SCALE:
-        flags.append(f"-DATTN_SCALE={G.SCALE!r}f")
-    if G.ROPE_PAIR:
-        flags.append(f"-DATTN_ROPE_PAIR={G.ROPE_PAIR}")
-    if G.QLOCAL:
-        flags.append("-DATTN_QLOCAL=1")
-    if G.PTAB_ELEMS > 1:                                 # the position record spans two elements
-        flags.append("-DATTN_PTAB_SPLIT=1")
-    for k, v in probe_env:
-        if k not in ("ATTN_RB", "ATTN_FAST"):             # RB is in the flags above via G.RB; FAST picks G itself.
-            flags.append(f"-D{k}={v}")                    # In the build key -- recipes/cache.py.
-    return flags
+def qkv_segments(G: DenseGeometry, L: DenseLayout, c: int, bb: int) -> list[tuple[int, int, int, int]]:
+    """Main core c's q|k|v bands as (pool offset, bytes, act offset, bytes) runs in stream order; `bb` is
+    one K = hidden band's bytes. Every kv width splits evenly over the cores, except Gemma 4 E2B's sliding
+    kinds in gx.py: 4 kv bands over 8 cores, so cores 0-3 take one k band each and cores 4-7 one v band."""
+    yb = BAND_ROWS * 4
+    segs = [(L.POOL_Q + c * G.Q_PC * bb, G.Q_PC * bb, L.AD_Q + c * G.Q_PC * yb, G.Q_PC * yb)]
+    if G.KV_SHARED:
+        return segs
+    nkv = G.KVW // BAND_ROWS
+    if nkv % G.N_CORES == 0:
+        return segs + [(L.POOL_K + c * G.KV_PC * bb, G.KV_PC * bb, L.AD_KVN + c * G.KV_PC * yb, G.KV_PC * yb),
+                       (L.POOL_V + c * G.KV_PC * bb, G.KV_PC * bb, L.AD_KVN + G.KVW * 4 + c * G.KV_PC * yb, G.KV_PC * yb)]
+    if 2 * nkv != G.N_CORES:
+        raise OpRangeError(f"dense: {nkv} kv bands do not split over {G.N_CORES} cores")
+    pool, ad = (L.POOL_K, L.AD_KVN) if c < nkv else (L.POOL_V, L.AD_KVN + G.KVW * 4)
+    b = c % nkv
+    return segs + [(pool + b * bb, bb, ad + b * yb, yb)]
 
 
 def recipe(spec: ModelSpec, max_ctx: int = 4096) -> DenseRecipe:
@@ -485,25 +687,22 @@ def recipe(spec: ModelSpec, max_ctx: int = 4096) -> DenseRecipe:
 
 
 def pack_plan(spec: ModelSpec) -> dict:
+    if spec.tensor_quant:
+        raise OpRangeError("tensor_quant is compile-only: GGUF packing and variant dispatch await S1/S2")
     L, G = layout(spec), geometry(spec)
     hid, ff = spec.hidden, spec.intermediate
     pre = "model.layers.{l}."
-    # Granite's attention_multiplier is folded into q_proj at conversion time; a raw
-    # GGUF is NOT folded, so the plan carries the fold as a `scale` and the engine
-    # applies it only to a GGUF source (a container is already folded).
-    q_op = proj_op(spec, "attn", pre + "self_attn.q_proj.weight", L.POOL_Q, G.QW, hid, hid)
-    _fold = spec.extra.get("granite_attention_multiplier")
-    if _fold and abs(float(_fold) - spec.head_dim ** -0.5) > 1e-12:
-        # only on the op that APPLIES it: the GGUF-direct (f32-law) plan packs a raw
-        # GGUF's weights; a q4nx container was folded by q4nx-build and must not be
-        # scaled again. manifest.cpp refuses the field anywhere else, on purpose.
-        if q_op["op"] == "std_perm_gguf":
-            q_op["fold"] = float(_fold) / (spec.head_dim ** -0.5)
+    kv = [] if G.KV_SHARED else [         # a KV-shared layer has no k / v projection and no k norm
+        proj_op(spec, "attn", pre + "self_attn.k_proj.weight", L.POOL_K, G.KVW, hid, hid),
+        proj_op(spec, "attn", pre + "self_attn.v_proj.weight", L.POOL_V, G.KVW, hid, hid),
+    ]
+    kn = [] if G.KV_SHARED else [
+        {"op": "put", "tensor": pre + "self_attn.k_norm.weight", "dst": L.CD_META + G.HD * 2, "cap": G.HD * 2},
+    ]
     one = {
             "pool": [
-                q_op,
-                proj_op(spec, "attn", pre + "self_attn.k_proj.weight", L.POOL_K, G.KVW, hid, hid),
-                proj_op(spec, "attn", pre + "self_attn.v_proj.weight", L.POOL_V, G.KVW, hid, hid),
+                proj_op(spec, "attn", pre + "self_attn.q_proj.weight", L.POOL_Q, G.QW, hid, hid),
+            ] + kv + [
                 proj_op(spec, "attn", pre + "self_attn.o_proj.weight", L.POOL_O, hid, G.QW, G.QW),
                 proj_op(spec, "ffn", pre + "mlp.up_proj.weight", L.POOL_UP, ff, hid, hid),
                 proj_op(spec, "ffn", pre + "mlp.gate_proj.weight", L.POOL_GATE, ff, hid, hid),
@@ -514,8 +713,7 @@ def pack_plan(spec: ModelSpec) -> dict:
                 {"op": "put", "tensor": pre + "post_attention_layernorm.weight", "dst": L.CD_POSTLN, "cap": L.ELN},
             ] + ([
                 {"op": "put", "tensor": pre + "self_attn.q_norm.weight", "dst": L.CD_META, "cap": G.HD * 2},
-                {"op": "put", "tensor": pre + "self_attn.k_norm.weight", "dst": L.CD_META + G.HD * 2, "cap": G.HD * 2},
-            ] if spec.qk_norm else []) + ([
+            ] + kn if spec.qk_norm else []) + ([
                 {"op": "put", "tensor": pre + "self_attn.q_proj.bias", "dst": L.CD_QB, "cap": G.QW * 2},
                 {"op": "put", "tensor": pre + "self_attn.k_proj.bias", "dst": L.CD_KB, "cap": G.KVW * 2},
                 {"op": "put", "tensor": pre + "self_attn.v_proj.bias", "dst": L.CD_VB, "cap": G.KVW * 2},
@@ -527,14 +725,14 @@ def pack_plan(spec: ModelSpec) -> dict:
     return {
         "pool_bytes": L.POOL_BYTES, "chunk_bytes": chunk_bytes(pool_quant(spec)),
         "layer_types": {lt: one for lt in sorted(set(spec.layer_types))},
-        "lm_head": {"pool_bytes": L.LMHEAD_POOL_BYTES,
-                    "ops": [{"op": "std_perm_gguf" if spec.reads_gguf else "std_perm",
+        "lm_head": {"pool_bytes": head_pool_bytes(spec, L),
+                    "ops": ([{"op": "lmhead_q8", "tensor": "lm_head.weight", "dst": 0,
+                              "chunk_bytes": 8704, "in_dim": hid}] if gguf_q8_head(spec) else
+                            [{"op": "std_perm_gguf" if gguf_direct(spec.quant) else "std_perm",
                              "tensor": "lm_head.weight", "dst": 0,
-                              "nch": q4_chunks(lm_rows(spec), hid, pool_quant(spec)), "in_dim": hid}]},
+                              "nch": q4_chunks(lm_rows(spec), hid, pool_quant(spec)), "in_dim": hid}])},
         "embed": {"tensor": "model.embed_tokens.weight", "dim": hid,
-                  # Gemma3's container pre-scales the table by sqrt(hidden) at conversion;
-                  # a GGUF's token_embd is raw, so the engine applies it here.
-                  **({"scale": hid ** 0.5} if spec.reads_gguf and spec.family == "gemma3" else {})},
+                  **({"scale": hid ** 0.5} if gguf_direct(spec.quant) and spec.family == "gemma3" else {})},
         "norm": {"tensor": "model.norm.weight", "bytes": hid * 2},
     }
 
@@ -554,14 +752,17 @@ def gemm_route(spec: ModelSpec, max_ctx: int = 4096) -> dict | None:
     The block size, the GEMM design and the one-context-per-route rule are the 35B route's
     (`qwen36moe.gemm_route`); what differs is the kind, and that the FFN here is dense rather
     than a set of experts, so the whole layer is five dispatches and a handful of host stages."""
+    f32_gemm = spec.quant == "q4_1_f32" and os.environ.get("DENSE_GGUF_GEMM") == "1"
     # A projection streamed at q8 has no route: the GEMM dequantises the q4_1 band law only
     # (OPEN-PREFILL-BATCH), so such a spec keeps exactly the sequential manifest it had.
-    if any(spec.quant_of(r) == "q8" for r in Q8_ROLES):
+    if spec.tensor_quant or any(spec.quant_of(r) == "q8" for r in Q8_ROLES):
         return None
     # This route only knows the dense layer shape (`dense`, and Gemma 3's sliding-window
     # `dense_local`) -- a hybrid family's short_conv / full_attention / linear_attention layer
     # types (LFM2, the 35B) get no route here; their own recipe, where they have one, covers them.
     if not set(spec.layer_types) <= {DENSE, DENSE_LOCAL}:
+        return None
+    if spec.num_kv_heads == 1:                 # dx_attn.py walks two elements per cached row
         return None
     # The block route's host chain (core.cpp step_gemm_block_layer) knows exactly two
     # (activation, residual/norm chain) pairings: plain SiLU (every family without sandwich
@@ -571,10 +772,12 @@ def gemm_route(spec: ModelSpec, max_ctx: int = 4096) -> dict | None:
     if spec.sandwich_norms != (spec.activation == "gelu_tanh"):
         return None
     L, G, T = layout(spec, max_ctx), geometry(spec), GEMM_T
-    # The attention dispatch (designs/dense/dx_attn.py) has no q/k/v bias stream and acquires
-    # a one-element position record, and refuses at build time otherwise -- so Qwen2 (both)
-    # keeps the sequential route rather than failing its export on dx_attn.
-    if G.QKVB or G.PTAB_ELEMS > 1:
+    # The attention dispatch (designs/dense/dx_attn.py) takes a two-element position record
+    # (NPTAB, as dx.py does) but its q/k/v bias path has not been through the block route, so
+    # Qwen2 keeps the sequential route rather than failing its export on dx_attn.
+    # MiniCPM5-2B (2 kv heads, head dim 128: a 1024-byte record over 512-byte elements)
+    # is the first block route with NPTAB == 2; see .plans/minicpm5-2b.md for its gates.
+    if G.QKVB:
         return None
     hid, ff, qw, kvw = spec.hidden, spec.intermediate, G.QW, G.KVW
     # ---- the NPU block-attention option (Path A, OPEN-PREFILL-ATTN) ----
@@ -594,11 +797,8 @@ def gemm_route(spec: ModelSpec, max_ctx: int = 4096) -> dict | None:
     if (spec.family in BLOCK_ATTN_QKNORM_ROPE and spec.qk_norm and spec.family not in QKNORM_POST_ROPE
             and not spec.attn_gate):
         prep = "qknorm_rope"
-    # Not under AG16=1 (below): its kernels take a 16-row B tile, but the engine does not read
-    # attn_block.n_tile and block_host.cpp tiles K^T and V by (64, 32), so a K2 export would pair
-    # the two layouts. Without a prep it keeps its dxB route until the engine packs n_tile 16.
-    elif (spec.family in BLOCK_ATTN_ROPE and not spec.qk_norm and not spec.attn_gate and not qkv_bias(spec)
-            and os.environ.get("AG16") != "1"):
+    elif (spec.family in BLOCK_ATTN_ROPE and not spec.qk_norm and not spec.attn_gate
+          and spec.rotary_dim == spec.head_dim):
         prep = "rope"
     # without a prep the engine never reads it, and its products need not even tile (Granite's 5 row blocks)
     if prep and set(spec.layer_types) == {DENSE} and ag_m % 256 == 0 and spec.head_dim % 64 == 0:
@@ -606,16 +806,34 @@ def gemm_route(spec: ModelSpec, max_ctx: int = 4096) -> dict | None:
                       "kernels_s": {str(Lw): f"ag_s{Lw}" for Lw in ag_tiers},
                       "kernels_pv": {str(Lw): f"ag_pv{Lw}" for Lw in ag_tiers}, "prep": prep}
     attn_fa = None
-    # AF_LMAX narrows the windows for an experimental export; a longer window then takes the host attention
-    fa_tiers = list(range(256, min(ATTN_LMAX, max_ctx, int(os.environ.get("AF_LMAX", ATTN_LMAX))) + 1, 256))
-    if (spec.family in BLOCK_ATTN_FA and not attn_block and set(spec.layer_types) == {DENSE} and T == 256
+    # Explicit experiment for the GGUF Llama route. Keep the measured default
+    # score/PV route until independent model/window and paired timing gates pass.
+    flash_probe = f32_gemm and spec.family == "llama3" and os.environ.get("DENSE_FLASH_PREFILL") == "1"
+    # Build descriptions are also queried without the final context capacity.
+    # The explicit GGUF probe therefore fixes its cache shape from AF_LMAX;
+    # the runtime separately checks that each requested window fits its cache.
+    fa_cap = int(os.environ.get("AF_LMAX", ATTN_LMAX))
+    fa_long = flash_probe and os.environ.get("AF_LONG_STREAM") == "1"
+    if flash_probe and (fa_cap <= 0 or fa_cap % 256 or fa_cap > (8192 if fa_long else ATTN_LMAX)):
+        raise OpRangeError(f"DENSE_FLASH_PREFILL needs AF_LMAX divisible by 256, from 256 up to {8192 if fa_long else 4096}; >4096 requires AF_LONG_STREAM=1")
+    fa_rows = fa_cap if flash_probe else max_ctx
+    fa_limit = fa_cap if flash_probe else min(ATTN_LMAX, max_ctx, fa_cap)
+    fa_tiers = list(range(256, fa_limit + 1, 256))
+    if not flash_probe and "AF_LMAX" not in os.environ and max_ctx > ATTN_LMAX:
+        # past 4096 a tier every 4096 rows: a block reads at most 4095 masked rows more than it needs
+        fa_tiers += list(range(2 * ATTN_LMAX, max_ctx + 1, ATTN_LMAX))
+        if max_ctx % ATTN_LMAX and max_ctx % 256 == 0:
+            fa_tiers.append(max_ctx)
+    if (((spec.family in BLOCK_ATTN_FA and not attn_block) or flash_probe) and set(spec.layer_types) == {DENSE} and T == 256
             and spec.head_dim == 64 and spec.rotary_dim == spec.head_dim and not spec.qk_norm and not spec.attn_gate
             and spec.num_heads % 4 == 0 and fa_tiers):
-        attn_fa = {"hd": 64, "l_max": fa_tiers[-1], "q_head": 4096 * (9 if AF_QSPLIT else 5), "qsplit": AF_QSPLIT,
+        attn_block = None
+        attn_fa = {"hd": 64, "l_max": fa_tiers[-1], "q_head": 4096 * (9 if af_qsplit(spec) else 5), "qsplit": af_qsplit(spec),
+                   **({"psplit": True} if flash_probe else {}),
                    "kernels": {str(Lw): f"af{Lw}" for Lw in fa_tiers}}
         # OPEN-PREFILL-GLUE-PREP: the bfp16 route's rope, Q packing and cache write as one more stream of the same
         # context (Q hi / lo only); n_pad is the qkv GEMM's padded width, the c-tiled y it reads
-        if AF_QSPLIT:
+        if af_qsplit(spec) and not f32_gemm:
             attn_fa["prep"] = {"kernel": "afp", "n_pad": -(-(qw + 2 * kvw) // BFP16_ROWS) * BFP16_ROWS}
     plans = pack_plan(spec)["layer_types"]
     shapes: set[tuple[int, int]] = set()
@@ -626,7 +844,7 @@ def gemm_route(spec: ModelSpec, max_ctx: int = 4096) -> dict | None:
         if N % 256 or K % 256:
             raise OpRangeError(f"gemm route: [{N}, {K}] is not a multiple of 256 in both dims")
         shapes.add((N, K))
-        return f"gemm_n{N}_k{K}"
+        return f"gemm_n{N}_k{K}" + ("_f32" if f32_gemm else "")
 
     def run(N: int, K: int, w: str) -> dict:
         return {"op": "run", "kernel": ctx(N, K), "args": [w, f"gemm_x_k{K}", f"gemm_y_n{N}"]}
@@ -689,14 +907,16 @@ def gemm_route(spec: ModelSpec, max_ctx: int = 4096) -> dict | None:
             name = f"af{Lw}"
             out["kernels"][name] = {"context": "af", "insts": f"{name}/insts.bin", "build": name}
             out["builds"][name] = {"design": "attn_fa/attn_fa.py",
-                                   "build_dir": f"attn_fa/build_l{Lw}_h{spec.num_heads}_kv{spec.num_kv_heads}{sfx}",
+                                   "build_dir": f"attn_fa/build_l{Lw}_h{spec.num_heads}_kv{spec.num_kv_heads}{sfx}" + (f"_r{fa_rows}" if flash_probe or fa_rows != ATTN_LMAX else ""),
                                    "env": {"AF_L": str(Lw), "AF_HEADS": str(spec.num_heads),
                                            "AF_KV_HEADS": str(spec.num_kv_heads), "AF_KV_LD": str(L.KV_ROW // 2),
-                                           "AF_MAX_ROWS": str(max_ctx), "AF_QSPLIT": str(int(AF_QSPLIT))}}
+                                           "AF_MAX_ROWS": str(fa_rows), "AF_QSPLIT": str(int(af_qsplit(spec))),
+                                           **({"AF_PSPLIT": "1"} if flash_probe else {}),
+                                           **({"AF_LONG_STREAM": "1"} if fa_long else {})}}
         if "prep" in attn_fa:
             out["kernels"]["afp"] = {"context": "af", "insts": "afp/insts.bin", "build": "afp"}
             out["builds"]["afp"] = {"design": "attn_fa/attn_fa.py",
-                                    "build_dir": f"attn_fa/build_prep_h{spec.num_heads}_kv{spec.num_kv_heads}{sfx}",
+                                    "build_dir": f"attn_fa/build_prep_h{spec.num_heads}_kv{spec.num_kv_heads}{sfx}" + (f"_r{max_ctx}" if max_ctx != ATTN_LMAX else ""),
                                     "env": {"AF_L": "256", "AF_HEADS": str(spec.num_heads),
                                             "AF_KV_HEADS": str(spec.num_kv_heads), "AF_KV_LD": str(L.KV_ROW // 2),
                                             "AF_MAX_ROWS": str(max_ctx), "AF_QSPLIT": "1", "AF_MODE": "prep",
@@ -719,12 +939,10 @@ def gemm_route(spec: ModelSpec, max_ctx: int = 4096) -> dict | None:
         # serves every tier. ag_s / ag_pv, each kernel wired to its family.
         out["contexts"]["ag_s"] = f"ag_s{ag_tiers[0]}/final.xclbin"
         out["contexts"]["ag_pv"] = f"ag_pv{ag_tiers[0]}/final.xclbin"
-        # AG_M is a compile-time knob of the design, so it belongs in the build
-        # dir name: two dense specs whose head config gives a different ag_m
-        # need different kernels, and without this they shared one directory
-        # and one overwrote the other's xclbin. The qwen36moe recipe already
-        # spelled it this way.
-        msfx = "" if ag_m == 2048 else f"_m{ag_m}"
+        # Both row count and head width shape this image. Llama 1B and Qwen3 4B
+        # share M=1024 but have different head widths (64 and 128); M alone
+        # would let their score/pv builds overwrite each other.
+        msfx = f"_m{ag_m}_h{hd}"
         for Lw in ag_tiers:
             for tag, K, N, cols in (("s", hd, Lw, 8), ("pv", Lw, hd, pv_cols)):
                 name = f"ag_{tag}{Lw}"
@@ -738,12 +956,25 @@ def gemm_route(spec: ModelSpec, max_ctx: int = 4096) -> dict | None:
         out["globals"]["ag_a"] = ag_m * ATTN_LMAX * 2
         out["globals"]["ag_b"] = ATTN_LMAX * hd * 2
         out["globals"]["ag_c"] = ag_m * ATTN_LMAX * 4
+        if dense_ag_shl_on():
+            # Q's hi and lo halves stacked as one scores product of 2M rows, on the scores image (cols 8): one
+            # dispatch instead of two per (block, kv head), as Gemma 4's kernels_shl (core.cpp kind 3)
+            attn_block["kernels_shl"] = {str(Lw): f"ag_shl{Lw}" for Lw in ag_tiers}
+            attn_block["qsplit"] = True     # what the rope prep does anyway (core.cpp: split = rope || qsplit)
+            for Lw in ag_tiers:
+                name = f"ag_shl{Lw}"
+                out["kernels"][name] = {"context": "ag_s", "insts": f"{name}/insts.bin", "build": name}
+                out["builds"][name] = {"design": "attn_block/attn_gemm.py",
+                                       "build_dir": f"attn_block/build_shl{Lw}_m{2 * ag_m}_h{hd}{sfx}",
+                                       "env": {"AG_M": str(2 * ag_m), "AG_K": str(hd), "AG_N": str(Lw), "AG_COLS": "8"}}
+            out["globals"]["ag_c"] = 2 * ag_m * ATTN_LMAX * 4
         # D4 (observer brief 2026-10-01): an experimental n=16 / cols=8 family where BOTH
         # products share one xclbin (n=16 with cols=8 tiles N=128 (pv) and every L tier
         # (s)), so the block's chunk loop never switches hardware context between the
         # scores and pv dispatches (~2.5 ms each today). Off by default: AG16=1 swaps
         # the two-context set above for the unified one -- the canonical export is unchanged.
-        if os.environ.get("AG16") == "1":
+        # The 16-row/8-column experiment cannot tile a 64-wide Llama 1B head.
+        if os.environ.get("AG16") == "1" and hd % 128 == 0:
             for Lw in ag_tiers:
                 for tag in ("s", "pv"):
                     out["kernels"].pop(f"ag_{tag}{Lw}", None)
@@ -768,15 +999,16 @@ def gemm_route(spec: ModelSpec, max_ctx: int = 4096) -> dict | None:
                                                 "AG_N": str(N), "AG_COLS": "8", "AG_N_TILE": "16"}}
 
     for N, K in sorted(shapes):
-        name = f"gemm_n{N}_k{K}"
+        name = ctx(N, K)
         out["contexts"].setdefault("gemm", f"{name}/final.xclbin")
         out["kernels"][name] = {"context": "gemm", "insts": f"{name}/insts.bin", "build": name}
         out["globals"][f"gemm_x_k{K}"] = K * T * 2      # bf16, pre-tiled [K, T]
         out["globals"][f"gemm_y_n{N}"] = N * T * 4      # f32 [N, T]
         out["builds"][name] = {"design": "gemm_q4_prefill/gemm_q4_prefill.py",
-                               "build_dir": f"gemm_q4_prefill/build_n{N}_k{K}_t{T}",
-                               "env": {"GQP_N": str(N), "GQP_K": str(K), "GQP_T": str(T)}}
-    dit = dit_route(spec, out, plans)
+                               "build_dir": f"gemm_q4_prefill/build_n{N}_k{K}_t{T}" + ("_f32" if f32_gemm else ""),
+                               "env": {"GQP_N": str(N), "GQP_K": str(K), "GQP_T": str(T),
+                                       **({"GQP_SCALES_F32": "1"} if f32_gemm else {})}}
+    dit = None if f32_gemm else dit_route(spec, out, plans)
     if dit:
         # the 8-bit route is the default (`fast`); this one stays as `lean`, without its weight copy
         out["variants"] = {"lean": out["layer_types"]}
@@ -792,8 +1024,8 @@ def dit_route(spec: ModelSpec, q4: dict, plans: dict) -> dict | None:
     hid, ff = spec.hidden, spec.intermediate
     out: dict = {"layer_types": {}, "contexts": {}, "kernels": {}, "builds": {}, "globals": {}}
     for lt, gb in q4["layer_types"].items():
-        # Keep the measured GEMM8 scope when another family gains block attention.
-        # In particular, K2's new rope-only products do not validate its DIT route.
+        # The DIT route was measured on q/k-normalized attention. Importing
+        # Llama's rope-only attention must not also opt it into this new route.
         if gb.get("attn_block", {}).get("prep") != "qknorm_rope":
             return None
         qw, kvw = gb["qw"], gb["kvw"]
@@ -834,18 +1066,46 @@ def dit_route(spec: ModelSpec, q4: dict, plans: dict) -> dict | None:
 # The bfp16 block prefill route (OPEN-PREFILL-BFP16): the same five GEMMs on designs/gemm_bfp16 with the weights
 # repacked from the container's q4_1 to bfp16 at load. Only a family whose route has run on hardware gets one.
 BFP16_FAMILIES = ("granite",)
+BFP16_DEFAULT_FAMILIES = ("granite",)
 BFP16_ROWS = 1024       # gemm_bfp16's n * 8 columns: a weight's rows are padded to a whole number of these
 
 
-def bfp16_route(spec: ModelSpec, max_ctx: int = 4096) -> dict | None:
+def dense_ag_shl_on() -> bool:
+    """DENSE_AG_SHL=1: the dense block attention's stacked-scores products (kernels_shl), an experiment until measured."""
+    return os.environ.get("DENSE_AG_SHL") == "1"
+
+
+def gguf_bfp16_on() -> bool:
+    """DENSE_GGUF_BFP16=1 (with DENSE_GGUF_COMPACT=1): the compact GGUF view's block prefill runs on gemm_bfp16 as
+    `gemm_block`, prefill mode `fast`, and keeps the q4 route as `lean` (`--prefill-mode accurate`), as Gemma 4's
+    view does (OPEN-PREFILL-BFP16). Opt-in until its gates pass on the family's hardware runs."""
+    return os.environ.get("DENSE_GGUF_BFP16") == "1"
+
+
+def bfp16_default(spec: ModelSpec) -> bool:
+    """Granite's default prefill (`fast`) is the bfp16 route with a precise qkv; `lean` keeps the q4 route and
+    `bfp16` the all-bfp16 one (OPEN-PREFILL-BFP16-QKV). DENSE_BFP16_DEFAULT=0 at export keeps the q4 route as `fast`."""
+    return spec.family in BFP16_DEFAULT_FAMILIES and os.environ.get("DENSE_BFP16_DEFAULT") != "0"
+
+
+def bfp16_qkv_mode() -> str:
+    """The default route's qkv: split3 (bfp16 hi / lo terms, K tripled), q4 (the q4 GEMM) or bfp16 (DENSE_BFP16_QKV)."""
+    mode = os.environ.get("DENSE_BFP16_QKV", "split3")
+    if mode not in ("split3", "q4", "bfp16"):
+        raise OpRangeError(f"DENSE_BFP16_QKV={mode}: split3, q4 or bfp16")
+    return mode
+
+
+def bfp16_route(spec: ModelSpec, max_ctx: int = 4096, gguf: bool = False, qkv: str = "bfp16") -> dict | None:
     """`gemm_route`'s five steps on gemm_bfp16, as the `bfp16` variant of the route (the user picks it with
     OFLM_OPEN_PREFILL_MODE=bfp16), plus its contexts / kernels / globals / builds; None when the spec has no q4_1
-    route or its family is not in BFP16_FAMILIES."""
-    if spec.family not in BFP16_FAMILIES:
+    route or its family is not in BFP16_FAMILIES (`gguf`: or the GGUF view's opt-in, gguf_bfp16_on, is set)."""
+    if spec.family not in BFP16_FAMILIES and not (gguf and gguf_bfp16_on() and spec.family in DENSE_FAMILIES):
         return None
     base = gemm_route(spec, max_ctx)
     if not base:
         return None
+    base_layers = base.get("variants", {}).get("lean", base["layer_types"])
     T = GEMM_T
     plans = pack_plan(spec)["layer_types"]
     out: dict = {"contexts": {}, "kernels": {}, "globals": {}, "builds": {}, "layer_types": {}}
@@ -854,7 +1114,7 @@ def bfp16_route(spec: ModelSpec, max_ctx: int = 4096) -> dict | None:
     names = {"gqkv3_w": ["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
              "go_w": ["self_attn.o_proj.weight"], "ggate_w": ["mlp.gate_proj.weight"],
              "gup_w": ["mlp.up_proj.weight"], "gdown_w": ["mlp.down_proj.weight"]}
-    for lt, gb in base["layer_types"].items():
+    for lt, gb in base_layers.items():
         pool = plans[lt]["pool"]
         gb = copy.deepcopy(gb)
         weights, pad_of = {}, {}
@@ -867,6 +1127,8 @@ def bfp16_route(spec: ModelSpec, max_ctx: int = 4096) -> dict | None:
                 o = pool[i]
                 op = {"op": "bfp16_gemm", "tensor": o["tensor"], "nch": o["nch"], "in_dim": o["in_dim"],
                       "dst": 0, "row0": row0, "n_total": n_pad}
+                if wname == "gqkv3_w" and qkv == "split3":
+                    op["ksplit"] = 3
                 if "chunk0" in o:
                     op["chunk0"] = o["chunk0"]
                 ops.append(op)
@@ -877,7 +1139,8 @@ def bfp16_route(spec: ModelSpec, max_ctx: int = 4096) -> dict | None:
             pad_of[wname] = n_pad
         # OPEN-PREFILL-BFP16-FFN, SwiGLU only: the epilogue computes silu
         ff = gb["ff"]
-        glu = spec.activation == "silu" and ff % 512 == 0
+        # the in-tree engine reads manifest_version <= 4, so the GGUF opt-in keeps gate and up apart (no GLU epilogue)
+        glu = spec.activation == "silu" and ff % 512 == 0 and not (gguf and spec.family not in BFP16_FAMILIES)
         if glu:
             gu = [dict(o, row0=0, n_total=2 * ff, glu=half)
                   for o, half in zip(weights.pop("ggate_w")["pack"] + weights.pop("gup_w")["pack"], ("gate", "up"))]
@@ -893,8 +1156,11 @@ def bfp16_route(spec: ModelSpec, max_ctx: int = 4096) -> dict | None:
             if glu and i == 2:
                 wname = "ggu_w"
             n_pad = pad_of[wname]
+            opt = {}
+            if i == 0 and qkv == "split3":
+                K, opt = 3 * K, {"a": "split3"}             # A [hi | lo | hi] against W [hi | hi | lo]
             env = {"GB_M": str(T), "GB_K": str(K), "GB_N": str(n_pad)}
-            x, y, opt, tag = f"gbfp_x_k{K}", f"gbfp_y_n{n_pad}", {}, ""
+            x, y, tag = f"gbfp_x_k{K}", f"gbfp_y_n{n_pad}", ""
             if glu and i == 2:
                 y, opt, tag = "gbfp_h", {"epi": "glu"}, "_glu"
                 env["GB_EPI"] = "glu"
@@ -912,6 +1178,10 @@ def bfp16_route(spec: ModelSpec, max_ctx: int = 4096) -> dict | None:
                 out["globals"][y] = n_pad * T * 4
             out["builds"][kname] = {"design": "gemm_bfp16/gemm_bfp16.py",
                                     "build_dir": f"gemm_bfp16/build_n{n_pad}_k{K}_m{T}{tag}{sfx}", "env": env}
+        if qkv == "q4":
+            # bfp16 on qkv costs most of the route's error (K feeds every score): keep the q4 GEMM there
+            steps[0] = copy.deepcopy(base_layers[lt]["program"][0])
+            weights["gqkv3_w"] = copy.deepcopy(base_layers[lt]["weights"]["gqkv3_w"])
         gb["program"] = steps
         out["layer_types"][lt] = gb
     return out
@@ -937,7 +1207,7 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
     longrope = bool(sc) and sc.get("rope_type") == "longrope"
     f32 = spec.quant == "q4_1_f32"
     dx_set = "dx_f32" if f32 else "dx"
-    lm_set = "lm_head_q4_f32" if f32 else "lm_head_q4"
+    lm_set = "lm_head_q8_gguf" if gguf_q8_head(spec) else "lm_head_q4_f32" if f32 else "lm_head_q4"
     out = {
         "contexts": {"dx": f"{dx_set}/final.xclbin", "ln": "ln/final.xclbin", "lm": f"{lm_set}/final.xclbin"},
         "kernels": {"ln": {"context": "ln", "insts": "ln/insts.bin", "build": "ln"},
@@ -947,7 +1217,7 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
                  {"op": "run", "kernel": "lm", "args": ["lmpool", "hn", "logits"]}],
         "globals": {"xres": spec.hidden * 4, "zero": spec.hidden * 4, "normw": spec.hidden * 2,
                     "xresf": spec.hidden * 4, "hn": spec.hidden * 2, "logits": lm_rows(spec) * 4,
-                    "lmpool": L.LMHEAD_POOL_BYTES},
+                    "lmpool": head_pool_bytes(spec, L)},
     }
     if one_context(spec):
         # the final norm and the head as a second stream over dx's image: no context change in a token
@@ -977,45 +1247,300 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
             "buffers": {"consts": L.CD_BYTES, "act": L.AD_BYTES, "state": {"kind": "kv", "row": L.KV_ROW}},
             "program": [{"op": "run", "kernel": kn, "args": args}],
         }
-    # The block-prefill GEMM route (gemm_q4_prefill / attn_block) reads the pool's 5120 B
-    # bf16-scale chunks by a hardcoded law; the GGUF-direct pool is 6144 B f32-scale, so a
-    # f32-scale kernel set must NOT advertise it -- the engine then prefills through step()
-    # (decode-as-prefill), which is exact. BUILDING THE f32 TWINS of those GEMMs is the way
-    # to bring the route back (its GQD_CHUNK_BYTES / scale loads need the SCALES_F32 variant).
-    r = None if f32 else gemm_route(spec, max_ctx)
+    # GGUF block prefill is an opt-in experiment until its independent numerical
+    # and model-quality gates pass. Its GEMMs read the 6144 B f32-scale chunks;
+    # the ordinary q4nx GEMMs cannot read that layout.
+    r = gemm_route(spec, max_ctx) if not f32 or os.environ.get("DENSE_GGUF_GEMM") == "1" else None
     if r:
         for k in ("contexts", "kernels", "globals"):
             out[k].update(r[k])
         for lt, gb in r["layer_types"].items():
             out["layer_types"][lt]["gemm_block"] = gb
-        for name, types in r.get("variants", {}).items():
-            for lt, gb in types.items():
-                out["layer_types"][lt].setdefault("gemm_block_variants", {})[name] = gb
-        bf = bfp16_route(spec, max_ctx)
+        bf = None if f32 else bfp16_route(spec, max_ctx)
         if bf:
             for k in ("contexts", "kernels", "globals"):
                 out[k].update(bf[k])
             for lt, gb in bf["layer_types"].items():
                 out["layer_types"][lt].setdefault("gemm_block_variants", {})["bfp16"] = gb
+        mixed = bf and bfp16_default(spec) and bfp16_route(spec, max_ctx, qkv=bfp16_qkv_mode())
+        if mixed:
+            for k in ("contexts", "kernels", "globals"):
+                out[k].update(mixed[k])
+            for lt, gb in mixed["layer_types"].items():
+                layer = out["layer_types"][lt]
+                layer["gemm_block_variants"]["lean"] = layer["gemm_block"]
+                layer["gemm_block"] = gb
+        for name, types in r.get("variants", {}).items():
+            for lt, gb in types.items():
+                out["layer_types"][lt].setdefault("gemm_block_variants", {})[name] = gb
     rr = None if f32 else rows_route(spec)
     if rr:
         out["contexts"].update(rr["contexts"])
         out["kernels"].update(rr["kernels"])
         out["rows"] = rr["rows"]
-    sec = GGUF.section(spec, max_ctx, programs)
+    sec = GGUF.section(spec, max_ctx, programs, twins_built=f32_twin_fits(spec))
     if sec:
-        # The GGUF-direct view: the SAME q4_1 builds and chunk law, with the pack ops in
-        # their GGUF-reading form (std_perm_gguf). The engine swaps this section in for a
-        # model that ships model.gguf; no f32-scale twins are built any more.
+        # the export also builds the f32-scale twins (dx_f32, lm_head_q4_f32); the engine
+        # swaps this section in for GGUF-direct models (same weight file family, f32-scale
+        # pool chunks, open_kernels/gguf_pool/gguf_pool.py)
         out["gguf"] = sec
     return out
 
 
+def f32_twin_fits(spec: ModelSpec) -> bool:
+    """Whether the f32-scale twin of the layer design fits a core at this shape.
+
+    It does not at a wide FF: the split's piece table plus the wider weight
+    elements overflow a main core's allocation ("allocated buffers exceeded
+    available memory"), and without the split the f32 build is 36 B of program
+    memory over at HID 5120. So a split FF has no twin -- and then the
+    manifest must not advertise a "gguf" section that names one (the engine
+    would look for a kernel that was never built)."""
+    return not geometry(spec).DOWN_SPLIT
+
+
+# Families whose split-FF GGUF runs as the q4_1-law view: there is no f32-scale twin at a split FF
+# (f32_twin_fits), so GGUF.section emits nothing, and without this a model.gguf would not load.
+GGUF_Q41_VIEW_FAMILIES = DENSE_FAMILIES
+
+
+def gguf_q41_view(spec: ModelSpec) -> bool:
+    """The manifest's `gguf` section is the q4_1 program itself, packed from the GGUF (OPEN-FAMILY-NANBEIGE).
+
+    `std_perm_gguf` packs a Q4_0 / Q4_1 tensor into the q4_1 law's 5120-B chunk with its codes kept
+    and its fp16 scale pair rounded to bf16. A pure Q4_0 GGUF from BF16 has bf16-exact scales
+    and m = -8 d, so it packs exactly. The
+    runtime un-permutes llama.cpp's Q / K rows there. The head is the GGUF's Q8_0 kept as codes
+    (`lmhead_q8` on lm_head_q8 with bf16 scales), not requantized to q4_1. Only a spec that would
+    otherwise have no section takes it (split FF, no f32 twin), so every other manifest is unchanged."""
+    return (spec.family in GGUF_Q41_VIEW_FAMILIES and spec.quant == "q4_1" and not spec.q8_roles
+            and not f32_twin_fits(spec))
+
+
+def gguf_q41_head_build(spec: ModelSpec) -> dict:
+    n = head_cores(spec)
+    return {"design": "lm_head_q8/lm_head_q8.py",
+            "build_dir": f"lm_head_q8/build_gguf_n{lm_rows(spec)}_k{spec.hidden}_c{n}",
+            "env": {"LMHEAD_N": str(lm_rows(spec)), "LMHEAD_K": str(spec.hidden),
+                    "LMHEAD_CORES": str(n), "LMHEAD_SCALES_F32": "0"}}
+
+
+def _gguf_q41_section(spec: ModelSpec, manifest: dict) -> dict:
+    """The q4_1 manifest with its projections packed by std_perm_gguf and the Q8_0 head on lm_head_q8."""
+    g = copy.deepcopy({k: v for k, v in manifest.items() if k != "gguf"})
+    for name, lt in g["layer_types"].items():
+        for op in lt["pack"]["pool"]:
+            if op["op"] != "std_perm":
+                raise OpRangeError(f"gguf q4_1 view: layer type {name} packs {op['tensor']} by {op['op']}")
+            op["op"] = "std_perm_gguf"
+    head = roundup(lm_rows(spec) * spec.hidden // 8192 * 8704, MB)
+    g["pack"]["lm_head"] = {"pool_bytes": head,
+                            "ops": [{"op": "lmhead_q8", "tensor": "lm_head.weight", "dst": 0,
+                                     "chunk_bytes": 8704, "in_dim": spec.hidden}]}
+    g["layout"]["lmhead_pool_bytes"] = head
+    g["globals"]["lmpool"] = head
+    g["contexts"]["lm"] = "lm_head_q8_gguf/final.xclbin"
+    g["kernels"]["lm"] = {"context": "lm", "insts": "lm_head_q8_gguf/insts.bin", "build": "lm_head_q8_gguf"}
+    return g
+
+
+# OPEN-GGUF-BASE-VIEW: families whose GGUF runs the q4nx manifest itself (decode, both prefill routes, the rows pass,
+# the one-context tail), with only the q4_1 packs reading the GGUF.
+GGUF_BASE_VIEW_FAMILIES = ("granite",)
+GGUF_Q4NX_ONLY_OPS = ("std_fuse", "q8_perm", "bf16_gemm")
+
+
+def gguf_base_view(spec: ModelSpec) -> bool:
+    return (spec.family in GGUF_BASE_VIEW_FAMILIES and spec.quant == "q4_1" and not spec.q8_roles
+            and os.environ.get("DENSE_GGUF_BASE_VIEW") != "0")
+
+
+def _gguf_base_section(manifest: dict) -> dict:
+    g = copy.deepcopy({k: v for k, v in manifest.items() if k != "gguf"})
+
+    def walk(x):
+        if isinstance(x, dict):
+            if "op" in x and "tensor" in x and isinstance(x["op"], str):
+                if x["op"] in GGUF_Q4NX_ONLY_OPS:
+                    raise OpRangeError(f"GGUF base view: pack op {x['op']} reads a q4nx container")
+                if x["op"] == "std_perm":
+                    x["op"] = "std_perm_gguf"
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+
+    walk(g["pack"])
+    for layer in g["layer_types"].values():
+        walk(layer["pack"])
+        for gb in [layer.get("gemm_block")] + list(layer.get("gemm_block_variants", {}).values()):
+            if gb:
+                walk(gb.get("weights", {}))
+    if "rows" in g:
+        # Uno's LoRA ships as a q4nx sidecar; the GGUF view has none
+        g["rows"] = {k: v for k, v in g["rows"].items() if not k.startswith("lora_")}
+    return g
+
+
+def finalize_gguf_manifest(spec: ModelSpec, manifest: dict) -> None:
+    """Opt-in BF16 scale storage: the same rounding already done by the cores.
+
+    Keep the GGUF Q8 head and attention route while borrowing the ordinary
+    Q4 projection kernels and their pool geometry. No source codes are requantized.
+
+    A split-FF Llama (gguf_q41_view) gets its `gguf` section here, the q4_1 program itself.
+    """
+    if gguf_q41_view(spec) and "gguf" not in manifest:
+        manifest["gguf"] = _gguf_q41_section(spec, manifest)
+    if gguf_base_view(spec):
+        manifest["gguf"] = _gguf_base_section(manifest)
+        return
+    if os.environ.get("DENSE_GGUF_COMPACT") != "1" or spec.quant == "q4_1_f32":
+        return
+    if (spec.family not in DENSE_FAMILIES or spec.quant != "q4_1" or spec.q8_roles
+            or "gguf" not in manifest):
+        raise OpRangeError("DENSE_GGUF_COMPACT needs a pure-Q4 dense GGUF twin")
+    if (os.environ.get("DENSE_GGUF_GEMM") != "1"
+            or os.environ.get("DENSE_GGUF_HEAD_Q8") != "1"):
+        raise OpRangeError("DENSE_GGUF_COMPACT requires DENSE_GGUF_GEMM=1 and DENSE_GGUF_HEAD_Q8=1")
+    g = manifest["gguf"]
+    g["spec"] = copy.deepcopy(manifest["spec"])
+    g["spec_hash"] = manifest["spec_hash"]
+    for key in ("chunk_bytes", "pool_bytes"):
+        g["layout"][key] = manifest["layout"][key]
+        g["pack"][key] = manifest["pack"][key]
+    for name, layer in g["layer_types"].items():
+        base = manifest["layer_types"][name]
+        old, new = layer["pack"], base["pack"]
+        if (old["consts"] != new["consts"] or len(old["pool"]) != len(new["pool"])
+                or any(a["tensor"] != b["tensor"] or b["op"] != "std_perm"
+                       for a, b in zip(old["pool"], new["pool"]))):
+            raise OpRangeError("DENSE_GGUF_COMPACT needs matching Q4 pool operations and unchanged constants")
+        layer["pack"] = copy.deepcopy(new)
+        for op in layer["pack"]["pool"]:
+            op["op"] = "std_perm_gguf"
+        layer["buffers"] = copy.deepcopy(base["buffers"])
+        layer["program"] = copy.deepcopy(base["program"])
+        for step in layer["gemm_block"]["program"]:
+            old_name = step["kernel"]
+            if not old_name.endswith("_f32") or old_name[:-4] not in manifest["kernels"]:
+                raise OpRangeError("DENSE_GGUF_COMPACT needs the ordinary Q4 projection GEMMs")
+            kernel = old_name[:-4]
+            step["kernel"] = kernel
+            g["kernels"][kernel] = copy.deepcopy(manifest["kernels"][kernel])
+            context = g["kernels"][kernel]["context"]
+            g["contexts"][context] = manifest["contexts"][context]
+            g["builds"][kernel] = copy.deepcopy(manifest["builds"][kernel])
+        for step in layer["program"]:
+            if step["op"] != "run":
+                continue
+            kernel = step["kernel"]
+            g["kernels"][kernel] = copy.deepcopy(manifest["kernels"][kernel])
+            context = g["kernels"][kernel]["context"]
+            g["contexts"][context] = manifest["contexts"][context]
+    if gguf_bfp16_on():
+        bf = bfp16_route(spec, manifest["max_ctx_default"], gguf=True)
+        if not bf:
+            raise OpRangeError("DENSE_GGUF_BFP16: this spec has no bfp16 block prefill route")
+        for k in ("contexts", "kernels", "globals", "builds"):
+            g[k].update(bf[k])
+        for name, layer in g["layer_types"].items():
+            if "gemm_block" not in layer or name not in bf["layer_types"]:
+                raise OpRangeError(f"DENSE_GGUF_BFP16: layer type {name} has no q4 route to keep as lean")
+            # fast (the default) is bfp16; the q4 route stays as `lean` (`--prefill-mode accurate`)
+            layer["gemm_block_variants"] = {"lean": layer["gemm_block"]}
+            layer["gemm_block"] = copy.deepcopy(bf["layer_types"][name])
+        from .manifest import BFP16_MANIFEST_VERSION, GLU_MANIFEST_VERSION, has_glu_step
+        v = GLU_MANIFEST_VERSION if has_glu_step(g["layer_types"]) else BFP16_MANIFEST_VERSION
+        g["manifest_version"] = max(g.get("manifest_version", 1), v)
+    if qwen_flash_prefill_on(spec):
+        _gguf_qwen_flash_prefill(spec, g)
+    if (rows := qwen_lookup_route(spec)) is not None:
+        for key in ("contexts", "kernels", "builds"):
+            g[key].update(rows[key])
+        g["rows"] = rows["rows"]
+
+
+QWEN_FLASH_TIERS = (512, 1024, 2048, 4096, 8192)
+
+
+def qwen_flash_tiers() -> tuple[int, ...]:
+    if os.environ.get("DENSE_QWEN_FLASH_LONG") == "1":
+        return (*QWEN_FLASH_TIERS, 16384, 32768)
+    return QWEN_FLASH_TIERS
+
+
+def qwen_flash_prefill_on(spec: ModelSpec) -> bool:
+    return (spec.family == "qwen3" and os.environ.get("DENSE_GGUF_COMPACT") == "1"
+            and os.environ.get("DENSE_QWEN_FLASH_PREFILL") == "1")
+
+
+def qwen_flash_prefill_builds(spec: ModelSpec, max_ctx: int) -> dict:
+    if (spec.head_dim != 128 or spec.rotary_dim != 128 or spec.num_heads % 2 or not spec.qk_norm
+            or set(spec.layer_types) != {DENSE} or spec.sliding_window or spec.attn_gate):
+        raise OpRangeError("DENSE_QWEN_FLASH_PREFILL needs full-rotary ungated Qwen3 attention with 128-wide heads")
+    L, G = layout(spec, max_ctx), geometry(spec)
+    return {
+        f"qwen_prompt_fa_{rows}": {
+            "design": "dit_fa/dit_fa.py",
+            "build_dir": f"dit_fa/build_causal_l{rows}_h{spec.num_heads}_kv{spec.num_kv_heads}_row{L.KV_ROW}",
+            "env": {"DF_L": str(rows), "DF_HEADS": str(spec.num_heads), "DF_KV_HEADS": str(spec.num_kv_heads),
+                    "DF_CAUSAL": "1", "DF_CAUSAL_SKIP": "1", "DF_Q_LD": str(G.QW),
+                    "DF_QKV_LD": str(L.KV_ROW // 2), "DF_K_COL": "0", "DF_V_COL": str(G.KVW)},
+        } for rows in qwen_flash_tiers()
+    }
+
+
+def _gguf_qwen_flash_prefill(spec: ModelSpec, view: dict) -> None:
+    """Export the Qwen3 fresh-prefix flash streams alongside the ordinary block route."""
+    context = "qwen_prompt_fa"
+    tiers = qwen_flash_tiers()
+    view["contexts"][context] = f"{context}_{tiers[0]}/final.xclbin"
+    kernels = {str(rows): f"{context}_{rows}" for rows in tiers}
+    for name in kernels.values():
+        view["kernels"][name] = {"context": context, "insts": f"{name}/insts.bin", "build": name}
+    bytes_per_buffer = tiers[-1] * geometry(spec).QW * 2
+    view["globals"].update(qwen_prompt_q=bytes_per_buffer, qwen_prompt_o=bytes_per_buffer)
+    for layer in view["layer_types"].values():
+        # The same Q/K preparation and cache layout are used by the fast and lean GEMMs.
+        for route in [layer["gemm_block"], *layer.get("gemm_block_variants", {}).values()]:
+            route["qwen_prompt_fa"] = kernels
+
+
+# Only families whose L-row pass (OPEN-DECODE-ROWS) has run on hardware get one.
 ROWS_FAMILIES = ("k2", "granite")
 ROWS_L = 4
 # The L-row head as tile jobs on dxl's own cores (OPEN-DXL-HEAD): no lmhl context, the host takes the argmax. On by
 # default (clean unit: 3.7-4.7% faster Uno in every cell); DXL_HEAD_FOLD=0 at export keeps lmhl.
 HEAD_FOLD_FAMILIES = ("granite",)
+
+
+def qwen_lookup_route(spec: ModelSpec) -> dict | None:
+    if (os.environ.get("DENSE_QWEN_LOOKUP") != "1"
+            or os.environ.get("DENSE_GGUF_COMPACT") != "1"
+            or spec.family != "qwen3" or spec.quant != "q4_1"
+            or (spec.hidden, spec.head_dim, spec.num_heads, spec.num_kv_heads) != (1024, 128, 16, 8)):
+        return None
+    from .dxl import XE, head_act_bytes, layout as dxl_layout
+    x = dxl_layout(spec, ROWS_L)
+    head_cores = 8
+    return {
+        "contexts": {"dxl": "dxl/final.xclbin", "lmhl_q8": "lmhl_q8/final.xclbin"},
+        "kernels": {
+            "dxl": {"context": "dxl", "insts": "dxl/insts.bin", "patch": "attnrows", "build": "dxl"},
+            "lmhl_q8": {"context": "lmhl_q8", "insts": "lmhl_q8/insts.bin", "build": "lmhl_q8"},
+        },
+        "rows": {"l": ROWS_L, "kernel": "dxl", "head": "lmhl_q8", "act_bytes": x.AD_BYTES,
+                 "mode_off": x.AD_MODE, "mode_elem": XE, "head_act_bytes": head_act_bytes(spec, ROWS_L),
+                 "head_cores": head_cores, "head_out_floats": ROWS_L * (lm_rows(spec) + head_cores * 64)},
+        "builds": {
+            "dxl": {"design": "dxl/dxl.py", "build_dir": f"dxl/build_qwen3_h{spec.hidden}_l{ROWS_L}_rb1",
+                    "env": {"DXL_L": str(ROWS_L), "DXL_ATTN_RB": "1"}},
+            "lmhl_q8": {"design": "dxl/lmhl.py", "build_dir": f"dxl/build_lmhl_q8_{lm_rows(spec)}_h{spec.hidden}_l{ROWS_L}",
+                        "env": {"DXL_L": str(ROWS_L), "LMHL_Q8": "1"}},
+        },
+    }
 
 
 def head_fold_on() -> bool:
@@ -1078,7 +1603,7 @@ def rows_route(spec: ModelSpec) -> dict | None:
     }
 
 
-def builds(spec: ModelSpec) -> dict[str, dict]:
+def builds(spec: ModelSpec, max_ctx: int = 4096) -> dict[str, dict]:
     """Every kernel set the recipe ships: the q4nx build of each weight-consuming
     design AND its GGUF-direct f32-scale twin (`*_f32`, see programs())."""
     n = cores_for(spec)
@@ -1097,19 +1622,54 @@ def builds(spec: ModelSpec) -> dict[str, dict]:
                "env": {"LN_N": str(spec.hidden), "LN_EPS": f"{spec.norm_eps:g}", **genv}},
         "lm_head_q4": {"design": "lm_head_q4/lm_head_q4.py", "build_dir": f"lm_head_q4/build_{lm_rows(spec)}",
                        "env": {"LMHEAD_N": str(lm_rows(spec)), "LMHEAD_K": str(spec.hidden), "LMHEAD_CORES": str(n)}},
+        "dx_f32": {"design": "dense/dx.py", "build_dir": f"dense/build_{spec.family}_h{spec.hidden}_f32",
+                   "env": {"GEMV_SCALES_F32": "1"}},
+        "lm_head_q4_f32": {"design": "lm_head_q4/lm_head_q4.py", "build_dir": f"lm_head_q4/build_{lm_rows(spec)}_f32",
+                           "env": {"LMHEAD_N": str(lm_rows(spec)), "LMHEAD_K": str(spec.hidden),
+                                   "LMHEAD_CORES": str(n), "LMHEAD_SCALES_F32": "1"}},
     }
     if one_context(spec):
         b["dxh"] = {"design": "dense/dx.py", "build_dir": f"dense/build_{spec.family}_h{spec.hidden}{sfx}_head",
                     "env": {"DX_HEAD": "1"}}
-    r = gemm_route(spec)
+    if not f32_twin_fits(spec):
+        # The GGUF-direct twin (the f32-scale chunks) is NOT built for a split FF: the
+        # piece's table plus the wider weight elements overflow a main core's allocation
+        # (aiecc: "allocated buffers exceeded available memory"). It does not fit at this
+        # HID either way -- without the split the f32 build is 36 B of program memory over
+        # at HID 5120 -- so the shape has never been built that way (the qwen35 family at
+        # HID 5120 has no twin at all). The q4_1 set is the one a converted container uses
+        # today, so the twin is left out; say so, rather than leaving a silent gap.
+        print(f"-- {spec.extra.get('model', spec.family)}: no GGUF-direct twin (dx_f32): the "
+              f"f32-scale build does not fit a core at this shape", flush=True)
+        del b["dx_f32"]
+        del b["lm_head_q4_f32"]     # the head's twin has no section to serve either
+    r = gemm_route(spec, max_ctx)
     if r:
         b.update(r["builds"])
-        bf = bfp16_route(spec)
+        bf = bfp16_route(spec, max_ctx, gguf=gguf_bfp16_on())
         if bf:
             b.update(bf["builds"])
+            if bfp16_default(spec):
+                b.update(bfp16_route(spec, max_ctx, qkv=bfp16_qkv_mode())["builds"])
+    if os.environ.get("DENSE_GGUF_GEMM") == "1" and f32_twin_fits(spec):
+        gr = gemm_route(replace(spec, quant="q4_1_f32"), max_ctx)
+        if gr:
+            b.update(gr["builds"])
+    if gguf_q41_view(spec):
+        b["lm_head_q8_gguf"] = gguf_q41_head_build(spec)        # the q4_1-law GGUF view's Q8_0 head
+    if gguf_q8_head(replace(spec, quant="q4_1_f32")) and f32_twin_fits(spec):
+        hn = head_cores(spec)
+        b["lm_head_q8_gguf"] = {"design": "lm_head_q8/lm_head_q8.py",
+            "build_dir": f"lm_head_q8/build_gguf_n{lm_rows(spec)}_k{spec.hidden}_c{hn}",
+            "env": {"LMHEAD_N": str(lm_rows(spec)), "LMHEAD_K": str(spec.hidden),
+                    "LMHEAD_CORES": str(hn), "LMHEAD_SCALES_F32": "0"}}
     rr = rows_route(spec)
     if rr:
         b.update(rr["builds"])
+    if (rows := qwen_lookup_route(spec)) is not None:
+        b.update(rows["builds"])
+    if qwen_flash_prefill_on(spec):
+        b.update(qwen_flash_prefill_builds(spec, max_ctx))
     return b
 
 
@@ -1117,15 +1677,10 @@ def manifest_layout(spec: ModelSpec, max_ctx: int) -> dict:
     L = layout(spec, max_ctx)
     return {"hidden": spec.hidden, "vocab": lm_rows(spec), "real_vocab": spec.real_vocab,
             "chunk_bytes": chunk_bytes(pool_quant(spec)), "pool_bytes": L.POOL_BYTES,
-            "lmhead_pool_bytes": L.LMHEAD_POOL_BYTES,
+            "lmhead_pool_bytes": head_pool_bytes(spec, L),
             "kv_row": L.KV_ROW, "ptab_row": L.PTAB_ROW, "rotary_dim": spec.rotary_dim, "rope_theta": spec.rope_theta,
-            "rope_inv_freq": spec.rope_inv_freq(),          # the global table's short/base table; each ptab
+            "rope_inv_freq": spec.rope_inv_freq()}     # the global table's short/base table; each ptab
             # global carries its own (both tables, for a longrope family -- see programs())
-            # The pairing law the NPU rope does NOT bake into the table: the table itself is
-            # pair-ordered [cos ROT/2 | sin ROT/2] under both laws, so the host half (and any
-            # later block-attention prep) reads the law from here. Older manifests have no
-            # key, which the engine reads as half-split.
-            "rope_pairing": "interleaved" if spec.rope_interleaved else "half-split"}
 
 
 def _phi3_raw_scaling(spec: ModelSpec):
@@ -1204,13 +1759,7 @@ def hf_config_check(spec: ModelSpec) -> dict:
         # exactly (0.125 at hd 64, a power of two). Swapping an unfolded
         # model.q4nx under a built kernel set would otherwise run and return
         # plausible garbage. See spec.py's _granite_scale_check.
-        #
-        # Both spellings are accepted, because the same kernel set now serves a
-        # folded container AND a raw (unfolded) GGUF: the GGUF's q_proj is scaled
-        # at pack time by the plan's `scale`.
-        d["attention_multiplier"] = [spec.head_dim ** -0.5,
-                                     spec.extra.get("granite_attention_multiplier",
-                                                    spec.head_dim ** -0.5)]
+        d["attention_multiplier"] = spec.head_dim ** -0.5
     return d
 
 
@@ -1222,11 +1771,15 @@ KERNEL_SOURCES = [
     "designs/attn/*.cc", "designs/attn/*.h",
     "designs/ln/ln.h", "designs/ln/*.cc", "designs/ln/ln.py", "designs/lin_layer/ln_nr.cc",
     "designs/lm_head_q4/*.py",
+    "designs/lm_head_q8/*.py", "designs/lm_head_q8/*.h", "designs/lm_head_q8/*.cc",
+    "designs/dxl/*.py", "designs/dxl/*.cc", "designs/dxl/*.h",
+    "designs/gptoss/gx_rows.h", "designs/gemv_q4/gemv_mx4.h",
     # the block prefill route's GEMM (gemm_route); dx_attn.py is already in designs/dense/*.py
     "designs/gemm_q4_prefill/*.py", "designs/gemm_q4_prefill/*.cc", "designs/gemm_q4_prefill/*.h",
     "designs/gemm_bfp16/*.py", "designs/gemm_bfp16/*.cc",
     "designs/attn_block/attn_gemm.py", "../npu_offload/gemm_rtp/gemm_pretiled.py", "../npu_offload/gemm_rtp/npue.py",
     "designs/attn_fa/attn_fa.py", "designs/attn_fa/attn_fa.cc",
+    "designs/dit_fa/dit_fa.py", "designs/dit_fa/fa_dit.cc",
     # the 8-bit prefill route (dit_route): the GEMM design, its microkernel and the layout its weights are packed to
     "designs/dit_gemm/dit_gemm.py", "designs/dit_gemm/mm_dit.cc", "designs/dit_gemm/pack.py",
     "include/vecmath.h", "include/scalar_fp.h", "ironutil.py", "build_design.py",

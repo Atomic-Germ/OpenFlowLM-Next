@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 from .cache import build_key
-from .families import for_spec
+from .families import family_builds, for_spec
 from .load import spec_from_model_dir
 from .spec import ModelSpec, hf_model_types
 
@@ -27,17 +27,13 @@ MANIFEST_VERSION = 1
 SPLIT_MANIFEST_VERSION = 2
 # 2 plus the bf16_gemm pack op (OPEN-PACK-PLAN), which an engine that reads 2 cannot pack
 GEMM_POOL_MANIFEST_VERSION = 3
-PAIRED_PREFILL_MANIFEST_VERSION = 4
 GEMM_POOL_OPS = ("bf16_gemm",)
-# 3 plus the bfp16_dit pack op (OPEN-PREFILL-GEMM8), likewise
-DIT_MANIFEST_VERSION = 4
-DIT_OPS = ("bfp16_dit",)
-# 4 plus the bfp16_gemm pack op and the `bfp16` step format (OPEN-PREFILL-BFP16)
-BFP16_MANIFEST_VERSION = 5
-# 5 plus OPEN-PREFILL-BFP16-FFN's glu steps and pack halves, which an engine that reads 5 would misrun
-GLU_MANIFEST_VERSION = 6
-# 6 plus OPEN-PREFILL-GLUE-PREP: every attn_fa stream takes a fourth buffer, which an engine that reads 6 would not pass
-PREP_MANIFEST_VERSION = 7
+# 3 plus the bfp16_gemm pack op and the `bfp16` step format (OPEN-PREFILL-BFP16)
+BFP16_MANIFEST_VERSION = 4
+# 4 plus OPEN-PREFILL-BFP16-FFN's glu steps and pack halves, which an engine that reads 4 would misrun
+GLU_MANIFEST_VERSION = 5
+# 5 plus OPEN-PREFILL-GLUE-PREP: every attn_fa stream takes a fourth buffer, which an engine that reads 5 would not pass
+PREP_MANIFEST_VERSION = 6
 
 
 def has_attn_fa_prep(layer_types: dict) -> bool:
@@ -49,6 +45,10 @@ def has_glu_step(layer_types: dict) -> bool:
                for g in routes(layer_types)
                for key in ("program", "shared_program", "ffn_program")
                for st in g.get(key, []))
+
+# 6 plus the bfp16_dit pack op (OPEN-PREFILL-GEMM8); 4 is already used by bfp16_gemm
+DIT_MANIFEST_VERSION = 7
+DIT_OPS = ("bfp16_dit",)
 
 
 def routes(layer_types: dict) -> list[dict]:
@@ -84,7 +84,7 @@ def manifest(spec: ModelSpec, max_ctx: int = 4096, key: str | None = None) -> di
     F = for_spec(spec)
     F.recipe(spec, max_ctx)                 # refuses a spec outside the validated points
     prog = F.programs(spec, max_ctx)
-    gguf = prog.pop("gguf", None)           # the quant a GGUF-direct model's section is built under
+    gguf = prog.pop("gguf", None)           # the f32-scale twin program (dense recipe), for GGUF-direct
     check = {"model_type": hf_model_types(spec.family)}
     check.update(F.hf_config_check(spec))
     m = {
@@ -92,7 +92,7 @@ def manifest(spec: ModelSpec, max_ctx: int = 4096, key: str | None = None) -> di
         "family": spec.family,
         "spec": spec.to_dict(),
         "spec_hash": spec.spec_hash(),
-        "build_key": key if key is not None else build_key(spec),
+        "build_key": key if key is not None else build_key(spec, max_ctx=max_ctx),
         "max_ctx_default": max_ctx,
         "hf_config_check": check,
         "hf_config_defaults": getattr(F, "hf_config_defaults", lambda s: {})(spec),
@@ -103,35 +103,51 @@ def manifest(spec: ModelSpec, max_ctx: int = 4096, key: str | None = None) -> di
         "layer_types": prog["layer_types"],
         "tail": prog["tail"],
         "globals": prog["globals"],
-        "builds": F.builds(spec),
+        "builds": family_builds(F, spec, max_ctx),
     }
+    if prog.get("block_loop_preferred"):
+        m["block_loop_preferred"] = True
     if "rows" in prog:
         m["rows"] = prog["rows"]
+    if "verify" in prog:          # speculative decode's verify image (OPEN-DECODE-SPECULATIVE-VERIFY)
+        m["verify"] = prog["verify"]
+    if "gptoss_prefill" in prog:  # GPT-OSS's block prefill (OPEN-PREFILL-GPTOSS): its GEMMs, weights and tensors
+        m["gptoss_prefill"] = prog["gptoss_prefill"]
     plan = F.pack_plan(spec)
     for lt, d in plan.pop("layer_types").items():
         m["layer_types"][lt]["pack"] = d
     m["pack"] = plan          # pool_bytes, chunk_bytes, lm_head {pool_bytes, ops}, embed, norm
-    if gguf:
+    if hasattr(F, "host_stages"):
+        m.update(F.host_stages(spec))       # Gemma 4 E-series: kv_source, ple, layer_scalar, logit_softcap
+    if getattr(F, "GGUF_ONLY", False):
+        # a GGUF-only family's one view is already GGUF-direct, so it is also the view swapped in for model.gguf
+        import copy
+        m["gguf"] = copy.deepcopy(m)
+    elif gguf:
         # A COMPLETE manifest for a GGUF-direct weight file: the engine parses it with
         # the same code and swaps the whole view at load. The recipe names the quant it
         # wants (gguf.py's GGUF_QUANT: the q4_1 law with GGUF-reading pack ops), and the
         # quant guard keeps the nested manifest from carrying its own gguf section.
         from dataclasses import replace
-        m["gguf"] = manifest(replace(spec, quant=gguf), max_ctx, key)
+        # the family names the view's pool law (gemma4: Q4_0-native when asked); else the f32 twin's
+        quant = getattr(F, "gguf_quant", lambda s: "q4_1_f32")(spec)
+        m["gguf"] = manifest(replace(spec, quant=quant), max_ctx, key)
     if has_split_step(m["layer_types"]):
         m["manifest_version"] = SPLIT_MANIFEST_VERSION
     if has_gemm_pool_op(m["layer_types"]):
         m["manifest_version"] = GEMM_POOL_MANIFEST_VERSION
-    if any(g.get("low_kernels") for g in routes(m["layer_types"])):
-        m["manifest_version"] = PAIRED_PREFILL_MANIFEST_VERSION
-    if has_gemm_pool_op(m["layer_types"], DIT_OPS):
-        m["manifest_version"] = DIT_MANIFEST_VERSION
-    if has_bfp16_route(m["layer_types"]):
+    if has_bfp16_route(m["layer_types"]) or any(g.get("low_kernels") for g in routes(m["layer_types"])):
         m["manifest_version"] = BFP16_MANIFEST_VERSION
     if has_glu_step(m["layer_types"]):
         m["manifest_version"] = GLU_MANIFEST_VERSION
     if has_attn_fa_prep(m["layer_types"]):
         m["manifest_version"] = PREP_MANIFEST_VERSION
+
+    if has_gemm_pool_op(m["layer_types"], DIT_OPS):
+        m["manifest_version"] = DIT_MANIFEST_VERSION
+    finalize = getattr(F, "finalize_gguf_manifest", None)
+    if finalize:
+        finalize(spec, m)
     return m
 
 

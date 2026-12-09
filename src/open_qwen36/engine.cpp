@@ -33,13 +33,17 @@ namespace fs = std::filesystem;
 std::string Engine::find_kernels(const LM_Config& config, std::string* how) {
     auto chose = [how](const char* where) { if (how) *how = where; };
     // A kernel set is a manifest.json plus every xclbin / insts.bin it names.
-    auto complete = [](const fs::path& dir, std::string* why) {
+    auto complete = [&config](const fs::path& dir, std::string* why) {
         std::error_code ec;
         if (!fs::is_regular_file(dir / "manifest.json", ec)) { *why = "no manifest.json"; return false; }
         try {
             Manifest m = Manifest::load((dir / "manifest.json").string());
             for (const auto& f : m.files())
                 if (!fs::is_regular_file(dir / f, ec)) { *why = "manifest names missing " + f; return false; }
+            if (m.reads_gguf_only() && !Core::reads_gguf(config.model_path)) {
+                *why = "kernel set needs GGUF weights";
+                return false;
+            }
         } catch (const std::exception& e) {
             *why = e.what();
             return false;
@@ -237,7 +241,8 @@ buffer<bf16> Engine::prefill(std::vector<int>& ids, void* payload) {
             // measured the flat block at 33.47 s against 425.5 ms/token + 156 ms
             // sequential, a crossing of ~78 with the first clear win at 92 (0.85).
             const size_t block_loop_crossover = prefill::kDenseBlockLoop;
-            size_t min_prompt = block_loop_crossover;
+            size_t min_prompt = core_->gptoss_prefill_ok() ? core_->block_prefill_min()
+                                                            : block_loop_crossover;
             if (const char* mp = std::getenv("OFLM_OPEN_GEMM_BLOCK_MIN")) min_prompt = static_cast<size_t>(std::strtoul(mp, nullptr, 10));
             // Diagnostic: which route this request took, and how the prompt was cut. A
             // test must not infer this from elapsed time -- a short sequential prompt and

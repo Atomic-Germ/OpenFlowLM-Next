@@ -19,6 +19,7 @@
 // npu-engine/src/decode.rs (moe2_patch_table / attn_patch_table).
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <stdexcept>
@@ -52,11 +53,18 @@ struct AttnGeometry {
     uint64_t kv_row = 2048;
     uint64_t ptab_row = 1024;
     uint64_t window = 0;             ///< rows of a sliding window (0 = every cached row); Gemma's local layers
+    /// Cached rows the kernel takes per call when it walks the WINDOW in whole blocks and the new
+    /// position's row in a block of its own (attn.h ATTN_BLOCK_WIN, the merged dense layer image).
+    /// 1 = every other kernel: the row count is the window's own.
+    uint64_t rb_win = 1;
     /// Cached rows the kernel takes per call (attn.h ATTN_RB) when it walks them in whole
     /// blocks AND takes the new position's row as the last block's final slot (attn.h
     /// ATTN_BLOCK_ONLY). 1 = every other kernel: the row count is the window's own.
     uint64_t rb = 1;
     uint64_t kvslice = 0;            ///< rows a per-core window element holds (OPEN-ATTN-KVSLICE); 0 = one window fill
+    /// The 8-bit global cache (designs/attn/kvbfp.py): kv_row-byte records kept as 8-row blocks, a record's 8-byte
+    /// pieces 64 bytes apart in its block; the window runs through the block holding `pos` (the kernel masks past it).
+    uint64_t kvbfp = 0;
 };
 
 /// The cached rows position `pos` attends to: [start, pos), streamed as nf rows (>= 1: position 0
@@ -78,6 +86,40 @@ inline size_t op_len(uint32_t w) {
         case 0x81: return 12;
         default: return 1;
     }
+}
+
+/// For the eight-column BERT attention design, locate one WRITE32 key-length
+/// register per compute tile. The compiled marker identifies the value word.
+inline std::vector<size_t> bert_length_table(const std::vector<uint32_t>& words, uint32_t marker) {
+    if (words.size() < 4 || words[3] != words.size() * sizeof(uint32_t))
+        throw std::runtime_error("bertlength: invalid transaction size");
+
+    std::vector<size_t> patches(32);
+    size_t offset = 4;
+    for (uint32_t operation = 0; operation < words[2]; ++operation) {
+        if (offset >= words.size())
+            throw std::runtime_error("bertlength: truncated transaction");
+        const auto opcode = words[offset];
+        const auto count = op_len(opcode);
+        if (count == 1 || count > words.size() - offset)
+            throw std::runtime_error("bertlength: unsupported or truncated operation");
+        if (opcode == 0 && words[offset + 4] == marker) {
+            const auto address = words[offset + 2];
+            const auto col = address >> 25;
+            const auto row = (address >> 20) & 31;
+            if (col >= 8 || row < 2 || row > 5 || words[offset + 3] != 0 ||
+                    words[offset + 5] != count * sizeof(uint32_t))
+                throw std::runtime_error("bertlength: invalid compute-tile register write");
+            auto& patch = patches[4 * col + row - 2];
+            if (patch)
+                throw std::runtime_error("bertlength: duplicate compute-tile register write");
+            patch = offset + 4;
+        }
+        offset += count;
+    }
+    if (offset != words.size() || std::find(patches.begin(), patches.end(), 0) != patches.end())
+        throw std::runtime_error("bertlength: expected one register write per compute tile");
+    return patches;
 }
 
 /// One patchable weight fill: the word to rewrite, which routed slot it stands
@@ -102,6 +144,7 @@ struct AttnPatch {
     uint32_t flags;
     uint64_t base = 0;        ///< kind 3 with kvslice: the fill's compiled offset inside a row
     uint64_t row_words = 0;   ///< kind 0 with kvslice: words the fill moves per row
+    uint32_t row = 0;         ///< a stream that walks several query rows one after another: the row this patch is for
 };
 
 /// `moeroute`'s table: the moe_experts design's weight fills, built against a
@@ -183,21 +226,46 @@ inline std::vector<AttnPatch> attn_table(const std::vector<uint32_t>& w, const s
                                          " words is not " + std::to_string(g.kvslice) + " whole rows");
             t.push_back({bd_write + 4, 0, 0, 0, g.kvslice ? len / g.kvslice : 0});
             t.push_back({i + 10, 3, flags, off});
-        } else if (arg == 3 && off == g.kv_row) {
-            t.push_back({i + 10, 1, flags});
+        } else if (arg == 3 && off >= g.kv_row && off % g.kv_row == 0) {
+            // a stream of several query rows compiles row r's drain at placeholder row r + 1
+            AttnPatch p{i + 10, 1, flags};
+            p.row = static_cast<uint32_t>(off / g.kv_row - 1);
+            t.push_back(p);
         } else if (arg == 3) {
             throw std::runtime_error("attnpos: " + kn + ": unexpected kv transfer at offset " + std::to_string(off));
         } else if (arg == 5) {
-            t.push_back({i + 10, 2, flags});
+            AttnPatch p{i + 10, 2, flags};
+            p.row = (g.ptab_row && off >= g.ptab_row) ? static_cast<uint32_t>(off / g.ptab_row - 1) : 0;
+            t.push_back(p);
         }
+    }
+    // query rows walked one after another: one drain and one record fill each, and the window fills of row r come
+    // after those of row r - 1 in the stream
+    uint32_t rows = 1;
+    for (const auto& p : t)
+        if (p.kind == 1 || p.kind == 2) rows = std::max(rows, p.row + 1);
+    if (rows > 1) {
+        size_t n0 = 0;
+        for (const auto& p : t) n0 += (p.kind == 0);
+        if (!n0 || n0 % rows)
+            throw std::runtime_error("attnpos: " + kn + ": " + std::to_string(n0) + " window fills over " +
+                                     std::to_string(rows) + " query rows");
+        const size_t per_row = n0 / rows;
+        size_t k = 0;
+        for (size_t j = 0; j < t.size(); ++j)
+            if (t[j].kind == 0) {
+                t[j].row = t[j + 1].row = static_cast<uint32_t>(k++ / per_row);   // the offset patch follows its length
+            }
     }
     for (uint8_t kind = 0; kind < 4; ++kind) {
         size_t n = 0;
         for (const auto& p : t) n += (p.kind == kind);
         // with kvslice each attention core has its own window fill: one length and one offset patch apiece
-        if (g.kvslice && (kind == 0 || kind == 3) ? n == 0 : n != 1)
+        const size_t want = rows;
+        if (g.kvbfp && kind == 1 && n == 0) continue;     // a KV-shared kvbfp layer reads its row inside the window
+        if (g.kvslice && (kind == 0 || kind == 3) ? n == 0 : n != want)
             throw std::runtime_error("attnpos: " + kn + ": " + std::to_string(n) + " patches of kind " +
-                                     std::to_string(kind) + ", expected " + (g.kvslice && (kind == 0 || kind == 3) ? "1 or more" : "1") +
+                                     std::to_string(kind) + ", expected " + (g.kvslice && (kind == 0 || kind == 3) ? "1 or more" : std::to_string(want)) +
                                      " (window length, row drain, record fill, window offset)");
     }
     return t;
@@ -276,10 +344,22 @@ inline void moe2_apply(uint32_t* iw, const std::vector<MoePatch>& table, const u
 /// Set the cache position: the window fill reads rows [start, start + nf) (attn_window: every
 /// cached row, or the sliding window's), the new row lands at row pos, the RoPE record is ptab
 /// row pos (whose [valid | nf] counts match the same window).
-inline void attn_apply(uint32_t* iw, const std::vector<AttnPatch>& table, uint64_t pos,
-                       const AttnGeometry& g = AttnGeometry{}) {
+inline void attn_walk_rows(uint64_t pos, const AttnGeometry& g, uint64_t* start_out, uint64_t* nf_out) {
     uint64_t start, nf;
     attn_window(pos, g.window, &start, &nf);
+    if (g.rb_win > 1) {
+        // The window as whole blocks (attn.h ATTN_BLOCK_WIN): ceil(valid / rb) of them, and one
+        // all-padding block when there is nothing cached (a fill cannot be empty). The rows past
+        // `pos` are padding the kernel masks; the highest is pos + rb - 2 at most, so the KV
+        // buffer carries rb rows of slack above the context capacity (Core::load_weights).
+        const uint64_t valid = pos - start;
+        const uint64_t nb = (valid + g.rb_win - 1) / g.rb_win;
+        nf = g.rb_win * (nb ? nb : 1);
+    }
+    if (g.kvbfp) {
+        // whole 8-row blocks through the one holding pos: this position's row is the last block's slot pos % 8
+        nf = 8 * ((pos - start) / 8 + 1);
+    }
     if (g.rb > 1) {
         // The blocked walk (attn.h ATTN_BLOCK_ONLY) covers the `valid` cached rows AND the
         // new position's row in ceil((valid + 1) / rb) blocks, the last of which takes the
@@ -294,11 +374,20 @@ inline void attn_apply(uint32_t* iw, const std::vector<AttnPatch>& table, uint64
         const uint64_t valid = pos - start;
         nf = g.rb * (valid / g.rb + 1) - 1;
     }
+    *start_out = start;
+    *nf_out = nf;
+}
+
+inline void attn_apply(uint32_t* iw, const std::vector<AttnPatch>& table, uint64_t pos,
+                       const AttnGeometry& g = AttnGeometry{}) {
     for (const auto& p : table) {
+        const uint64_t ps = pos + p.row;    // a stream of several query rows: row r is position pos + r
+        uint64_t start, nf;
+        attn_walk_rows(ps, g, &start, &nf);
         uint64_t v = p.kind == 0   ? (g.kvslice ? attn_kvslice_rows(nf, g.kvslice) * p.row_words
                                                 : nf * g.kv_row / 4)  // a BD length is in words
-                     : p.kind == 1 ? pos * g.kv_row
-                     : p.kind == 2 ? pos * g.ptab_row
+                     : p.kind == 1 ? (g.kvbfp ? ps / 8 * 8 * g.kv_row + ps % 8 * 8 : ps * g.kv_row)
+                     : p.kind == 2 ? ps * g.ptab_row
                                    : p.base + start * g.kv_row;
         iw[p.word] = static_cast<uint32_t>(v) | p.flags;
     }
@@ -384,6 +473,198 @@ inline void attn_rows_apply(uint32_t* iw, const std::vector<AttnRowPatch>& table
                      : p.kind == 2 ? pos * g.ptab_row
                                    : p.base + start * g.kv_row;
         iw[p.word] = static_cast<uint32_t>(v) | p.flags;
+    }
+}
+
+/// `stateslot` (OPEN-DECODE-SPECULATIVE-VERIFY): committed state moves between slots by re-pointing patches, never by a copy.
+struct SlotPatch {
+    size_t word;
+    uint32_t slot;
+    uint32_t local;
+    uint32_t flags;
+};
+
+inline std::vector<SlotPatch> slot_table(const std::vector<uint32_t>& w, const std::string& kn, uint32_t arg,
+                                         uint64_t slot_bytes, unsigned nslots) {
+    std::vector<SlotPatch> t;
+    for (size_t i = 4; i < w.size(); i += op_len(w[i])) {
+        if (w[i] != 0x81 || i + 11 >= w.size() || w[i + 8] != arg) continue;
+        const uint64_t off = w[i + 10] & 0x7fffffffu;
+        const uint32_t flags = w[i + 10] & 0x80000000u;
+        const uint64_t slot = off / slot_bytes;
+        if (slot >= nslots)
+            throw std::runtime_error("stateslot: " + kn + ": a state transfer at offset " + std::to_string(off) +
+                                     " is past slot " + std::to_string(nslots - 1));
+        t.push_back({i + 10, static_cast<uint32_t>(slot), static_cast<uint32_t>(off % slot_bytes), flags});
+    }
+    if (t.empty()) throw std::runtime_error("stateslot: " + kn + " has no state transfers");
+    return t;
+}
+
+inline void slot_apply(uint32_t* iw, const std::vector<SlotPatch>& table, const unsigned* perm, uint64_t slot_bytes) {
+    for (const auto& p : table)
+        iw[p.word] = static_cast<uint32_t>(perm[p.slot] * slot_bytes + p.local) | p.flags;
+}
+
+/// `attnposv`: compiled at placeholder position 1, so position j's fill is the j-th arg-3 offset-0 patch and its row/record sit at row 1 + j.
+struct AttnPatchV {
+    size_t word;
+    uint8_t kind;
+    uint8_t q;
+    uint32_t flags;
+};
+
+inline std::vector<AttnPatchV> attnv_table(const std::vector<uint32_t>& w, const std::string& kn, unsigned nq,
+                                           const AttnGeometry& g = AttnGeometry{}) {
+    std::vector<AttnPatchV> t;
+    size_t bd_write = 0;
+    bool have_bd = false;
+    unsigned nwin = 0;
+    for (size_t i = 4; i < w.size(); i += op_len(w[i])) {
+        if (w[i] == 1) { bd_write = i; have_bd = true; }
+        if (w[i] != 0x81 || i + 11 >= w.size()) continue;
+        uint32_t reg = w[i + 6], arg = w[i + 8];
+        uint64_t off = w[i + 10] & 0x7fffffffu;
+        uint32_t flags = w[i + 10] & 0x80000000u;
+        if (arg == 3 && off == 0) {
+            if (!have_bd || bd_write + 2 >= w.size() || w[bd_write + 2] + 4 != reg)
+                throw std::runtime_error("attnposv: " + kn + ": no BD write before a KV window fill");
+            t.push_back({bd_write + 4, 0, static_cast<uint8_t>(nwin), 0});
+            t.push_back({i + 10, 3, static_cast<uint8_t>(nwin), flags});
+            ++nwin;
+        } else if (arg == 3 && off % g.kv_row == 0 && off / g.kv_row >= 1 && off / g.kv_row <= nq) {
+            t.push_back({i + 10, 1, static_cast<uint8_t>(off / g.kv_row - 1), flags});
+        } else if (arg == 3) {
+            throw std::runtime_error("attnposv: " + kn + ": unexpected kv transfer at offset " + std::to_string(off));
+        } else if (arg == 5) {
+            if (off % g.ptab_row || off / g.ptab_row < 1 || off / g.ptab_row > nq)
+                throw std::runtime_error("attnposv: " + kn + ": unexpected record fill at offset " + std::to_string(off));
+            t.push_back({i + 10, 2, static_cast<uint8_t>(off / g.ptab_row - 1), flags});
+        }
+    }
+    // one window fill for the whole pass: every query walks the last one's window (blocks past its own are padding)
+    const bool shared = nwin == 1 && nq > 1;
+    if (shared)
+        for (auto& p : t)
+            if (p.kind == 0 || p.kind == 3) p.q = static_cast<uint8_t>(nq - 1);
+    for (uint8_t kind = 0; kind < 4; ++kind)
+        for (unsigned q = 0; q < nq; ++q) {
+            size_t n = 0;
+            for (const auto& p : t) n += (p.kind == kind && p.q == q);
+            // kind 1 twice: the new row's drain and its read-back for the query's own step
+            const bool ok = (kind == 0 || kind == 3) ? n == (shared && q + 1 < nq ? 0u : 1u) : kind == 1 ? (n == 1 || n == 2) : n == 1;
+            if (!ok)
+                throw std::runtime_error("attnposv: " + kn + ": " + std::to_string(n) + " patches of kind " +
+                                         std::to_string(kind) + " for position " + std::to_string(q));
+        }
+    return t;
+}
+
+/// Must stay in step with attn_apply(pos + j), or verify and decode attend different windows.
+inline void attnv_apply(uint32_t* iw, const std::vector<AttnPatchV>& table, uint64_t pos,
+                        const AttnGeometry& g = AttnGeometry{}) {
+    for (const auto& p : table) {
+        const uint64_t ps = pos + p.q;
+        uint64_t start, nf;
+        attn_window(ps, g.window, &start, &nf);
+        if (g.rb_win > 1) {
+            const uint64_t valid = ps - start;
+            const uint64_t nb = (valid + g.rb_win - 1) / g.rb_win;
+            nf = g.rb_win * (nb ? nb : 1);
+        }
+        uint64_t v = p.kind == 0   ? nf * g.kv_row / 4
+                     : p.kind == 1 ? (g.kvbfp ? ps / 8 * 8 * g.kv_row + ps % 8 * 8 : ps * g.kv_row)
+                     : p.kind == 2 ? ps * g.ptab_row
+                                   : start * g.kv_row;
+        iw[p.word] = static_cast<uint32_t>(v) | p.flags;
+    }
+}
+
+/// OPEN-PREFILL-ATTN-WIDE: an fa_wide stream (designs/fa_wide) built at fa_wide.py's POS0_PLACEHOLDER. Its query rows sit at
+/// cache position pos0; pass p (fw_pass_rows(hd) rows) reads the key chunks fw_chunks gives, from the cache rows [K | V].
+constexpr uint32_t kFwPlaceholder = 1000, kFwKeyChunk = 32, kFwGroups = 4, kFwRtpC0 = 8;
+inline uint64_t fw_pass_rows(uint64_t hd) { return hd == 256 ? 256 : 128; }
+/// (first key chunk, chunk count) of pass p: the window's oldest row (or 0) through the pass's last row.
+inline void fw_chunks(uint64_t pos0, uint64_t p, uint64_t window, uint64_t pass_rows, uint64_t* c0, uint64_t* n) {
+    const uint64_t first = pos0 + p * pass_rows, lo = window && first + 1 > window ? first + 1 - window : 0;
+    *c0 = lo / kFwKeyChunk;
+    *n = (pos0 + (p + 1) * pass_rows + kFwKeyChunk - 1) / kFwKeyChunk - *c0;
+}
+/// kind 0: a K / V fill's BD length; 1: its DDR offset (base = the column's byte offset); 2: a core's pos0 RTP;
+/// 3: its window RTP; 4: pass p's first-chunk RTP; 5: pass p's chunk-count RTP.
+struct FwPatch {
+    size_t word;
+    uint8_t kind;
+    uint32_t pass = 0;
+    uint64_t base = 0;
+};
+
+/// K and V are buffer args 1 and 2, filled in sequence order (head round, pass, group), so the f-th K fill is pass
+/// (f / 4) % passes; each core's RTP buffer is op-0 writes, pos0 in slot 3, the window in slot 4, pass p's first chunk in
+/// 8 + p and its count in 8 + passes + p.
+inline std::vector<FwPatch> fw_table(const std::vector<uint32_t>& w, const std::string& kn, uint64_t hd, uint64_t kv_ld,
+                                     uint64_t passes) {
+    if ((hd != 256 && hd != 512) || !kv_ld || !passes) throw std::runtime_error("fawpos: " + kn + ": bad geometry");
+    const uint64_t prow = fw_pass_rows(hd);
+    std::vector<FwPatch> t;
+    std::map<uint32_t, size_t> rtp_at;          // every write32 address -> its value word
+    std::vector<uint32_t> pos_addr;
+    size_t bd_write = 0, fills[3] = {0, 0, 0};
+    bool have_bd = false;
+    for (size_t i = 4; i < w.size(); i += op_len(w[i])) {
+        if (w[i] == 0 && i + 5 < w.size()) {
+            rtp_at[w[i + 2]] = i + 4;
+            if (w[i + 4] == kFwPlaceholder) pos_addr.push_back(w[i + 2]);
+            continue;
+        }
+        if (w[i] == 1) { bd_write = i; have_bd = true; continue; }
+        if (w[i] != 0x81 || i + 11 >= w.size()) continue;
+        const uint32_t arg = w[i + 8];
+        if (arg != 1 && arg != 2) continue;
+        if (!have_bd || bd_write + 4 >= w.size() || w[bd_write + 2] + 4 != w[i + 6])
+            throw std::runtime_error("fawpos: " + kn + ": no BD write before a K / V fill");
+        const uint32_t p = static_cast<uint32_t>((fills[arg]++ / kFwGroups) % passes);
+        uint64_t c0, n;
+        fw_chunks(kFwPlaceholder, p, 0, prow, &c0, &n);
+        if (w[bd_write + 4] != n * kFwKeyChunk * hd / 2)
+            throw std::runtime_error("fawpos: " + kn + ": a K / V fill of " + std::to_string(w[bd_write + 4]) +
+                                     " words is not pass " + std::to_string(p) + " at the placeholder (built with a window?)");
+        t.push_back({bd_write + 4, 0, p});
+        t.push_back({i + 10, 1, p, static_cast<uint64_t>(w[i + 10]) - c0 * kFwKeyChunk * kv_ld * 2});
+    }
+    if (pos_addr.empty() || fills[1] != fills[2] || !fills[1] || fills[1] % (kFwGroups * passes))
+        throw std::runtime_error("fawpos: " + kn + ": no pos0 RTP writes or unpaired K / V fills (not an fa_wide stream?)");
+    for (uint32_t a : pos_addr) {
+        const uint32_t base = a - 4 * 3;
+        auto slot = [&](uint32_t s) {
+            const auto it = rtp_at.find(base + 4 * s);
+            if (it == rtp_at.end()) throw std::runtime_error("fawpos: " + kn + ": a core lacks RTP slot " + std::to_string(s));
+            return it->second;
+        };
+        t.push_back({slot(3), 2});
+        t.push_back({slot(4), 3});
+        for (uint32_t p = 0; p < passes; ++p) {
+            t.push_back({slot(kFwRtpC0 + p), 4, p});
+            t.push_back({slot(kFwRtpC0 + static_cast<uint32_t>(passes) + p), 5, p});
+        }
+    }
+    return t;
+}
+
+/// Point an fa_wide stream at cache position pos0 with a sliding window (0: none).
+inline void fw_apply(uint32_t* iw, const std::vector<FwPatch>& table, uint64_t pos0, uint64_t window, uint64_t hd,
+                     uint64_t kv_ld) {
+    const uint64_t prow = fw_pass_rows(hd);
+    for (const auto& p : table) {
+        uint64_t c0 = 0, n = 0;
+        fw_chunks(pos0, p.pass, window, prow, &c0, &n);
+        const uint64_t v = p.kind == 0   ? n * kFwKeyChunk * hd / 2
+                           : p.kind == 1 ? p.base + c0 * kFwKeyChunk * kv_ld * 2
+                           : p.kind == 2 ? pos0
+                           : p.kind == 3 ? window
+                           : p.kind == 4 ? c0
+                                         : n;
+        iw[p.word] = static_cast<uint32_t>(v);
     }
 }
 

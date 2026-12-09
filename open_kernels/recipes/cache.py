@@ -28,10 +28,16 @@ def source_files(spec: ModelSpec, root: Path = ROOT) -> list[Path]:
     F = for_spec(spec)
     files = sorted((root / "recipes").glob("*.py"))
     pats = list(F.KERNEL_SOURCES)
-    if spec.q8_roles:
+    if spec.q8_roles or "q8" in spec.tensor_quant.values():
         # only a q8 spec compiles the q8 GEMV header, so listing it unconditionally would
         # move every shipped kernel set's build key for a file none of them include
         pats += list(getattr(F, "KERNEL_SOURCES_Q8", ()))
+    if spec.num_experts:
+        # a family whose routed experts have a design of their own (gemma4: designs/gemma4_moe)
+        pats += list(getattr(F, "KERNEL_SOURCES_MOE", ()))
+    if spec.hadamard and spec.hadamard.get("lm_head") == "rotated":
+        # the rotated ternary head's design (OPEN-QUANT-T2), for that spec only
+        pats += list(getattr(F, "KERNEL_SOURCES_T2_HEAD", ()))
     for pat in pats:
         files += sorted(root.glob(pat))
     # generated TUs are outputs of gen_kernels.py, not inputs; the generator is already included
@@ -43,7 +49,7 @@ def source_files(spec: ModelSpec, root: Path = ROOT) -> list[Path]:
     return out
 
 
-def build_key(spec: ModelSpec, root: Path = ROOT) -> str:
+def build_key(spec: ModelSpec, root: Path = ROOT, max_ctx: int = 4096) -> str:
     h = hashlib.sha256()
     for f in source_files(spec, root):
         h.update(f.relative_to(root).as_posix().encode())
@@ -61,4 +67,6 @@ def build_key(spec: ModelSpec, root: Path = ROOT) -> str:
     probes = getattr(for_spec(spec), "probe_env", dict)()
     if probes:
         h.update(b"\0probes=" + json.dumps(probes, sort_keys=True).encode())
+    if max_ctx != 4096:        # the capacity changes the attn_fa builds (tiers, cache rows)
+        h.update(b"\0max_ctx=" + str(max_ctx).encode())
     return "sha256:" + h.hexdigest()

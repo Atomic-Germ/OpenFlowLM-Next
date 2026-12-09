@@ -339,7 +339,7 @@ def test_make_decode_publishes_contract_only_after_complete_reference(tmp_path, 
     monkeypatch.setattr(sys, 'argv', exported_argv)
     assert make.main() == 0
     assert load_reference(out)['build_key'] == 'historical-export-build'
-    assert f'xclbin dx {export}/dx/final.xclbin' in (out / 'run_decode.cfg').read_text()
+    assert f'xclbin dx {export.as_posix()}/dx/final.xclbin' in (out / 'run_decode.cfg').read_text()
     monkeypatch.setattr(sys, 'argv', exported_argv + ['--cfg-only'])
     assert make.main() == 0
 

@@ -14,21 +14,20 @@ valid_len = 1500, fp32 running-sum state, bf16-via-bfp16-emulation matmul.
 ## Files
 
 - `attn_fa.py` -- the IRON design (`DESIGN`/`SPECIALIZE`, `build_design.py`'s
-  convention). `flash_attn`'s body is unmodified from the design that was verified
-  byte-identical to AMD's own AIR-compiled kernel at this exact production shape on
-  three real Whisper layers (NpuEmbeddings task 0181, round 6) -- only the module
-  header and the `DESIGN`/`SPECIALIZE` tail were added for this tree. Its own header
-  comment has the full AIR-to-IRON topology mapping; `local_compute_one`/`merge`/
+  convention). The initial port matched AMD's AIR-compiled kernel byte for
+  byte on three real Whisper layers (NpuEmbeddings task 0181, round 6).
+  The [Whisper spec](../../../specs/open-engine/whisper-v3-turbo.md) records
+  the later packed-Q/K and fused softmax changes. The module header maps the
+  AIR topology to IRON. The `local_compute_one`/`merge`/
   `make_bot_fn`/`make_mid_fn`/`make_top_fn`'s docstrings record the three bugs found
   porting it (two DMA layout inversions, IRON's 1 KB default core stack against AIR's
   2 KB, and a per-runtime-TaskGroup drain mismatch) -- kept because CLAUDE.md's rule in
   the sibling `NpuEmbeddings` repo is that failures are the valuable part of a record,
   and every one of these was silent (wrong output or a hang with no diagnostic, not a
   compile error).
-- `attn_npu2.cc` -- AMD's compute kernels (matmul, softmax, merge arithmetic), vendored
-  unmodified at the C++ source level. `attn_fa.py`'s IRON topology calls these exact
-  functions; the port changed nothing inside this file. See its own header for what
-  changed around it.
+- `attn_npu2.cc` -- AMD's compute kernels (matmul, softmax, merge arithmetic)
+  with the Whisper key-length mask. The mask accepts an optional per-dispatch length
+  for BERT. The other compute routines are shared with the static Whisper build.
 - `zero.cc` -- AMD's zero/neg-inf fill helpers, vendored unmodified, from the same
   upstream directory as `attn_npu2.cc` (`#include "zero.cc"`, quote-form: this
   directory, not `mlir-aie`'s own `aie_kernels/aie2p/zero.cc`, which is a different
@@ -56,6 +55,23 @@ python open_kernels\build_design.py open_kernels\designs\whisper_fa\attn_fa.py <
 `FA_HEADS_PER_UNROLL`/`FA_CASCADE_STAGES`/`FA_VALID_LEN` override the production shape
 (defaults above) for a smoke build; `export_whisper_kernels.py` never sets them, so the
 shipped kernel set always builds the production shape.
+`FA_SCALE_ONE=1` compiles the same attention primitive with unit softmax scale
+for Gemma 4 vision attention; the unset default retains Whisper's
+`1/sqrt(head_dim)` scaling.
+
+For BERT attention prototypes, `FA_RUNTIME_VALID_LEN=1` emits a key-length write
+per compute tile. `FA_VALID_LEN` supplies the compiled register value. The stream
+writes all 32 registers at dispatch in the default two-head, four-stage geometry. A barrier orders the writes before the workers start. To check the stream
+at a different length, run `utilities/bert-embeddings/check_attention.py` with
+`--rtp-marker` set to the compiled value and `--valid-length` set to the requested
+length. Use 381 as the marker for the BERT test shapes. The shipped Whisper design
+keeps its static 1,500-frame mask.
+
+BERT builds can use `open_kernels/export_bert_attention.py --sequence 512 --out DIR`
+in the same IRON environment. The exporter also accepts lengths 2048 and 8192 and
+writes the expected geometry, layout, scale and payload hashes to `attention.json`.
+The `--check` mode verifies a staged artifact without the toolchain. The hardware
+checker reads the exported marker automatically when that metadata is present.
 
 ## Test it on hardware
 

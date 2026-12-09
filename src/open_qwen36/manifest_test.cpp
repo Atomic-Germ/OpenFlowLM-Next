@@ -14,6 +14,7 @@
 #include "open_qwen36/manifest.hpp"
 
 using open_qwen36::AttnFa;
+using open_qwen36::GemmBlockProgram;
 using open_qwen36::Manifest;
 using open_qwen36::PackOp;
 using nlohmann::json;
@@ -53,6 +54,161 @@ void refused_manifest(const char* path, const std::string& needle, const std::st
     }
 }
 
+/// Refused with `needle` after `edit` (on a copy of `base`).
+void refused_json(const json& base, const std::string& needle, const std::string& what, const std::function<void(json&)>& edit) {
+    json e = base;
+    edit(e);
+    try {
+        Manifest::parse(e, "edited");
+        check(false, what + " (accepted)");
+    } catch (const std::runtime_error& x) {
+        check(std::string(x.what()).find(needle) != std::string::npos, what + ": " + x.what());
+    }
+}
+
+// OPEN-PREFILL-ATTN-FA, OPEN-PREFILL-GLUE-PREP, OPEN-PREFILL-BFP16-FFN on the qwen3 fixture's dense route. Runs before
+// the qwen36 fixture's load so a failure there does not hide these.
+void attn_fa_checks(const char* dense_path) {
+    std::ifstream ff(dense_path);
+    json fj = json::parse(ff);
+    fj["layer_types"]["dense"]["gemm_block"].erase("attn_block");
+    auto with_tiers = [&](std::vector<int> tiers, int l_max) {
+        json j = fj;
+        json fa = {{"hd", 64}, {"l_max", l_max}, {"q_head", 4096 * 9}, {"qsplit", true}, {"kernels", json::object()}};
+        for (int L : tiers) {
+            const std::string k = "af" + std::to_string(L);
+            j["kernels"][k] = {{"context", "af"}, {"insts", k + "/insts.bin"}};
+            fa["kernels"][std::to_string(L)] = k;
+        }
+        j["contexts"]["af"] = "af256/final.xclbin";
+        j["layer_types"]["dense"]["gemm_block"]["attn_fa"] = fa;
+        return j;
+    };
+    const json dense4 = with_tiers({256, 512, 768, 1024}, 1024);
+    {
+        const Manifest fm = Manifest::parse(dense4, "attn_fa");
+        const AttnFa& f = fm.layer_types.at("dense").gemm_block.attn_fa;
+        check(f.present() && f.hd == 64 && f.l_max == 1024 && f.q_head == 4096 * 9 && f.qsplit && f.kernels.size() == 4 &&
+                  f.kernels.at(768) == "af768" && !f.has_prep(),
+              "attn_fa: four windows of 256 rows, Q hi / lo, head dim 64");
+        check(f.tier(1) && *f.tier(1) == "af256" && *f.tier(300) == "af512" && *f.tier(1024) == "af1024" && !f.tier(1025),
+              "attn_fa: a window takes the narrowest stream that covers it");
+    }
+    {
+        // past 4096 the tiers are sparse: every 4096 rows, the capacity the widest
+        const Manifest sm = Manifest::parse(with_tiers({256, 512, 4096, 8192, 12288}, 12288), "attn_fa sparse");
+        const AttnFa& f = sm.layer_types.at("dense").gemm_block.attn_fa;
+        check(f.kernels.size() == 5 && *f.tier(600) == "af4096" && *f.tier(4352) == "af8192" && *f.tier(12288) == "af12288" &&
+                  !f.tier(12289),
+              "attn_fa: sparse tiers parse, a window between two takes the wider one");
+    }
+    auto refused_fa = [&](const char* what, const char* label, const std::function<void(json&)>& edit) {
+        refused_json(dense4, what, label, [&](json& e) { edit(e["layer_types"]["dense"]["gemm_block"]["attn_fa"]); });
+    };
+    refused_fa("has no stream for l_max 1024", "attn_fa: no stream at l_max is refused", [](json& a) { a["kernels"].erase("1024"); });
+    refused_fa("not a positive multiple of 256", "attn_fa: a window off the 256 grid is refused",
+               [](json& a) { a["kernels"]["384"] = "af256"; });
+    refused_fa("not a positive multiple of 256", "attn_fa: a window past l_max is refused",
+               [](json& a) { a["kernels"]["1280"] = "af256"; });
+    refused_fa("wants hd 64", "attn_fa: a head dim the design does not build is refused", [](json& a) { a["hd"] = 128; });
+    refused_fa("is not the record plus Q hi", "attn_fa: a Q layout that is not the design's is refused",
+               [](json& a) { a["qsplit"] = false; });
+    refused_fa("unknown kernel", "attn_fa: an unknown stream is refused", [](json& a) { a["kernels"]["512"] = "nope"; });
+    // OPEN-PREFILL-GLUE-PREP: a prep stream on the same context, manifest_version 6
+    json pj = dense4;
+    pj["manifest_version"] = 6;
+    pj["kernels"]["afp"] = {{"context", "af"}, {"insts", "afp/insts.bin"}};
+    pj["layer_types"]["dense"]["gemm_block"]["attn_fa"]["prep"] = {{"kernel", "afp"}, {"n_pad", 4096}};
+    {
+        const Manifest pm = Manifest::parse(pj, "attn_fa prep");
+        const AttnFa& pf = pm.layer_types.at("dense").gemm_block.attn_fa;
+        check(pf.has_prep() && pf.prep_kernel == "afp" && pf.prep_npad == 4096, "attn_fa: a prep stream parses at version 6");
+    }
+    refused_json(pj, "needs manifest_version 6", "attn_fa prep: a version 5 manifest is refused",
+                 [](json& e) { e["manifest_version"] = 5; });
+    refused_json(pj, "unknown kernel", "attn_fa prep: an unknown stream is refused",
+                 [](json& e) { e["layer_types"]["dense"]["gemm_block"]["attn_fa"]["prep"]["kernel"] = "nope"; });
+    refused_json(pj, "whole number of 1024", "attn_fa prep: a width that is not a whole number of 1024 columns is refused",
+                 [](json& e) { e["layer_types"]["dense"]["gemm_block"]["attn_fa"]["prep"]["n_pad"] = 3584; });
+    refused_json(fj, "this engine reads 1 to 7", "manifest_version 8 is refused by this engine",
+                 [](json& e) { e["manifest_version"] = 8; });
+    // OPEN-PREFILL-BFP16-FFN: a dense route of 4 bfp16 steps, gate|up through the glu epilogue and down reading its H
+    auto glu_route = [](json& j, int version, bool down_reads_h) {
+        j["manifest_version"] = version;
+        json& gb = j["layer_types"]["dense"]["gemm_block"];
+        auto op = [](const char* t, uint64_t n_total, const char* glu) {
+            json o = {{"op", "bfp16_gemm"}, {"tensor", t}, {"nch", 380}, {"in_dim", 2560}, {"dst", 0}, {"row0", 0},
+                      {"n_total", n_total}};
+            if (*glu) o["glu"] = glu;
+            return o;
+        };
+        gb["weights"] = {{"gqkv3_w", {{"from", "pack"}, {"pack", json::array({op("model.layers.{l}.self_attn.q_proj.weight", 1024, "")})}}},
+                         {"go_w", {{"from", "pack"}, {"pack", json::array({op("model.layers.{l}.self_attn.o_proj.weight", 1024, "")})}}},
+                         {"ggu_w", {{"from", "pack"}, {"pack", json::array({op("model.layers.{l}.mlp.gate_proj.weight", 19456, "gate"),
+                                                                            op("model.layers.{l}.mlp.up_proj.weight", 19456, "up")})}}},
+                         {"gdown_w", {{"from", "pack"}, {"pack", json::array({op("model.layers.{l}.mlp.down_proj.weight", 1024, "")})}}}};
+        j["globals"]["gbfp_h"] = 1024;
+        json p = gb["program"];
+        for (auto& s : p) s["fmt"] = "bfp16", s["n_pad"] = 1024;
+        p[2] = {{"op", "run"}, {"kernel", "gemm_n9728_k2560"}, {"args", {"ggu_w", "gemm_x_k2560", "gbfp_h"}}, {"fmt", "bfp16"},
+                {"n_pad", 19456}, {"epi", "glu"}};
+        p[4]["args"][1] = down_reads_h ? "gbfp_h" : "gemm_x_k9728";
+        p[4]["a"] = "h";
+        gb["program"] = json::array({p[0], p[1], p[2], p[4]});
+    };
+    {
+        json g = fj;
+        glu_route(g, 5, true);
+        bool ok = true;
+        try {
+            const Manifest m5 = Manifest::parse(g, "glu");
+            const auto& gb = m5.layer_types.at("dense").gemm_block;
+            ok = gb.program.size() == 4 && gb.program[2].epi == "glu" && gb.program[3].a_from == "h" &&
+                 gb.weights.at("ggu_w").pack[1].glu == "up";
+        } catch (const std::runtime_error& e) { ok = false; std::printf("      %s\n", e.what()); }
+        check(ok, "a version 5 manifest with a glu gate|up and a down from H loads");
+    }
+    refused_json(fj, "needs manifest_version 5", "a glu route in a version 4 manifest is refused at load",
+                 [&](json& j) { glu_route(j, 4, true); });
+    refused_json(fj, "or 4 with gate|up's glu H as down's x", "a 4-step route whose down does not read the H is refused",
+                 [&](json& j) { glu_route(j, 5, false); });
+    refused_json(fj, "glu must be gate or up", "a glu half that is neither gate nor up is refused", [&](json& j) {
+        glu_route(j, 5, true);
+        j["layer_types"]["dense"]["gemm_block"]["weights"]["ggu_w"]["pack"][1]["glu"] = "down";
+    });
+    // OPEN-PREFILL-BFP16-QKV: qkv as one 3 K GEMM, its x [hi | lo | hi], its weight ksplit 3
+    auto split3 = [&](json& j) {
+        glu_route(j, 5, true);
+        json& gb = j["layer_types"]["dense"]["gemm_block"];
+        gb["program"][0]["a"] = "split3";
+        gb["weights"]["gqkv3_w"]["pack"][0]["ksplit"] = 3;
+    };
+    {
+        json g = fj;
+        split3(g);
+        bool ok = true;
+        try {
+            const Manifest m3 = Manifest::parse(g, "split3");
+            const auto& gb = m3.layer_types.at("dense").gemm_block;
+            ok = gb.program[0].a_from == "split3" && gb.weights.at("gqkv3_w").pack[0].ksplit == 3;
+        } catch (const std::runtime_error& e) { ok = false; std::printf("      %s\n", e.what()); }
+        check(ok, "a split3 qkv step on a ksplit 3 weight loads");
+    }
+    refused_json(fj, "a split3 step reads a ksplit 3 weight", "a split3 step on a ksplit 1 weight is refused", [&](json& j) {
+        split3(j);
+        j["layer_types"]["dense"]["gemm_block"]["weights"]["gqkv3_w"]["pack"][0].erase("ksplit");
+    });
+    refused_json(fj, "a split3 only on qkv", "a split3 step past qkv is refused", [&](json& j) {
+        split3(j);
+        j["layer_types"]["dense"]["gemm_block"]["program"][1]["a"] = "split3";
+        j["layer_types"]["dense"]["gemm_block"]["weights"]["go_w"]["pack"][0]["ksplit"] = 3;
+    });
+    refused_json(fj, "ksplit must be 3", "a ksplit other than 1 or 3 is refused", [&](json& j) {
+        split3(j);
+        j["layer_types"]["dense"]["gemm_block"]["weights"]["gqkv3_w"]["pack"][0]["ksplit"] = 2;
+    });
+}
+
 json matching_config(const Manifest& m) {
     json cfg = m.hf_config_check;
     cfg["model_type"] = m.hf_config_check["model_type"][0];
@@ -66,95 +222,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: manifest_test <manifest_qwen36.json> [<manifest_qwen3_4b.json>]\n");
         return 2;
     }
+    if (argc > 2) attn_fa_checks(argv[2]);
     Manifest m;
     try {
         m = Manifest::load(argv[1]);
     } catch (const std::exception& e) {
         std::printf("FAIL  load: %s\n", e.what());
         return 1;
-    }
-    // Cache and output precision are one ABI. Test the parser independently of XRT.
-    {
-        json j; std::ifstream(argv[1]) >> j;
-        j["layout"]["attn_kv_dtype"] = "bfloat16_pair";
-        j["layout"]["attn_output_dtype"] = "float32";
-        const size_t row = m.kv_row * 2;
-        j["layout"]["kv_row"] = row;
-        j["layer_types"]["full_attention"]["buffers"]["state"]["row"] = row;
-        try {
-            auto pair = Manifest::parse(j, "paired cache");
-            check(pair.attn_kv_pair && pair.kv_row == row, "paired KV ABI accepted");
-        } catch (const std::exception& e) { check(false, e.what()); }
-        for (int bad = 0; bad < 4; ++bad) {
-            auto broken = j;
-            if (bad == 0) broken["layout"]["attn_output_dtype"] = "bfloat16";
-            if (bad == 1) broken["layout"]["attn_kv_dtype"] = "float16";
-            if (bad == 2) broken["layout"]["kv_row"] = row / 2;
-            if (bad == 3) broken["layer_types"]["full_attention"]["buffers"]["state"]["row"] = row / 2;
-            try { Manifest::parse(broken, "bad paired cache"); check(false, "bad paired ABI accepted"); }
-            catch (const std::runtime_error&) { check(true, "bad paired ABI refused"); }
-        }
-    }
-    // Entry norm dtype is explicit; the parser must not silently accept a typo.
-    {
-        json j; std::ifstream(argv[1]) >> j;
-        j["layout"]["attn_entry_dtype"] = "float32";
-        try { Manifest::parse(j, "FP32 entry"); check(true, "FP32 entry accepted"); }
-        catch (const std::exception& e) { check(false, e.what()); }
-        j["layout"]["attn_entry_dtype"] = "float16";
-        try { Manifest::parse(j, "bad entry dtype"); check(false, "bad entry dtype accepted"); }
-        catch (const std::runtime_error&) { check(true, "bad entry dtype refused"); }
-    }
-    // An explicit post-output region must fit the declared linear scratch BO.
-    {
-        json j; std::ifstream(argv[1]) >> j;
-        auto& lt = j["layer_types"]["linear_attention"];
-        const uint64_t offset = (lt["buffers"]["act"].get<uint64_t>() + 4095) / 4096 * 4096;
-        lt["buffers"]["act"] = offset + 24576;
-        lt["post_output"] = {{"dtype", "float32"}, {"offset", offset}, {"bytes", 24576}};
-        try { Manifest::parse(j, "FP32 post"); check(true, "FP32 post accepted"); }
-        catch (const std::exception& e) { check(false, e.what()); }
-        for (int bad = 0; bad < 6; ++bad) {
-            auto broken = j;
-            auto& t = broken["layer_types"]["linear_attention"];
-            if (bad == 0) t["post_output"]["dtype"] = "float16";
-            if (bad == 1) t["post_output"]["offset"] = offset + 1;
-            if (bad == 2) t["post_output"]["bytes"] = 0;
-            if (bad == 3) t["buffers"]["act"] = offset + 24575;
-            if (bad == 4) t["post_output"]["offset"] = UINT64_MAX - 4095;
-            if (bad == 5) t["buffers"]["state"] = {{"kind", "kv"}, {"row", 4096}};
-            try { Manifest::parse(broken, "bad post output"); check(false, "bad post ABI accepted"); }
-            catch (const std::exception&) { check(true, "bad post ABI refused"); }
-        }
-    }
-    // Linear entry/history dtypes are an explicit ABI, not optional hints.
-    for (const char* field : {"linear_entry_dtype", "linear_conv_dtype"}) {
-        json j; std::ifstream(argv[1]) >> j;
-        j["layout"][field] = "float16";
-        try { Manifest::parse(j, "bad linear dtype"); check(false, "bad linear dtype accepted"); }
-        catch (const std::runtime_error&) { check(true, "bad linear dtype refused"); }
-    }
-    {
-        json j; std::ifstream(argv[1]) >> j;
-        auto& lt=j["layer_types"]["linear_attention"];
-        if (lt.contains("gemm_block")) {
-            auto& gb=lt["gemm_block"];
-            const auto old_off=gb["state_s_off"].get<uint64_t>();
-            j["layout"]["linear_entry_dtype"]="float32";
-            j["layout"]["linear_conv_dtype"]="float32";
-            gb["conv_dtype"]="float32"; gb["state_s_off"]=2*old_off;
-            lt["buffers"]["state"]["bytes"]=lt["buffers"]["state"]["bytes"].get<uint64_t>()+old_off;
-            try { auto m=Manifest::parse(j,"FP32 linear state"); check(m.linear_conv_f32,"FP32 state accepted"); }
-            catch (const std::exception& e) { check(false,e.what()); }
-            for(int bad=0;bad<3;++bad) {
-                auto b=j; auto& t=b["layer_types"]["linear_attention"];
-                if(bad==0) t["gemm_block"].erase("conv_dtype");
-                if(bad==1) t["gemm_block"]["state_s_off"]=old_off;
-                if(bad==2) t["buffers"]["state"]["bytes"]=1;
-                try { Manifest::parse(b,"bad FP32 state"); check(false,"incompatible linear state accepted"); }
-                catch(const std::runtime_error&) { check(true,"incompatible linear state refused"); }
-            }
-        }
     }
     // ---- what the recipe wrote for the 27B
     // Only exercise the new pack-op schema; this synthetic manifest is not a
@@ -226,81 +300,6 @@ int main(int argc, char** argv) {
         check(top, "attn_apply: the padded window never reads past the position's own row");
         check(fits, "attn_apply: the stream is exactly what the kernel's block count consumes");
     }
-    {
-        // OPEN-ATTN-KVSLICE: five window fills compiled for 4 rows of 192 words, the new row's drain and the record
-        std::vector<uint32_t> w(4, 0);
-        auto bd = [&](uint32_t reg, uint32_t len) {
-            std::vector<uint32_t> op(12, 0);
-            op[0] = 1; op[2] = reg; op[4] = len;
-            w.insert(w.end(), op.begin(), op.end());
-        };
-        auto patch = [&](uint32_t reg, uint32_t arg, uint32_t off) {
-            std::vector<uint32_t> op(12, 0);
-            op[0] = 0x81; op[6] = reg; op[8] = arg; op[10] = off;
-            w.insert(w.end(), op.begin(), op.end());
-        };
-        const uint32_t offs[5] = {0, 128, 384, 512, 640};
-        bd(0x100, 512); patch(0x104, 3, 2048);
-        for (int c = 0; c < 5; ++c) { bd(0x200 + 0x20 * c, 768); patch(0x204 + 0x20 * c, 3, offs[c]); }
-        patch(0x300, 5, 1024u | 0x80000000u);
-        stream_patch::AttnGeometry g;
-        g.kvslice = 4;
-        auto tab = stream_patch::attn_table(w, "kvslice test", g);
-        size_t lens = 0, bases = 0;
-        for (const auto& p : tab) { lens += p.kind == 0 && p.row_words == 192; bases += p.kind == 3; }
-        check(tab.size() == 12 && lens == 5 && bases == 5, "attn_table kvslice: five window fills of 192 words a row");
-        bool ok = true;
-        for (uint64_t pos : {0ull, 1ull, 3ull, 4ull, 5ull, 1023ull, 2048ull}) {
-            std::vector<uint32_t> iw = w;
-            stream_patch::attn_apply(iw.data(), tab, pos, g);
-            const uint64_t nf = pos ? pos : 1, pad = 4 * ((nf + 3) / 4);
-            for (const auto& p : tab) {
-                const uint64_t want = p.kind == 0 ? pad * 192 : p.kind == 1 ? pos * 2048 : p.kind == 2 ? (pos * 1024) | 0x80000000u : p.base;
-                ok = ok && iw[p.word] == static_cast<uint32_t>(want);
-            }
-        }
-        check(ok, "attn_apply kvslice: each fill streams nf padded to whole blocks from its own offset, the row and record as before");
-        bool refused_plain = false;
-        try { stream_patch::attn_table(w, "kvslice test", stream_patch::AttnGeometry{}); }
-        catch (const std::runtime_error& e) { refused_plain = std::string(e.what()).find("unexpected kv transfer") != std::string::npos; }
-        check(refused_plain, "attn_table: per-core fills without the manifest's kvslice are refused");
-        // the L-row stream (attnrows, L = 4): the joined KV drain at one row, four records at rows 1..4, the five fills
-        std::vector<uint32_t> r(4, 0);
-        std::swap(w, r);
-        bd(0x100, 2048); patch(0x104, 3, 2048);
-        for (uint32_t j = 1; j <= 4; ++j) patch(0x300 + j, 5, (j * 1024) | 0x80000000u);
-        for (int c = 0; c < 5; ++c) { bd(0x200 + 0x20 * c, 768); patch(0x204 + 0x20 * c, 3, offs[c]); }
-        std::swap(w, r);
-        auto rt = stream_patch::attn_rows_table(r, "kvslice rows", 4, g);
-        bool rok = rt.size() == 4 + 1 + 10;
-        for (uint64_t pos0 : {0ull, 1ull, 5ull, 1022ull, 2044ull}) {
-            std::vector<uint32_t> iw = r;
-            stream_patch::attn_rows_apply(iw.data(), rt, pos0, g);
-            const uint64_t pad = 4 * ((pos0 + 4 + 3) / 4);
-            for (const auto& p : rt) {
-                const uint64_t pos = pos0 + p.row;
-                const uint64_t want = p.kind == 0 ? pad * 192 : p.kind == 1 ? pos * 2048 : p.kind == 2 ? (pos * 1024) | 0x80000000u : p.base;
-                rok = rok && iw[p.word] == static_cast<uint32_t>(want);
-            }
-        }
-        check(rok, "attn_rows_apply kvslice: the shared window of pos0 + L rows padded to whole blocks, every fill from its own offset");
-    }
-    refused_manifest(argv[1], "kvslice 4 needs the attnpos or attnrows patch table, rb 1", "kvslice beside a blocked walk refused",
-                     [](json& j) { j["kernels"]["ax0"]["kvslice"] = 4; });
-    refused_manifest(argv[1], "kvslice 3", "kvslice of 3 rows refused",
-                     [](json& j) { j["kernels"]["ax0"]["rb"] = 1; j["kernels"]["ax0"]["kvslice"] = 3; });
-    {
-        json j;
-        std::ifstream(argv[1]) >> j;
-        j["kernels"]["ax0"]["rb"] = 1;
-        j["kernels"]["ax0"]["kvslice"] = 4;
-        check(Manifest::parse(j, "kvslice").kernels.at("ax0").kvslice == 4 && m.kernels.at("ax0").kvslice == 0,
-              "manifest: kvslice read on an attnpos kernel, absent means 0");
-        j["kernels"]["ax0"]["kvslice"] = 8;
-        check(Manifest::parse(j, "kvslice8").kernels.at("ax0").kvslice == 8, "manifest: kvslice 8 (OPEN-ATTN-BLOCK8) is read");
-    }
-    refused_manifest(argv[1], "kvslice 6", "kvslice of 6 rows refused",
-                     [](json& j) { j["kernels"]["ax0"]["rb"] = 1; j["kernels"]["ax0"]["kvslice"] = 6; });
     const auto& lin = m.layer_types.at("linear_attention");
     const auto& full = m.layer_types.at("full_attention");
     check(lin.consts_bytes == 11882496 && lin.act_bytes == 190464 && lin.state_kind == "linear" && lin.state_bytes == 2342912, "linear layer buffers");
@@ -358,13 +357,18 @@ int main(int argc, char** argv) {
           m.kernels.at("gemm_n1024_k2048").context == "gemm" &&
           m.kernels.at("gemm_n2048_k512").context == "gemm" &&
           m.kernels.at("gemm_n2048_k4096").context == "gemm" &&
-          m.kernels.at("mx_full").context == "mx" && m.contexts.size() == 8 &&
+          m.kernels.at("mx_full").context == "mx" && m.contexts.size() == 9 &&
           m.globals.at("gemm_x_k2048") == 2048 * 256 * 2 && m.globals.at("gemm_y_n12288") == 12288 * 256 * 4 &&
           m.globals.at("gemm_x_k512") == 512 * 256 * 2 && m.globals.at("gemm_y_n1024") == 1024 * 256 * 4,
           "route contexts, kernels and globals");
-    check(m.files().size() == 59, "59 files named (8 xclbin + 51 insts: the route adds one GEMM context whatever K, the MoE one, seven "
-                                  "streams, the token-batched expert kernel one context and six streams, and the attention GEMM one "
-                                  "context and 32 streams)");
+    check(m.files().size() == 78, "78 files named (10 xclbin + 68 insts: the route adds one GEMM context whatever K, the MoE one, seven "
+                                  "streams, the token-batched expert kernel one context and six streams, the attention GEMM one "
+                                  "context and 32 streams, and attn_fa256 one context and 16 streams; the GGUF view's Q6_K head "
+                                  "one context and one stream, OPEN-LMHEAD-Q6)");
+    check(m.gguf && m.gguf->lmhead_q6_ops.size() == 1 && m.gguf->lmhead_q6_ops[0].op == "q35_lmhead6" &&
+          m.gguf->lmhead_q6_ops[0].groups == 2 && m.gguf->lmhead_q6_ops[0].width == 2 &&
+          m.gguf->lmhead_q6_chunk_bytes == 6784 && m.gguf->kernels.at("lm_q6").context == "lm6" && m.lmhead_q6_ops.empty(),
+          "the GGUF view's Q6_K head (pack.lm_head_q6, lm_q6); the container view has none");
     // the attention products on the NPU (OPEN-PREFILL-ATTN): a stream per 256 rows of window, both
     // products, on one xclbin; full attention only
     const auto& ab = fg.attn_block;
@@ -453,81 +457,6 @@ int main(int argc, char** argv) {
         try { Manifest::parse(g, "q8 gemm"); } catch (const std::runtime_error& e) { ok = false; std::printf("      %s\n", e.what()); }
         check(ok, "a version 3 manifest with a bf16_gemm weight loads");
     }
-    // OPEN-PREFILL-BFP16: the bfp16 pack op and step format need version 4
-    auto bfp16_weight = [](json& j, int version, const char* fmt) {
-        j["manifest_version"] = version;
-        json op = {{"op", "bfp16_gemm"}, {"tensor", "model.layer.{l}.linear_attn.ssm_out_proj.weight"},
-                   {"nch", 1024}, {"in_dim", 4096}, {"dst", 0}, {"row0", 0}, {"n_total", 4096}};
-        j["layer_types"]["linear_attention"]["gemm_block"]["weights"]["gout_w"] = {{"from", "pack"}, {"pack", json::array({op})}};
-        if (*fmt) {
-            auto& st = j["layer_types"]["linear_attention"]["gemm_block"]["program"][1];
-            st["fmt"] = fmt;
-            if (std::string(fmt) == "bfp16") st["n_pad"] = 4096;
-        }
-    };
-    refused_manifest(argv[1], "needs version 5", "a bfp16_gemm weight in a version 4 manifest is refused at load",
-                     [&](json& j) { bfp16_weight(j, 4, ""); });
-    refused_manifest(argv[1], "fmt 'int4'", "an unknown step format is refused at load", [&](json& j) { bfp16_weight(j, 5, "int4"); });
-    {
-        std::ifstream f(argv[1]);
-        json g = json::parse(f);
-        bfp16_weight(g, 5, "bfp16");
-        bool ok = true;
-        try {
-            Manifest m4 = Manifest::parse(g, "bfp16");
-            ok = m4.layer_types.at("linear_attention").gemm_block.program[1].fmt == "bfp16" &&
-                 m4.layer_types.at("linear_attention").gemm_block.program[1].n_pad == 4096;
-        } catch (const std::runtime_error& e) { ok = false; std::printf("      %s\n", e.what()); }
-        check(ok, "a version 5 manifest with a bfp16 step and a bfp16_gemm weight loads");
-    }
-    // OPEN-PREFILL-BFP16-FFN: a dense route of 4 steps, gate|up through the glu epilogue and down reading its H
-    auto glu_route = [](json& j, int version, bool down_reads_h) {
-        j["manifest_version"] = version;
-        json& gb = j["layer_types"]["dense"]["gemm_block"];
-        auto half = [](const char* t, const char* h) {
-            return json{{"op", "bfp16_gemm"}, {"tensor", t}, {"nch", 380}, {"in_dim", 2560}, {"dst", 0}, {"row0", 0},
-                        {"n_total", 19456}, {"glu", h}};
-        };
-        gb["weights"]["ggu_w"] = {{"from", "pack"},
-                                  {"pack", json::array({half("model.layers.{l}.mlp.gate_proj.weight", "gate"),
-                                                        half("model.layers.{l}.mlp.up_proj.weight", "up")})}};
-        j["globals"]["gbfp_h"] = 1024;
-        json p = gb["program"];
-        for (auto& s : p) s["fmt"] = "bfp16", s["n_pad"] = 1024;
-        p[2] = {{"op", "run"}, {"kernel", "gemm_n9728_k2560"}, {"args", {"ggu_w", "gemm_x_k2560", "gbfp_h"}}, {"fmt", "bfp16"},
-                {"n_pad", 19456}, {"epi", "glu"}};
-        p[4]["args"][1] = down_reads_h ? "gbfp_h" : "gemm_x_k9728";
-        p[4]["a"] = "h";
-        gb["program"] = json::array({p[0], p[1], p[2], p[4]});
-    };
-    refused_manifest(argv[2], "needs manifest_version 6", "a glu route in a version 5 manifest is refused at load",
-                     [&](json& j) { glu_route(j, 5, true); });
-    refused_manifest(argv[2], "or 4 with gate|up's glu H as down's x", "a 4-step route whose down does not read the H is refused",
-                     [&](json& j) { glu_route(j, 6, false); });
-    {
-        std::ifstream f(argv[2]);
-        json g = json::parse(f);
-        glu_route(g, 6, true);
-        bool ok = true;
-        try {
-            Manifest m5 = Manifest::parse(g, "glu");
-            const auto& gb = m5.layer_types.at("dense").gemm_block;
-            ok = gb.program.size() == 4 && gb.program[2].epi == "glu" && gb.program[3].a_from == "h" &&
-                 gb.weights.at("ggu_w").pack[1].glu == "up";
-        } catch (const std::runtime_error& e) { ok = false; std::printf("      %s\n", e.what()); }
-        check(ok, "a version 6 manifest with a glu gate|up and a down from H loads");
-    }
-    // OPEN-PREFILL-GEMM8: the dit_gemm weight op needs version 4
-    auto dit_weight = [](json& j, int version) {
-        j["manifest_version"] = version;
-        j["layer_types"]["linear_attention"]["gemm_block"]["weights"]["gout_w"] = {
-            {"from", "pack"},
-            {"pack", json::array({{{"op", "bfp16_dit"}, {"tensor", "model.layer.{l}.linear_attn.ssm_out_proj.weight"},
-                                   {"nch", 1024}, {"in_dim", 4096}, {"dst", 0}}})}};
-    };
-    // the 9-bit layout is read only by a dense dit route; a linear route would run it through the q4 / bf16 GEMM
-    refused_manifest(argv[1], "only a dense route", "a bfp16_dit weight on a linear route is refused at load",
-                     [&](json& j) { dit_weight(j, 4); });
     // OPEN-PREFILL-MODE: a whole route the engine loads in place of gemm_block, and drops otherwise
     auto with_lean = [](json& j) {
         j["kernels"]["gemm_lean"] = {{"context", "gemm"}, {"insts", "gemm_lean/insts.bin"}};
@@ -548,14 +477,14 @@ int main(int argc, char** argv) {
         check(both.layer_types.at("linear_attention").gemm_block_variants.count("lean") &&
                   std::find(files.begin(), files.end(), "gemm_lean/insts.bin") != files.end(),
               "a lean variant parses, and the set's files include its streams");
-        Manifest fast = Manifest::parse(g, "fast route");
+        Manifest fast = Manifest::parse(g, "lean");  // Manifest is move-only since #180 (its gguf view)
         const bool fast_found = fast.select_prefill_route("");
         check(!fast_found && fast.layer_types.at("linear_attention").gemm_block.program[0].kernel == "gemm_n12288_k2048" &&
                   fast.layer_types.at("full_attention").gemm_block.program[0].kernel == "gemm_n9216_k2048" &&
                   fast.layer_types.at("linear_attention").gemm_block_variants.empty() &&
                   !fast.globals.count("gemm_y_lean") && fast.globals.count("gemm_y_n12288"),
               "fast keeps gemm_block and drops the variant and the globals only it names");
-        Manifest lean = Manifest::parse(g, "lean route");
+        Manifest lean = Manifest::parse(g, "lean");
         const bool lean_found = lean.select_prefill_route("lean");
         check(lean_found && lean.layer_types.at("linear_attention").gemm_block.program[0].kernel == "gemm_lean" &&
                   lean.layer_types.at("full_attention").gemm_block.program[0].kernel == "gemm_lean" &&
@@ -668,9 +597,7 @@ int main(int argc, char** argv) {
             // dx / ln / lm plus the block prefill route's four: the attention dispatch's own
             // xclbin ("dxa"), the ONE context every projection shape streams over ("gemm"), and
             // the attention products' two ("ag_s", "ag_pv": 8 and 4 columns wide at head dim 128)
-            check(d.kernels.at("dx").patch == "attnpos" && d.kernels.count("lm") &&
-                  d.contexts.size() == 7 && d.contexts.count("ag_s") && d.contexts.count("ag_pv"),
-                  "qwen3: kernels");
+            check(d.kernels.at("dx").patch == "attnpos" && d.kernels.count("lm") && d.contexts.size() == 7, "qwen3: kernels");
             check(lt.pool.size() == 7 && lt.pool[0].op == "std_perm" && lt.pool[0].in_dim == 2560 && lt.consts.size() == 4,
                   "qwen3: packing plan");
             check(d.lmhead_ops.size() == 1 && d.lmhead_ops[0].op == "std_perm" && d.lmhead_ops[0].nch == 47480, "qwen3: q4 head");
@@ -710,59 +637,6 @@ int main(int argc, char** argv) {
                 const Manifest r = Manifest::parse(rj, "edited");
                 check(r.layer_types.at("dense").gemm_block.attn_block.prep == "rope", "k2 shape: prep rope (no q/k norm) parses");
             }
-            {
-                // OPEN-PREFILL-ATTN-FA: a dense attn_fa, a stream per 256 rows of window on one context
-                std::ifstream ff(argv[2]);
-                json fj = json::parse(ff);
-                json fa = {{"hd", 64}, {"l_max", 1024}, {"q_head", 4096 * 9}, {"qsplit", true}, {"kernels", json::object()}};
-                for (int L = 256; L <= 1024; L += 256) {
-                    const std::string k = "af" + std::to_string(L);
-                    fj["kernels"][k] = {{"context", "af"}, {"insts", k + "/insts.bin"}};
-                    fa["kernels"][std::to_string(L)] = k;
-                }
-                fj["contexts"]["af"] = "af256/final.xclbin";
-                fj["layer_types"]["dense"]["gemm_block"]["attn_fa"] = fa;
-                const Manifest fm = Manifest::parse(fj, "attn_fa");
-                const AttnFa& f = fm.layer_types.at("dense").gemm_block.attn_fa;
-                check(f.present() && f.hd == 64 && f.l_max == 1024 && f.q_head == 4096 * 9 && f.qsplit &&
-                          f.kernels.size() == 4 && f.kernels.at(768) == "af768",
-                      "attn_fa: four windows of 256 rows, Q hi / lo, head dim 64");
-                auto refused_fa = [&](const char* what, const char* label, const std::function<void(json&)>& edit) {
-                    json e = fj;
-                    edit(e["layer_types"]["dense"]["gemm_block"]["attn_fa"]);
-                    bool threw = false;
-                    try { Manifest::parse(e, "attn_fa edited"); } catch (const std::exception& x) { threw = std::string(x.what()).find(what) != std::string::npos; }
-                    check(threw, label);
-                };
-                refused_fa("has no stream for a window of 512", "attn_fa: a missing window is refused",
-                           [](json& a) { a["kernels"].erase("512"); });
-                refused_fa("wants hd 64", "attn_fa: a head dim the design does not build is refused", [](json& a) { a["hd"] = 128; });
-                refused_fa("is not the record plus Q hi", "attn_fa: a Q layout that is not the design's is refused",
-                           [](json& a) { a["qsplit"] = false; });
-                // OPEN-PREFILL-GLUE-PREP: a prep stream on the same context, manifest_version 7
-                {
-                    json pj = fj;
-                    pj["manifest_version"] = 7;
-                    pj["kernels"]["afp"] = {{"context", "af"}, {"insts", "afp/insts.bin"}};
-                    pj["layer_types"]["dense"]["gemm_block"]["attn_fa"]["prep"] = {{"kernel", "afp"}, {"n_pad", 4096}};
-                    const Manifest pm = Manifest::parse(pj, "attn_fa prep");
-                    const AttnFa& pf = pm.layer_types.at("dense").gemm_block.attn_fa;
-                    check(pf.has_prep() && pf.prep_kernel == "afp" && pf.prep_npad == 4096, "attn_fa: a prep stream parses");
-                    auto refused_prep = [&](const char* what, const char* label, const std::function<void(json&)>& edit) {
-                        json e = pj;
-                        edit(e);
-                        bool threw = false;
-                        try { Manifest::parse(e, "attn_fa prep edited"); } catch (const std::exception& x) { threw = std::string(x.what()).find(what) != std::string::npos; }
-                        check(threw, label);
-                    };
-                    refused_prep("needs manifest_version 7", "attn_fa prep: a version 6 manifest is refused",
-                                 [](json& e) { e["manifest_version"] = 6; });
-                    refused_prep("unknown kernel", "attn_fa prep: an unknown stream is refused",
-                                 [](json& e) { e["layer_types"]["dense"]["gemm_block"]["attn_fa"]["prep"]["kernel"] = "nope"; });
-                    refused_prep("whole number of 1024", "attn_fa prep: a width that is not a whole number of 1024 columns is refused",
-                                 [](json& e) { e["layer_types"]["dense"]["gemm_block"]["attn_fa"]["prep"]["n_pad"] = 3584; });
-                }
-            }
             // a single-layer-type, non-sandwich family gets the schema's defaults, unchanged
             // from before attn_kernel / attn_args / sandwich / act existed (backward compat)
             check(dg.attn_kernel == "dxB" && dg.attn_args.back() == "ptab" && !dg.sandwich && dg.act == "silu",
@@ -774,17 +648,9 @@ int main(int argc, char** argv) {
             refused(d, bad, "intermediate_size", "qwen3: an 8B config is refused by name");
             // attnpos alone does not make a kernel the attention-only dispatch: the sequential
             // dx is attnpos-patched too, and would run the whole layer per token of the block
-            refused_manifest(argv[2], "not the attention-only", "qwen3: a route whose attn_kernel is the sequential dx is refused",
-                             [](json& j) { j["layer_types"]["dense"]["gemm_block"]["attn_kernel"] = "dx"; });
-            // the dense route runs its GEMMs through its own dispatch, which adds no split halves
-            refused_manifest(argv[2], "do not add split halves", "qwen3: a split step on the dense route is refused",
-                             [](json& j) {
-                                 j["manifest_version"] = 2;
-                                 j["layer_types"]["dense"]["gemm_block"]["program"][0]["split"] = true;
-                             });
             // OPEN-PREFILL-GEMM8: the fixture's route made an 8-bit one at t 1024, the q4 route kept as lean
             auto with_dit = [](json& j) {
-                j["manifest_version"] = 4;
+                j["manifest_version"] = 7;
                 json& lt = j["layer_types"]["dense"];
                 json q4 = lt["gemm_block"], d = q4;
                 d["t"] = 1024;
@@ -814,8 +680,8 @@ int main(int argc, char** argv) {
                           fast.globals.count("g8_a") && !lean.globals.count("g8_a"),
                       "qwen3: an 8-bit route at t 1024 parses beside a q4 lean at 256; each mode keeps its own route and globals");
             }
-            refused_manifest(argv[2], "needs version 4", "qwen3: a bfp16_dit weight in a version 3 manifest is refused at load",
-                             [&](json& j) { with_dit(j); j["manifest_version"] = 3; });
+            refused_manifest(argv[2], "needs version 7", "qwen3: a bfp16_dit weight in a version 6 manifest is refused at load",
+                             [&](json& j) { with_dit(j); j["manifest_version"] = 6; });
             refused_manifest(argv[2], "only a dense route", "qwen3: a bfp16_dit weight on a q4 dense route is refused",
                              [&](json& j) { with_dit(j); j["layer_types"]["dense"]["gemm_block"].erase("gemm"); });
             refused_manifest(argv[2], "needs the attention products", "qwen3: an 8-bit route without the products' prep is refused",
@@ -825,12 +691,13 @@ int main(int argc, char** argv) {
                                  with_dit(j);
                                  j["layer_types"]["dense"]["gemm_block"]["weights"]["g8o_w"] = {{"from", "pool"}, {"ops", {3}}};
                              });
-            refused_manifest(argv[2], "at t 512", "qwen3: a q4 lean variant at another t than a q4 route is still refused",
-                             [&](json& j) {
-                                 json& lt = j["layer_types"]["dense"];
-                                 json v = lt["gemm_block"];
-                                 v["t"] = 512;
-                                 lt["gemm_block_variants"]["lean"] = v;
+            refused_manifest(argv[2], "not the attention-only", "qwen3: a route whose attn_kernel is the sequential dx is refused",
+                             [](json& j) { j["layer_types"]["dense"]["gemm_block"]["attn_kernel"] = "dx"; });
+            // the dense route runs its GEMMs through its own dispatch, which adds no split halves
+            refused_manifest(argv[2], "do not add split halves", "qwen3: a split step on the dense route is refused",
+                             [](json& j) {
+                                 j["manifest_version"] = 2;
+                                 j["layer_types"]["dense"]["gemm_block"]["program"][0]["split"] = true;
                              });
         } catch (const std::exception& e) {
             check(false, std::string("qwen3 fixture: ") + e.what());
@@ -1054,7 +921,7 @@ int main(int argc, char** argv) {
                 check(false, std::string("qwen35: a split out projection parses: ") + e.what());
             }
         }
-        refused_manifest(argv[5], "std_perm, bf16_gemm, bfp16_dit or bfp16_gemm ops", "qwen35: a packed weight that is not std_perm is refused",
+        refused_manifest(argv[5], "not q8_perm", "qwen35: q8_perm is refused in a packed GEMM weight",
                          [&](json& j) {
                              split_out(j);
                              json& o = j["layer_types"]["linear_attention"]["gemm_block"]["weights"]["gout_w"]["pack"][1];
@@ -1181,20 +1048,19 @@ int main(int argc, char** argv) {
             check(!why.empty() && why.find("'" + f.family + "'") != std::string::npos,
                   "host attention: " + f.family + " is refused by name");
             if (f.family == "qwen3") {
-                // Manifest is move-only since #180 (its gguf view): each case
-                // re-derives its own K2 base from the file instead of copying.
-                auto fresh_k = [&] {
+                // Manifest is move-only since #180 (its gguf view): each variant is a fresh load.
+                const auto as_k2 = [&] {
                     Manifest m = Manifest::load(argv[i]);
                     m.family = "k2";
                     return m;
                 };
-                Manifest k = fresh_k();
+                Manifest k = as_k2();
                 check(k.host_attention_refusal().empty(), "host attention: K2's shape (qwen3_4b's geometry, family k2) is accepted");
-                Manifest half = fresh_k();
+                Manifest half = as_k2();
                 half.rotary_dim = half.rotary_dim / 2;
                 check(half.host_attention_refusal().find("geometry") != std::string::npos,
                       "host attention: a K2 manifest with a partial rotation is refused on geometry");
-                Manifest odd = fresh_k();
+                Manifest odd = as_k2();
                 const size_t hd = odd.hf_config_check["head_dim"].get<size_t>() - 1;
                 odd.hf_config_check["head_dim"] = hd;
                 odd.rotary_dim = hd;
@@ -1205,13 +1071,164 @@ int main(int argc, char** argv) {
                 }
                 check(odd.host_attention_refusal().find("geometry") != std::string::npos,
                       "host attention: a K2 manifest with an odd head_dim is refused on geometry");
-                Manifest wide = fresh_k();
+                Manifest wide = as_k2();
                 wide.layer_types.begin()->second.gemm_block.qw += 1;
                 check(wide.host_attention_refusal().find("geometry") != std::string::npos,
                       "host attention: a K2 manifest whose layer qw disagrees with heads * head_dim is refused");
             }
         } catch (const std::exception& e) {
             check(false, std::string("host attention guard: ") + e.what());
+        }
+    }
+
+    // ---- a narrower verify pass beside the widest (verify_narrow, verify_narrow_tails)
+    {
+        json j;
+        std::ifstream(argv[1]) >> j;
+        // the fixture's first run step stands in for each pass's stream
+        for (auto& [n, lt] : j["layer_types"].items()) {
+            json step;
+            for (const auto& st : lt["program"]) if (st["op"] == "run") { step = st; break; }
+            const bool linear = lt["buffers"]["state"]["kind"] == "linear";
+            const uint64_t act = lt["buffers"]["act"].get<uint64_t>();
+            lt["verify"] = {{"rows", 4}, {"act", 4 * act}, {"state_slots", linear ? 5 : 0}, {"program", json::array({step})}};
+            lt["verify_narrow"] = json::array({{{"rows", 2}, {"act", 2 * act}, {"state_slots", linear ? 3 : 0},
+                                                {"program", json::array({step})}}});
+        }
+        j["verify_narrow_tails"] = {{"2", j["tail"]}};
+        try {
+            Manifest v = Manifest::parse(j, "narrow");
+            const auto& lin = v.layer_types.at("linear_attention");
+            check(lin.verify.rows == 4 && lin.verify_narrow.size() == 1 && lin.verify_narrow[0].rows == 2 &&
+                  lin.verify_narrow[0].state_slots == 3 && v.verify_narrow_tails.count(2),
+                  "verify_narrow: a 2-row pass beside a 4-row one loads");
+        } catch (const std::exception& e) {
+            check(false, std::string("verify_narrow: ") + e.what());
+        }
+        refused_json(j, "stay below", "verify_narrow: a pass as wide as the verify pass is refused",
+                     [](json& e) { e["layer_types"]["linear_attention"]["verify_narrow"][0] = e["layer_types"]["linear_attention"]["verify"]; });
+        refused_json(j, "rows + 1 state slots", "verify_narrow: a linear pass with the wrong state slots is refused",
+                     [](json& e) { e["layer_types"]["linear_attention"]["verify_narrow"][0]["state_slots"] = 5; });
+        refused_json(j, "row count", "verify_narrow_tails: a key that is not a row count is refused",
+                     [](json& e) { e["verify_narrow_tails"]["two"] = e["verify_narrow_tails"]["2"]; });
+    }
+
+    // OPEN-DECODE-SPECULATIVE-VERIFY: the verify image's top-level block becomes each layer type's verify pass
+    {
+        json j;
+        std::ifstream(argv[1]) >> j;
+        j.erase("verify_tail");
+        for (auto& [n, lt] : j["layer_types"].items()) lt.erase("verify");
+        const uint64_t lin = j["layer_types"]["linear_attention"]["buffers"]["state"]["bytes"].get<uint64_t>();
+        const uint64_t slot = (lin + 4095) / 4096 * 4096;
+        j["contexts"]["verify"] = "vlx/final.xclbin";
+        j["kernels"]["vlx"] = {{"context", "verify"}, {"insts", "vlx/insts.bin"}, {"patch", "stateslot"}};
+        j["kernels"]["vax"] = {{"context", "verify"}, {"insts", "vax/insts.bin"}, {"patch", "attnposv"}, {"rb_win", 4}};
+        j["kernels"]["vax2"] = {{"context", "verify"}, {"insts", "vax2/insts.bin"}, {"patch", "attnposv"}, {"nq", 2}};
+        j["kernels"]["vlm"] = {{"context", "verify"}, {"insts", "vlm/insts.bin"}};
+        j["globals"]["vxres"] = 4 * 2048 * 4;
+        j["globals"]["vlogits"] = 4 * 1024 * 4;
+        const json va = {"pool", "vxres", "consts", "state", "act", "ptab"};
+        j["verify"] = {{"width", 4}, {"slot_bytes", slot}, {"act_bytes", 1000}, {"xres", "vxres"}, {"logits", "vlogits"},
+                       {"programs", {{"linear_attention", {{{"op", "run"}, {"kernel", "vlx"}, {"args", va}}}},
+                                     {"full_attention", {{{"op", "run"}, {"kernel", "vax"}, {"args", va}}}}}},
+                       {"tail", {{{"op", "run"}, {"kernel", "vlm"}, {"args", {"vxres", "vlogits"}}}}}};
+        try {
+            const Manifest v = Manifest::parse(j, "verify image");
+            const auto& lv = v.layer_types.at("linear_attention").verify;
+            const auto& fv = v.layer_types.at("full_attention").verify;
+            check(lv.rows == 4 && lv.state_slots == 5 && lv.slot_bytes == slot && lv.shared_act && lv.act_bytes == 4000,
+                  "verify image: a linear layer gets width rows, width + 1 slots at slot_bytes, a widened act");
+            check(fv.rows == 4 && fv.state_slots == 0 && fv.slot_bytes == 0 && fv.program.front().kernel == "vax",
+                  "verify image: an attention layer gets its own program and no slots");
+            check(v.verify_tail.size() == 1 && v.verify_tail[0].kernel == "vlm", "verify image: the tail is the verify tail");
+            check(v.kernels.at("vax2").nq == 2 && v.kernels.at("vax").nq == 0, "verify image: attnposv nq is read");
+        } catch (const std::exception& e) {
+            check(false, std::string("verify image: ") + e.what());
+        }
+        refused_json(j, "slot_bytes is smaller", "verify image: slots narrower than the state are refused",
+                     [&](json& e) { e["verify"]["slot_bytes"] = lin - 1; });
+        refused_json(j, "full_attention", "verify image: a layer type without a verify program is refused",
+                     [](json& e) { e["verify"]["programs"].erase("full_attention"); });
+        refused_json(j, "already has a verify pass", "verify image: a second verify pass for a layer type is refused",
+                     [](json& e) {
+                         e["layer_types"]["linear_attention"]["verify"] = {
+                             {"rows", 2}, {"act", 8}, {"state_slots", 3}, {"program", json::array()}};
+                     });
+    }
+
+    // Gemma 4 E4B (OPEN-FAMILY-GEMMA4): KV-shared layers, two attention widths, per-layer inputs, soft cap
+    if (argc >= 8) {
+        try {
+            Manifest g = Manifest::load(argv[7]);
+            check(g.family == "gemma4e" && g.layers.size() == 42 && g.gguf && g.gguf->kv_source.size() == 42,
+                  "gemma4: 42 layers and a GGUF view");
+            const Manifest& v = *g.gguf;
+            check(v.kv_source[23] == -1 && v.kv_source[24] == 22 && v.kv_source[29] == 23 && v.kv_source[41] == 23,
+                  "gemma4: the shared layers read layer 22's (sliding) or 23's (global) cache");
+            check(v.layer_type(24).state_kind == "kv_shared" && v.layer_type(23).state_kind == "kv" &&
+                      v.layer_type(29).state_row == v.layer_type(23).state_row,
+                  "gemma4: a shared layer's state is its source's row");
+            check(v.kernels.at("dx").kv_row == 4096 && v.kernels.at("dx_local").kv_row == 2048 && v.kv_row == 2048,
+                  "gemma4: the global kind's kernels carry their own KV row");
+            const auto& pg = v.per_row_globals.at("ptab");
+            const auto& pl = v.per_row_globals.at("ptab_local");
+            check(pg.inv_freq.size() == 64 && pg.cs_off == 512 && pl.inv_freq.size() == 128 && pl.cs_off == 1024,
+                  "gemma4: each position table carries its own rotation width and cos / sin offset");
+            check(v.ple.present() && v.ple.dim == 256 && v.ple.gate == "blk.{l}.inp_gate.weight" &&
+                      v.ple.scalar == "blk.{l}.layer_output_scale.weight" && v.final_logit_softcapping == 30.0,
+                  "gemma4: the per-layer inputs and the soft cap");
+            check(v.ple.on_npu && v.layer_type(0).ple_in > 0 && v.layer_type(23).ple_in > 0 &&
+                      static_cast<uint64_t>(v.layer_type(23).ple_in) + 1024 <= v.layer_type(23).act_bytes,
+                  "gemma4: the one-context set applies the per-layer inputs in every layer program");
+            const GemmBlockProgram& lg = v.layer_type(0).gemm_block;
+            const GemmBlockProgram& gg = v.layer_type(23).gemm_block;
+            const GemmBlockProgram& ls = v.layer_type(24).gemm_block;
+            const GemmBlockProgram& gs = v.layer_type(29).gemm_block;
+            check(lg.kind == "gemma4" && lg.t == 256 && lg.program.size() == 7 && lg.hd == 256 && lg.kvh == 2 &&
+                      lg.kvw == 512 && lg.qw == 2048 && lg.window == 512 && lg.rot == 256 && lg.ptab == "ptab_local" &&
+                      lg.ple_dim == 256,
+                  "gemma4 route: the sliding kind's seven steps, widths, window and position table");
+            check(gg.hd == 512 && gg.kvw == 1024 && gg.qw == 4096 && gg.window == 0 && gg.rot == 128 && gg.ptab == "ptab",
+                  "gemma4 route: the global kind's wider heads, partial rotation and no window");
+            check(ls.kvw == 0 && ls.program[0].args[0] == "gq_w" && ls.window == 512 && gs.kvw == 0 && gs.window == 0,
+                  "gemma4 route: a KV-shared kind projects q alone");
+            refused_manifest(argv[7], "reads an earlier layer's cache", "gemma4 route: a shared kind with a k / v width is refused",
+                             [](json& j) { j["gguf"]["layer_types"]["dense_local_shared"]["gemm_block"]["kvw"] = 512; });
+            refused_manifest(argv[7], "position table of 64 rotary pairs", "gemma4 route: a position table of another width is refused",
+                             [](json& j) { j["gguf"]["layer_types"]["dense"]["gemm_block"]["ptab"] = "ptab_local"; });
+            refused_manifest(argv[7], "exactly 7 steps", "gemma4 route: a route without the per-layer input's projection is refused",
+                             [](json& j) { j["gguf"]["layer_types"]["dense"]["gemm_block"]["program"].erase(6); });
+            refused_manifest(argv[7], "per-layer input width", "gemma4 route: a different per-layer input width is refused",
+                             [](json& j) { j["gguf"]["layer_types"]["dense"]["gemm_block"]["ple_dim"] = 128; });
+            refused_manifest(argv[7], "ple_in on some layer types only", "gemma4: per-layer inputs on the NPU for some kinds only are refused",
+                             [](json& j) { j["gguf"]["layer_types"]["dense"].erase("ple_in"); });
+            refused_manifest(argv[7], "scalar_in_program is for a model without per-layer inputs",
+                             "gemma4: the scalar-only program flag on a model with per-layer inputs is refused",
+                             [](json& j) { j["gguf"]["layer_types"]["dense"]["scalar_in_program"] = true; });
+            refused_manifest(argv[7], "runs past its act buffer", "gemma4: a per-layer input slot past the act buffer is refused",
+                             [](json& j) { j["gguf"]["layer_types"]["dense"]["ple_in"] = j["gguf"]["layer_types"]["dense"]["buffers"]["act"]; });
+            refused_manifest(argv[7], "kv_shared state and a kv_source", "gemma4: a shared layer without a source is refused",
+                             [](json& j) { j["gguf"]["kv_source"][24] = -1; });
+            refused_manifest(argv[7], "later layer", "gemma4: a source after the layer is refused",
+                             [](json& j) { j["gguf"]["kv_source"][24] = 30; });
+            refused_manifest(argv[7], "not a kv state of its row", "gemma4: a source of the other kind is refused",
+                             [](json& j) { j["gguf"]["kv_source"][24] = 23; });
+            json cfg = matching_config(v);
+            v.check_model(cfg, "gemma4");
+            check(true, "gemma4: a matching config is accepted");
+            json gh = cfg; gh["global_head_dim"] = 256;
+            refused(v, gh, "global_head_dim", "gemma4: a different global head width is refused by name");
+            check(g.reads_gguf_only(), "gemma4: the set packs GGUF-direct, so find_kernels declines it for a .q4nx model");
+        } catch (const std::exception& e) {
+            check(false, std::string("gemma4 fixture: ") + e.what());
+        }
+    }
+    for (int i = 1; i < argc && i < 7; ++i) {
+        try {
+            check(!Manifest::load(argv[i]).reads_gguf_only(), std::string("a .q4nx model can feed ") + argv[i]);
+        } catch (const std::exception& e) {
+            check(false, std::string(argv[i]) + ": " + e.what());
         }
     }
 

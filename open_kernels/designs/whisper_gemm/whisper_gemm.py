@@ -21,10 +21,11 @@ module attn_gemm.py wraps; only the shapes and the two knobs below differ.
     tg_depth 2   two ping-pong halves in flight across a barrier: NpuEmbeddings T61 measured
                  1.034-1.141x of array time, bit-identical, on every model it ships. Depth 3
                  compiles and hangs.
-    tile n = 32  hidden 1280 = 5 x 256, so N % (n * 8 columns) holds for every stream;
-                 n = 48 does not tile 1280, and n = 64 is over the L1 budget at bf16.
+    The BFP16 production streams use 96 rows and 32 columns per tile to reuse
+    each weight tile over more rows. The plain BF16 path uses 64 rows for
+    32 columns. The 80-column geometry uses 32 rows to fit L1.
 
-fc1 and xkv have m * 4 * N > 2^20, so the design drains C one row block at a time
+The wider outputs have m * 4 * N > 2^20, so the design drains C one row block at a time
 (tb_n_rows = 1, gemm_pretiled.py) -- a different DMA program, and the reason the exporter
 checks that every stream's xclbin is the same core program.
 
@@ -44,9 +45,18 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent.parent.parent / "npu_offload" / "gemm_rtp"))
 from gemm_pretiled import pretiled_array  # noqa: E402
 
-M_TILE, K_TILE, N_TILE = 64, 64, 32
+K_TILE, DEFAULT_N_TILE = 64, 32
+TILE_ROWS = {32: 64, 80: 32}
+N_TILE = int(os.environ.get("WG_N_TILE", DEFAULT_N_TILE))
 N_COLS = 8
 TG_DEPTH = 2
+
+
+def tile_rows(m: int, tile_n: int, emulate_bfp16: bool) -> int:
+    if emulate_bfp16 and tile_n == DEFAULT_N_TILE and m % (96 * 4) == 0:
+        return 96
+    return TILE_ROWS[tile_n]
+
 
 STREAMS = {
     "conv1": (3072, 384, 1280),
@@ -61,8 +71,6 @@ STREAMS = {
 M = int(os.environ.get("WG_M", 1536))
 K = int(os.environ.get("WG_K", 1280))
 N = int(os.environ.get("WG_N", 3840))
-if M % (M_TILE * 4) or K % K_TILE or N % (N_TILE * N_COLS):
-    sys.exit(f"whisper_gemm: M={M} K={K} N={N} must tile by ({M_TILE * 4}, {K_TILE}, {N_TILE * N_COLS})")
 
 # WG_BFP16=1 compiles the bf16 matmul onto the MMAC unit via bfp16 emulation
 # instead of the fp32 vector unit. It is a CompileTime argument (trap 7e: anything
@@ -70,8 +78,14 @@ if M % (M_TILE * 4) or K % K_TILE or N % (N_TILE * N_COLS):
 # it changes the numerics -- the A and B tiles are quantised to a shared-exponent
 # block format -- so it is a per-model accuracy decision, not a free switch.
 BFP16 = os.environ.get("WG_BFP16", "") not in ("", "0")
+M_TILE = tile_rows(M, N_TILE, BFP16)
+if M % (M_TILE * 4) or K % K_TILE or N % (N_TILE * N_COLS):
+    sys.exit(f"whisper_gemm: M={M} K={K} N={N} must tile by ({M_TILE * 4}, {K_TILE}, {N_TILE * N_COLS})")
 
 DESIGN = pretiled_array
 SPECIALIZE = dict(M=M, K=K, N=N, m=M_TILE, k=K_TILE, n=N_TILE, n_aie_cols=N_COLS,
                   dtype_in_str="bf16", dtype_out_str="f32", rtp=True, tg_depth=TG_DEPTH,
-                  emulate_bf16_mmul_with_bfp16=BFP16)
+                  emulate_bf16_mmul_with_bfp16=BFP16,
+                  replay_b_panels=os.environ.get("WG_REPLAY_B_PANELS") == "1",
+                  tile_ffn_activations=os.environ.get("WG_TILE_FFN_ACTIVATIONS") == "1",
+                  fc2_native_operands=os.environ.get("WG_FC2_NATIVE_OPERANDS") == "1")

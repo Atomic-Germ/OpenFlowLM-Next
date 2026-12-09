@@ -1,4 +1,4 @@
-r"""lmhl: the L-row pass's final norm, q4_1 head and per-row argmax in one dispatch, logits bit for bit lm_head_q4's."""
+r"""Final norm, Q4 or Q8 head and per-row argmax for the L-row pass."""
 
 from __future__ import annotations
 
@@ -33,19 +33,22 @@ L0, G = R.layout, R.geo
 LR = int(os.environ.get("DXL_L", 4))
 HID = G.HID
 N_CORES = 8
-CHUNK = 5120
+Q8 = os.environ.get("LMHL_Q8") == "1"
+CHUNK = 8704 if Q8 else 5120
 VOCAB = lm_rows(SPEC)
-BANDS = VOCAB // 64
-BB = 2 * (HID // 256) * CHUNK
-CPB = 2 * HID // 256                        # chunks per band
+BANDS = VOCAB // (128 if Q8 else 64)
+assert VOCAB % (128 if Q8 else 64) == 0
+CPB = (4 if Q8 else 2) * (HID // 256)      # chunks per weight band
+BB = CPB * CHUNK
+POOL_BYTES = BANDS * BB if Q8 else L0.LMHEAD_POOL_BYTES
 XE = 2048                                   # one x element: 1024 bf16
 NE = -(-HID // 1024)                        # x elements a row; a last partial one is padded by over-reading
 assert HID % 256 == 0, f"lmhl: hidden {HID} is not whole 256-wide k-tiles"
 ACT_BYTES = DXR.head_act_bytes(SPEC, LR)
 YE = LR * 64
 ELN = L0.ELN
-TABB = 2 * HID + HID // 4
-assert LR * TABB + 2 * CHUNK + 2 * XE + 2 * YE * 4 + 0x1000 <= 60 * 1024, "whole-K tables do not fit at this L"
+TABLE_BYTES = (LR // 2) * (4 * HID + HID // 4) if Q8 else LR * (2 * HID + HID // 4)
+assert TABLE_BYTES + 2 * CHUNK + 2 * XE + 2 * YE * 4 + 0x1000 <= 60 * 1024, "whole-K tables do not fit at this L"
 LN_FLAGS = [f"-DLN_N={HID}", f"-DLN_EPS={G.EPS:g}f"] + ([f"-DLN_GROUPS={SPEC.norm_groups}"] if SPEC.norm_groups != 1 else [])
 GL_FLAGS = ["-Os", f"-DDXL_L={LR}"] + (["-DGEMV_NULL"] if os.environ.get("LMHL_NULL") == "1" else [])
 NOARG = os.environ.get("LMHL_NOARG") == "1"             # probe: no argmax epilogue
@@ -74,10 +77,10 @@ def lmhl(pool: In, xres: In, normw: In, act: InOut, out: Out, *, srchash: Compil
     elem = np.ndarray[(CHUNK,), np.dtype[np.uint8]]
     x_ty = np.ndarray[(XE // 2,), np.dtype[bfloat16]]
     y_ty = np.ndarray[(YE,), np.dtype[np.float32]]
-    tab_ty = np.ndarray[(LR * TABB,), np.dtype[np.uint8]]
+    tab_ty = np.ndarray[(TABLE_BYTES,), np.dtype[np.uint8]]
     best_ty = np.ndarray[(2 * LR,), np.dtype[np.int32]]
     u8_ln = np.ndarray[(ELN,), np.dtype[np.uint8]]
-    pool_ty = np.ndarray[(L0.LMHEAD_POOL_BYTES,), np.dtype[np.uint8]]
+    pool_ty = np.ndarray[(POOL_BYTES,), np.dtype[np.uint8]]
     xres_ty = np.ndarray[(LR * HID,), np.dtype[np.float32]]
     normw_ty = np.ndarray[(HID,), np.dtype[bfloat16]]
     act_ty = np.ndarray[(ACT_BYTES,), np.dtype[np.uint8]]
@@ -89,8 +92,13 @@ def lmhl(pool: In, xres: In, normw: In, act: InOut, out: Out, *, srchash: Compil
     def ef(sym, src, args, flags=GL_FLAGS):
         return ExternalFunction(sym, source_file=str(src), arg_types=args, include_dirs=inc, compile_flags=flags)
 
-    f_gemv = ef("dxl_gemv_at", HERE / "dxl_gemv_at.cc", [elem, tab_ty, y_ty, i32, i32, i32, i32, i32])
-    f_prep = ef("dxl_prep_whole", HERE / "dxl_prep_whole.cc", [x_ty, tab_ty, i32, i32, i32])
+    if Q8:
+        flags = GL_FLAGS + [f"-DLMHEAD_K={HID}", "-DLMHEAD_ROWS=2"]
+        f_gemv = ef("lmhl_q8_tile", HERE / "lmhl_q8.cc", [elem, tab_ty, y_ty, y_ty, i32], flags + ["-DLMHL_TILE"])
+        f_prep = ef("lmhl_q8_prep", HERE / "lmhl_q8.cc", [x_ty, tab_ty, i32, i32, i32], flags)
+    else:
+        f_gemv = ef("dxl_gemv_at", HERE / "dxl_gemv_at.cc", [elem, tab_ty, y_ty, i32, i32, i32, i32, i32])
+        f_prep = ef("dxl_prep_whole", HERE / "dxl_prep_whole.cc", [x_ty, tab_ty, i32, i32, i32])
     f_init = ef("dxl_lm_init", HERE / "dxl_lm_init.cc", [best_ty])
     f_arg = ef("dxl_lm_arg", HERE / "dxl_lm_arg.cc", [y_ty, best_ty, i32, i32, i32])
     f_out = ef("dxl_lm_out", HERE / "dxl_lm_out.cc", [best_ty, y_ty])
@@ -111,14 +119,21 @@ def lmhl(pool: In, xres: In, normw: In, act: InOut, out: Out, *, srchash: Compil
                     fp(xe, tab, j, i, HID)
                     xin.release(1)
             for b in range_(nb):
-                ye = yout.acquire(1)
+                ye = yout.acquire(2 if Q8 else 1)
                 for c in range_(CPB):
                     we = win.acquire(1)
-                    fg(we, tab, ye, 0, c, 0, HID, HID // 256)
+                    if Q8:
+                        fg(we, tab, ye[0], ye[1], c)
+                    else:
+                        fg(we, tab, ye, 0, c, 0, HID, HID // 256)
                     win.release(1)
                 if not NOARG:
-                    fa(ye, best, base, b, SPEC.real_vocab)
-                yout.release(1)
+                    if Q8:
+                        fa(ye[0], best, 2 * base, 2 * b, SPEC.real_vocab)
+                        fa(ye[1], best, 2 * base, 2 * b + 1, SPEC.real_vocab)
+                    else:
+                        fa(ye, best, base, b, SPEC.real_vocab)
+                yout.release(2 if Q8 else 1)
             ye = yout.acquire(1)
             fo(best, ye)
             yout.release(1)
@@ -144,9 +159,11 @@ def lmhl(pool: In, xres: In, normw: In, act: InOut, out: Out, *, srchash: Compil
         for c in range(N_CORES):
             nb = COUNTS[c]
             # [band][row][64] -> logits[row][band*64 ..], then the core's argmax element
-            py.drain(y_conss[c], a_out, tap(OUT_FLOATS, BASES[c] * 64, [1, nb, LR, 64], [0, 64, VOCAB, 1]))
+            output_bands = 2 if Q8 else 1
+            py.drain(y_conss[c], a_out, tap(OUT_FLOATS, BASES[c] * output_bands * 64,
+                                          [1, nb * output_bands, LR, 64], [0, 64, VOCAB, 1]))
             py.drain(y_conss[c], a_out, bt(OUT_FLOATS, LR * VOCAB + c * YE, YE))
-            pw.fill(w_prods[c], a_pool, bt(L0.LMHEAD_POOL_BYTES, BASES[c] * BB, nb * BB))
+            pw.fill(w_prods[c], a_pool, bt(POOL_BYTES, BASES[c] * BB, nb * BB))
         for j in range(LR):
             pl.fill(lni, c_xres, bt(LR * HID, j * HID, HID))
             pl.fill(lni, c_normw, bt(HID, 0, HID))
@@ -172,5 +189,8 @@ DESIGN = lmhl
 _src = b"".join(sorted(f.read_bytes() for f in HERE.glob("*.cc")) + sorted(f.read_bytes() for f in HERE.glob("*.h"))
                 + [Path(__file__).read_bytes(), (GEMV / "gemv_q4.h").read_bytes(), (GEMV / "gemv_tab.h").read_bytes(),
                    (LINL / "ln_nr.cc").read_bytes(), SPEC.spec_hash().encode(), str(LR).encode(),
-                   repr(GL_FLAGS + [NOARG]).encode()])
+                   repr(GL_FLAGS + [NOARG, Q8]).encode()])
+if Q8:
+    _src += b"".join((DESIGNS / f).read_bytes() for f in
+                     ("lm_head_q8/lm_head_q8.h", "gptoss/gx_rows.h", "gemv_q4/gemv_mx4.h"))
 SPECIALIZE = {"srchash": int(hashlib.sha1(_src).hexdigest()[:8], 16)}

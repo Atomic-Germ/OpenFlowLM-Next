@@ -1,0 +1,893 @@
+{
+  "bonsai": {
+    "source_head": "f92ac640343d198332f0015b851e3b0b13521392",
+    "patch": "bonsai-runtime.patch",
+    "files": [
+      "src/open_qwen36/block_host.cpp",
+      "src/open_qwen36/block_host.hpp",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp",
+      "src/open_qwen36/pools.cpp"
+    ],
+    "scope": "OFLM runtime/catalog companion only; no q4nx-build converter"
+  },
+  "issue212": {
+    "source_head": "478dbea3f00f868ac58205803cc537b402c6cad5",
+    "patch": "issue212-runtime.patch",
+    "files": [
+      "src/model_info.json",
+      "src/model_list.json",
+      "src/open_qwen36/CMakeLists.txt",
+      "src/open_qwen36/README.md",
+      "src/open_qwen36/block_host.cpp",
+      "src/open_qwen36/block_host.hpp",
+      "src/open_qwen36/block_host_test.cpp",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/manifest_test.cpp",
+      "src/open_qwen36/q4nx_file.cpp",
+      "src/open_qwen36/q4nx_file.hpp",
+      "src/open_qwen36/q4nx_file_test.cpp",
+      "specs/open-engine/tests/test_artlite_catalog.py",
+      ".agents/skills/open-artlite-regressions/SKILL.md"
+    ],
+    "scope": "OFLM runtime/catalog companion only; no q4nx-build converter"
+  },
+  "kernel_sync_pr193": {
+    "source_head": "ca2cd600793d52a348a849a4512772c6f6d55faf",
+    "base": "99fe7e4de47094ac1b08450c62112e34d2bc62a4",
+    "patch": "kernel-sync-pr193-runtime.patch",
+    "files": [
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp",
+      "src/open_qwen36/manifest_test.cpp",
+      "src/open_qwen36/pools.cpp",
+      "src/open_qwen36/pools.hpp",
+      "src/open_qwen36/pools_test.cpp"
+    ],
+    "scope": "OFLM runtime companion; standalone diff against base, not a sequential patch series"
+  },
+  "kernel_sync_pr194": {
+    "source_head": "394f663d89b16e07e438cda1181296a44b220c5a",
+    "base": "99fe7e4de47094ac1b08450c62112e34d2bc62a4",
+    "patch": "kernel-sync-pr194-runtime.patch",
+    "files": [
+      "src/open_qwen36/block_host.cpp",
+      "src/open_qwen36/block_host.hpp",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest_test.cpp"
+    ],
+    "scope": "OFLM runtime companion; standalone diff against base, not a sequential patch series"
+  },
+  "kernel_sync_pr207": {
+    "source_head": "ed5e3c6e1cadbe8974493aa04bb3873ae0753644",
+    "base": "3d3696763bc4d641559c38d23cb294c4b5f839d4",
+    "patch": "kernel-sync-pr207-runtime.patch",
+    "files": [
+      "src/open_qwen36/manifest_test.cpp",
+      "src/open_qwen36/pools_test.cpp"
+    ],
+    "scope": "OFLM runtime companion; standalone diff against base, not a sequential patch series"
+  },
+  "kernel_sync_pr213": {
+    "source_head": "5eda57ee98556df439c91e44c334325a82ab3362",
+    "base": "478dbea3f00f868ac58205803cc537b402c6cad5",
+    "patch": "kernel-sync-pr213-runtime.patch",
+    "files": [
+      "src/open_qwen36/CMakeLists.txt",
+      "src/open_qwen36/block_host.cpp",
+      "src/open_qwen36/block_host.hpp",
+      "src/open_qwen36/block_host_test.cpp",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/engine.cpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp",
+      "src/open_qwen36/manifest_test.cpp"
+    ],
+    "scope": "OFLM runtime companion; standalone diff against base, not a sequential patch series"
+  },
+  "kernel_sync_pr223": {
+    "source_head": "0c22864a5258019b7a885fb4be962ec62e3cc276",
+    "base": "478dbea3f00f868ac58205803cc537b402c6cad5",
+    "patch": "kernel-sync-pr223-runtime.patch",
+    "files": [
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/engine.cpp",
+      "src/open_qwen36/gguf_file.cpp",
+      "src/open_qwen36/gguf_file.hpp",
+      "src/open_qwen36/gguf_pack_test.cpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp",
+      "src/open_qwen36/manifest_test.cpp",
+      "src/open_qwen36/pools.cpp"
+    ],
+    "scope": "OFLM runtime companion; standalone diff against base, not a sequential patch series"
+  },
+  "linux_baseline_20261024": {
+    "source_head": "478dbea3f00f868ac58205803cc537b402c6cad5",
+    "base": "478dbea3f00f868ac58205803cc537b402c6cad5",
+    "patch": "linux-baseline-runtime.patch",
+    "files": [
+      "open_kernels/harness/stream_patch.hpp",
+      "src/open_qwen36/CMakeLists.txt",
+      "src/open_qwen36/README.md",
+      "src/open_qwen36/block_host.cpp",
+      "src/open_qwen36/block_host.hpp",
+      "src/open_qwen36/block_host_test.cpp",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/engine.cpp",
+      "src/open_qwen36/gguf_file.cpp",
+      "src/open_qwen36/gguf_file.hpp",
+      "src/open_qwen36/gguf_pack_test.cpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp",
+      "src/open_qwen36/manifest_test.cpp",
+      "src/open_qwen36/pools.cpp",
+      "src/open_qwen36/pools.hpp",
+      "src/open_qwen36/pools_test.cpp",
+      "src/open_qwen36/q4nx_file.cpp",
+      "src/open_qwen36/q4nx_file.hpp",
+      "src/open_qwen36/q4nx_file_test.cpp"
+    ],
+    "scope": "Development reconciliation for selected dense Linux baseline only: manifest versions 1-3 and local DIT 7; rejects 4/5/6, does not integrate Bonsai/Hadamard. Includes Llama GGUF rotary-row and Q8-head packing fixes. Not a series with the other patches; DIT and long-context quality acceptance remain open."
+  },
+  "linux_runtime_pr209_20261024": {
+    "source_head": "478dbea3f00f868ac58205803cc537b402c6cad5",
+    "base": "478dbea3f00f868ac58205803cc537b402c6cad5",
+    "integration_head": "814640bb9c58fb4db5d0ecd774952740f2a1c5fb",
+    "integration_base": "c05b00fd66fe16f2cbb03f2894c49cf5aea61d4a",
+    "patch": "linux-runtime-pr209.patch",
+    "files": [
+      "open_kernels/harness/stream_patch.hpp",
+      "specs/open-engine/tests/fixtures/spec_lookup_cases.json",
+      "src/open_qwen36/CMakeLists.txt",
+      "src/open_qwen36/README.md",
+      "src/open_qwen36/bfp16.hpp",
+      "src/open_qwen36/block_host.cpp",
+      "src/open_qwen36/block_host.hpp",
+      "src/open_qwen36/block_host_test.cpp",
+      "src/open_qwen36/build.cmd",
+      "src/open_qwen36/cli.cpp",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/engine.cpp",
+      "src/open_qwen36/engine.hpp",
+      "src/open_qwen36/gguf_file.cpp",
+      "src/open_qwen36/gguf_file.hpp",
+      "src/open_qwen36/gguf_pack_test.cpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp",
+      "src/open_qwen36/manifest_test.cpp",
+      "src/open_qwen36/pools.cpp",
+      "src/open_qwen36/pools.hpp",
+      "src/open_qwen36/pools_test.cpp",
+      "src/open_qwen36/q4nx_file.cpp",
+      "src/open_qwen36/q4nx_file.hpp",
+      "src/open_qwen36/q4nx_file_test.cpp",
+      "src/open_qwen36/spec_lookup.hpp",
+      "src/open_qwen36/spec_lookup_test.cpp",
+      "src/open_qwen36/bfp_hilo_pack_test.cpp",
+      ".agents/skills/open-llama-bfp-prefill/SKILL.md"
+    ],
+    "scope": "Standalone development reconciliation against base478, incorporating linux-baseline and PR209 runtime features; updated2026-10-25. Manifest1-7 with local DIT7 and preserved Llama hi/lo sub-block attention. GGUF Q/K/Q8-head corrections, checked dense head dimensions, flash streams through8192, explicit paired probabilities and unsupported-window refusal. Paired-P300/8192 and real4096-boundary model gates pass; artificial zero-history cosine failure remains. Includes synthetic --bench-kernel seek fix, compact5120 packing regression, and explicit experimental bfp16_hilo block input (9/4 bytes; native F32 output), independent host-pack tests and fail-closed incompatible-scope metadata. Compensated route300/8192/real-boundary gates pass; accepted end-to-end speed remains unmeasured under idle conditions. Bonsai/Hadamard and broad DIT/family acceptance remain open. Not a sequential patch series or default promotion."
+  },
+  "pr225_gemma4": {
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738",
+    "base": "24bd0492d2d4330fc8d2517cc55c415e3ae199dc",
+    "patch": "pr225-gemma4-runtime.patch",
+    "files": [
+      "src/common/AutoModel/automodel.cpp",
+      "src/common/AutoModel/modeling_gemma4_12b.cpp",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/engine.cpp",
+      "src/open_qwen36/gguf_pack_test.cpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp",
+      "src/open_qwen36/pools.cpp",
+      "src/open_qwen36/pools.hpp"
+    ],
+    "scope": "OFLM runtime companion of the Gemma 4 12B dense recipe (per-kernel KV / position rows, per-table rotary dim, div_running norm packing, host logit softcap, text_config lifting, Gemma 4 adapter routing); standalone diff against base, not a sequential patch series"
+  },
+  "gemma4_block_prefill_20261029": {
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738",
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "patch": "gemma4-block-prefill-runtime.patch",
+    "files": [
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp"
+    ],
+    "note": "dense gemm_block cd_preffn / cd_postffn: the block route's FFN-side sandwich norms from the consts (Gemma 4's folded layer_output_scale) instead of the file"
+  },
+  "gemma4_bringup_dumps_20261029": {
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738",
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "patch": "gemma4-bringup-dumps-runtime.patch",
+    "files": [
+      "src/open_qwen36/cli.cpp",
+      "src/open_qwen36/core.hpp"
+    ],
+    "note": "bring-up only: open_qwen36_cli --dump-act all:<prefix> (every layer's whole act) and --dump-kv <prefix> (checkpoint KV rows)"
+  },
+  "gemma4_compact_gguf_20261029": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "files": [
+      "src/open_qwen36/gguf_pack_test.cpp",
+      "src/open_qwen36/pools.cpp"
+    ],
+    "note": "std_perm_gguf packs into the pool's chunk law: 6144-B f32 scales, or 5120-B q4_1-law bf16 scales (RNE, what the f32-scale kernels narrow to on the core) for the compact GGUF view; the branch of linux_runtime_pr209_20261024 without its Llama rotary permute",
+    "patch": "gemma4-compact-gguf-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "gemma4_attn_block_20261029": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029"
+    ],
+    "files": [
+      "src/open_qwen36/CMakeLists.txt",
+      "src/open_qwen36/attn_window_test.cpp",
+      "src/open_qwen36/block_host.cpp",
+      "src/open_qwen36/block_host.hpp",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp"
+    ],
+    "note": "dense attn_block prep qkvnorm_rope (Gemma 4): q / k norms from the consts, weightless V norm, score scale, per-layer-type rotation (pair distance) and inv_freq, sliding window (first row, softmax mask, windowed read-back), Q hi / lo; attn_window_test. A diff over base plus the three earlier Gemma 4 patches, unlike the standalone ones",
+    "patch": "gemma4-attn-block-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "gemma4_prefill_host_20261029": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029"
+    ],
+    "files": [
+      "src/open_qwen36/block_host.cpp",
+      "src/open_qwen36/block_host.hpp",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp"
+    ],
+    "note": "the dense block route's host stages, bit-identical: the sandwich joins in one pass a token row (sandwich_rows), the FFN activation's fp64 half under the up projection's dispatch and h = act * up straight into the down projection's tiled x (act_fp64, act_tile), attention_npu's row loops and the K / V tilers over the host threads, and a layer-major prompt for the dense kind (step_gemm_prompt_dense: every block's qkv3, then their attention, then the rest; on for qkvnorm_rope sets, OFLM_OPEN_DENSE_LAYER_MAJOR). A diff over base plus the four earlier Gemma 4 patches",
+    "patch": "gemma4-prefill-host-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "gemma4_bfp16_prefill_20261030": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029"
+    ],
+    "files": [
+      "src/open_qwen36/bfp16.hpp",
+      "src/open_qwen36/block_host.cpp",
+      "src/open_qwen36/block_host.hpp",
+      "src/open_qwen36/block_host_test.cpp",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/gguf_pack_test.cpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp",
+      "src/open_qwen36/pools.cpp",
+      "src/open_qwen36/pools.hpp"
+    ],
+    "note": "the dense block route's GEMMs on gemm_bfp16 (OPEN-PREFILL-BFP16 on the dense kind): manifest_version 4 (the bfp16_gemm pack op, row0 / n_total, and the bfp16 step format with n_pad; a bfp16 step reads exactly a bfp16_gemm weight, dense routes only), bfp16_gemm from a GGUF tensor's own blocks (embed_row) as well as q4nx q4_1 chunks, the activation packer and the c-tiled output read back as [N, T] or token rows, act * up encoded straight into the down projection's A operand (act_bfp16_a), and the prefill route chosen in the GGUF view too, where a GGUF-direct set carries its routes (fast = gemm_block, lean = the variant). bfp16.hpp is the granite branch's (openflowlm-next 07e635b) plus bfp16_c_offset. A diff over base plus the five earlier Gemma 4 patches",
+    "patch": "gemma4-bfp16-prefill-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "gemma4_prefill_pipeline_20261030": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030"
+    ],
+    "files": [
+      "src/open_qwen36/bfp16.hpp",
+      "src/open_qwen36/block_host.cpp",
+      "src/open_qwen36/block_host.hpp",
+      "src/open_qwen36/block_host_test.cpp",
+      "src/open_qwen36/cli.cpp",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp",
+      "src/open_qwen36/pools.cpp",
+      "src/open_qwen36/pools.hpp"
+    ],
+    "note": "the dense layer-major prompt step-major (dense_layer_staged, on unless OFLM_OPEN_STAGE_MAJOR=0): qkv3 over every block with each block's attention host half under the next block's GEMM, the attention products over every (block, kv head), then o / up / gate / down over the blocks in pairs, one run outstanding and #1 twins of every x / y / attn_block global (pipeline()); each block's operations unchanged, so the same bits. The bfp16 route's GELU-tanh act in fp32 on AVX2 fused with act * up and the encode (gelu_bfp16_a, OFLM_OPEN_GELU32=0 keeps act_fp64). The A-operand encoders write in memory order and bfp16_encode_block takes its exponent maximum on the vector unit. attn_block's optional kernels_shl: qsplit's hi / lo scores as one product of 2 m rows (OFLM_OPEN_ATTN_SHL=0 off). The bfp16_gemm packer without per-block divisions, and a pack weight zeroes only the bytes no op writes (pools::unwritten). --prefill-mode accurate is lean. Without a bit changed, attention_prep takes rope angles once a position, up writes its own output pair (@up), gate encodes h straight into its down job's x and reuses up's x twin, qkv3 rows go straight into q / k / v (bfp16_rows_parts), and the stacked scores' softmax sums hi + lo as it reads them (softmax_chunk_sum); OFLM_OPEN_PIPE_LOG prints per-step host and wait times. A diff over base plus the six earlier Gemma 4 patches",
+    "patch": "gemma4-prefill-pipeline-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "gemma4_q40_gguf_20261030": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030"
+    ],
+    "files": [
+      "src/open_qwen36/gguf_pack_test.cpp",
+      "src/open_qwen36/pools.cpp"
+    ],
+    "note": "std_perm_gguf's third chunk law: a 4608-B pool chunk (the Q4_0-native GGUF view, recipes/gemma4.py G4_Q40) holds the bf16 d plane and the codes, the cores taking m = -8 d (gemv_q4.h GEMV_Q4_0_NATIVE, gemm_q4_dequant.h GQD_Q4_0); only Q4_0 tensors pack into it, anything else is refused. gguf_pack_test checks it against the q4_1 law's d plane and codes, that law's m against -8 d, and that a Q4_1 tensor is refused. A diff over base plus the seven earlier Gemma 4 patches",
+    "patch": "gemma4-q40-gguf-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "gemma4_kvslice_20261030": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030"
+    ],
+    "files": [
+      "open_kernels/harness/stream_patch.hpp",
+      "src/open_qwen36/CMakeLists.txt",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/kvslice_patch_test.cpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp"
+    ],
+    "note": "per-core KV windows (OPEN-ATTN-KVSLICE) in this runtime: the manifest's kernel `kvslice` (2 or 4 rows an element, attnpos only, rb 1), attnpos tables over several window fills (each fill's length patched to the window padded to whole elements times its own words a row, its offset to its compiled in-row base plus the window's first row), and kvslice - 1 rows of KV slack. stream_patch.hpp's kvslice parts are phlegm's own header's (open_kernels/harness), without its rb_win, slot and attnposv additions. kvslice_patch_test checks Gemma 4's local (four fills, 1024-row window) and global (two fills) streams at positions 0..4095. Gemma 4's dx_local / dx kernels carry kvslice 4 (recipes/gemma4.py dx_attention); the test covers 2 and 4. A diff over base plus the eight earlier Gemma 4 patches",
+    "patch": "gemma4-kvslice-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "gptoss_runtime_20261031": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030",
+      "gemma4_kvslice_20261030"
+    ],
+    "files": [
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/gguf_file.cpp",
+      "src/open_qwen36/gguf_file.hpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp",
+      "src/open_qwen36/pools.cpp"
+    ],
+    "note": "GPT-OSS from the GGUF (OPEN-FAMILY-GPTOSS, recipes/gptoss.py): the MXFP4 GGUF type (39); a GGUF embedding row and an F32 norm zero-extended into a padded width; pack ops gx_q8 (Q8_0 -> q8 half-tiles, the bias in the pad), gx_ug / gx_down (MXFP4 experts -> half-tiles, up | gate per band), gx_lmhead (Q8_0 -> lm_head_q8's f32-scale chunks), the same bytes as recipes/gptoss_pack.py; the gptoss_route program step (the router on the host between gx_att and gx_moe: top-k, softmax over the chosen, weights and weighted down biases into act, moe2_apply on gx_moe's fills) and host_step dispatching it beside moeroute2; arm_route_records limited to moeroute2 steps. A diff over base plus the nine Gemma 4 patches",
+    "patch": "gptoss-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "gemma4_moe_20261031": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030",
+      "gemma4_kvslice_20261030"
+    ],
+    "files": [
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/gguf_pack_test.cpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp",
+      "src/open_qwen36/pools.cpp"
+    ],
+    "note": "Gemma 4 26B-A4B from its QAT Q4_0 GGUF (OPEN-FAMILY-GEMMA4-MOE, recipes/gemma4.py): pack ops g4_q40 (Q4_0 2-D / expert 3-D tensors into Q4_0-native band-law chunks, zero-padded rows and columns, expert and band strides) and g4_lmhead_q8 (the Q6_K tied embedding requantised to lm_head_q8's bf16-scale chunks); program steps gemma4_route (host router, top 8 renormalised * per_expert_scale, pre_ffw_norm_2 into gm_moe's input, moeroute2 patch) and gemma4_combine (post_ffw_norm of t1 + post_ffw_norm_2(m), folded layer scalar, into xres); host_step; arm_route_records limited to moeroute2 steps; gguf_pack_test cases. A diff over base plus the nine Gemma 4 patches (independent of gptoss-runtime.patch); built in target/npu-dev/gemma4-moe-runtime",
+    "patch": "gemma4-moe-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "gemma4_moe_decode_20261101": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030",
+      "gemma4_kvslice_20261030",
+      "gemma4_moe_20261031"
+    ],
+    "files": [
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp"
+    ],
+    "note": "Gemma 4 26B-A4B decode (OPEN-FAMILY-GEMMA4-MOE, 2026-11-01): gemma4_route's router over the host threads with eight partial sums a logit (7-9 ms -> ~1 ms a token, logits byte-identical); gemma4_combine's moe_parts (m = the sum of that many partials, for the gm8 probe); OFLM_G4_SPLIT host-split timers. sha256 e1cd6b793d05c8fd1534bdc131e05b92f03aa95f2036aafce34bf452cc0abab9; built in target/npu-dev/gemma4-moe-runtime",
+    "patch": "gemma4-moe-decode-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "gemma4_moe_block_20261103": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030",
+      "gemma4_kvslice_20261030",
+      "gemma4_moe_20261031",
+      "gemma4_moe_decode_20261101"
+    ],
+    "files": [
+      "src/open_qwen36/cli.cpp",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp"
+    ],
+    "note": "Gemma 4 26B-A4B block prefill (OPEN-FAMILY-GEMMA4-MOE, 2026-11-03): a dense gemm_block gains `g4_moe` (steps gemma4_route + gemma4_combine, and a `moe_batch` of designs/gemma4_moe_batch streams) and may name attn_kernel \"\" when it carries an attn_block; step_gemm_block_layer closes such a layer with g4_moe_tail (t1 = post_ffw_norm_1(mlp), the router over the f32 residual, moe_block with mb4's [rbg][half][row] y order, the combine); op_region reads a one-tensor g4_q40 op as the band law; dense_staged_ok is off for it; cli --force-ids-file feeds teacher-forced tokens in the decode loop. sha256 e65b29f3512242e61a5fdecb1fc497daaef7aa23e5362e84e548bab21fd69144; built in target/npu-dev/gemma4-moe-runtime",
+    "patch": "gemma4-moe-block-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "qwen35moe_gguf_20261031": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030",
+      "gemma4_kvslice_20261030",
+      "gptoss_runtime_20261031"
+    ],
+    "files": [
+      "src/open_qwen36/CMakeLists.txt",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/gguf_file.cpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp",
+      "src/open_qwen36/pools.cpp",
+      "src/open_qwen36/q35_pack_dump.cpp"
+    ],
+    "note": "Qwen3.5 / 3.6 MoE straight from a llama.cpp qwen35moe GGUF (OPEN-FAMILY-QWEN36MOE-GGUF, recipes/qwen36moe.py gguf_view): pack ops q35_mat / q35_stripes / q35_down / q35_lmhead / q35_t / q35_vec / q35_conv write the q4nx ops' bytes in the q4_1 law (Q4_0 / Q4_1 / Q4_K codes kept, scale pair bf16 RNE; Q8_0 / Q5_0 / Q6_K requantized), with the per-head [q | gate] split and the linear-attention value-head untile (PackOp period / take / offset / kheads / vperk / vdim / v0 / vaxis); the Q5_0 size in gguf_type_bytes; op_region accepts q35_mat; the MoE block route's host stages read their small weights from the packed consts on a GGUF; q35_pack_dump (no XRT) for open_kernels/model/qwen35moe_gguf_check.py. A diff over base plus the nine Gemma 4 patches and gptoss-runtime.patch (sha256 8a5f808e..., as recorded, not the gptoss-runtime working tree)",
+    "patch": "qwen35moe-gguf-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "gptoss_prefill_runtime_20261031": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030",
+      "gemma4_kvslice_20261030",
+      "gptoss_runtime_20261031"
+    ],
+    "files": [
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/engine.cpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp",
+      "src/open_qwen36/pools.cpp"
+    ],
+    "note": "GPT-OSS's native MXFP4 experts and block prefill (OPEN-FAMILY-GPTOSS, OPEN-PREFILL-GPTOSS): pack ops gx_ug_mx4 / gx_down_mx4 (MXFP4 experts as mx4 half-tiles, the GGUF's nibbles re-signed for gemv_mx4.h), gp_bfp16 (a GGUF tensor's rows into a gemm_bfp16 B operand at any 64-multiple K, split hi / lo) and gp_mx4 (MXFP4 experts as gemm_bfp16 GB_B=mx4 tiles); the manifest's gptoss_prefill section and the gxexpert stream patch (an expert GEMM's buffer-0 fills re-pointed per dispatch, two stream copies alternating); Core::step_gptoss_prompt, the layer-major route behind step_gemm_prompt / layer_major_ok; block_prefill_min and the engine's use of it. A diff over base plus the nine Gemma 4 patches and gptoss-runtime.patch (sha256 8a5f808e...); target/npu-dev/gptoss-prefill-patch.sh regenerates it and checks the chain reproduces the clone",
+    "patch": "gptoss-prefill-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "flint_runtime_20261031": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030",
+      "gemma4_kvslice_20261030",
+      "gptoss_runtime_20261031",
+      "gptoss_prefill_runtime_20261031"
+    ],
+    "files": [
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/gguf_pack_test.cpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp",
+      "src/open_qwen36/pools.cpp"
+    ],
+    "note": "Recursive Flint from its Q4_1 GGUF (OPEN-FAMILY-FLINT, recipes/flint.py): pack op fl_q4 (a block of a Q4_0 / Q4_1 tensor per expert at a row / column step into q4_1-law chunks, std_perm_gguf's bytes, per-expert and per-band destination strides); the flint_route program step (sigmoid router, top-k renormalised, fixed shared-expert slots at weight 1, moe2_apply on fl_moe's fills) and host_step dispatching it; a gguf_pack_test case pinning fl_q4 to std_perm_gguf. A diff over base plus the nine Gemma 4 patches, gptoss-runtime.patch (8a5f808e) and gptoss-prefill-runtime.patch (f28a389e); target/npu-dev/flint-patch.sh regenerates it and checks the chain",
+    "patch": "flint-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "hyv3_runtime_20261031": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030",
+      "gemma4_kvslice_20261030",
+      "gptoss_runtime_20261031",
+      "gptoss_prefill_runtime_20261031",
+      "flint_runtime_20261031"
+    ],
+    "files": [
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp"
+    ],
+    "note": "Tencent HY V3 / Hy-Memory-30B-A3B from our pure Q4_0 GGUF (OPEN-FAMILY-HYV3, recipes/hyv3.py): the hy_route program step (sigmoid router with the per-expert selection bias exp_probs_b, top-k of score + bias, the unbiased scores renormalised times router_scaling_factor, the shared expert's slot at weight 1, up to 16 slots in an f32[16] record; a dense mode pointing the slots at a dense MLP's slices at weight 1; moe2_apply on hy_moe's fills) and host_step dispatching it; the moe geometry's topk limit raised from 8 to 16 with the 8-slot device-router record checked in Core::route instead. The pack ops (fl_q4, gx_lmhead, put) are the chain's. A diff over base plus the nine Gemma 4 patches, gptoss-runtime.patch (8a5f808e), gptoss-prefill-runtime.patch (f28a389e) and flint-runtime.patch (323e4dc8); target/npu-dev/hyv3-patch.sh regenerates it and checks the chain",
+    "patch": "hyv3-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "lfm2moe_block_20261103": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030",
+      "gemma4_kvslice_20261030",
+      "gptoss_runtime_20261031",
+      "gptoss_prefill_runtime_20261031",
+      "flint_runtime_20261031",
+      "hyv3_runtime_20261031"
+    ],
+    "files": [
+      "src/open_qwen36/block_host.cpp",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp"
+    ],
+    "note": "LFM2.5-24B-A2B block prefill (OPEN-FAMILY-LFM2MOE, 2026-11-03, LFM2MOE_BLOCK=1): gemm_block kind `lfm` (mixer conv | att; the fused input GEMM, the out GEMM, a leading dense layer's up|gate + down GEMMs or `route` + `moe_batch`): block_layer_lfm runs the host entry norm, the 3-tap conv middle over the block with the carried 2-row f32 state (or attention_block without a gate), the residual and ffn_norm, hy_route's router math over the block (lfm_route_rows) and moe_block with mbl's [rbg][half][row] y order (moe_batch.y_layout); op_region reads a one-tensor fl_q4 op as the band law; attention_block takes a null gate. Independent of gemma4-moe-block-runtime.patch (both edit moe_block's y read: they conflict if stacked); no new pack op. sha256 f0d645712f14186cab05955a6223eae6f1571d69f6d6b6566b4c0989d328c3a6; chain-verified by target/npu-dev/lfm2moe-block-patch.sh; built in target/npu-dev/lfm2moe-runtime",
+    "patch": "lfm2moe-block-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "lfm3_block_20261103": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030",
+      "gemma4_kvslice_20261030",
+      "gptoss_runtime_20261031",
+      "gptoss_prefill_runtime_20261031",
+      "flint_runtime_20261031",
+      "hyv3_runtime_20261031",
+      "lfm2moe_block_20261103"
+    ],
+    "files": [
+      "src/open_qwen36/block_host.cpp",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp"
+    ],
+    "note": "LFM3-1.7B block prefill (OPEN-FAMILY-LFM3, 2026-11-03, LFM3_BLOCK=1) on top of lfm2moe-block-runtime.patch's `lfm` gemm_block kind: GemmWeight `range` (a byte range of the decode pool as a GEMM weight: LFM3's gate|up slots and its mixer projections are band-law bytes in place, no pack-plan change); lfm manifest keys sandwich (+cd_postop / cd_postffn; res = x + rms(out) * post_attention_norm, x' = res + rms(sum of the slots' down) * post_ffw_norm), gate (the fused GEMM is q|gate|k|v, attention_block applies sigmoid(gate)), window (attention_block's rows (p - window, p]), rope_inv_freq (the layer type's zero-tail table), ffn_slots (gate|up and down GEMM pairs summed on the host), any conv tap count with a (taps-1)-row f32 state slid on the host; HostConsts gains postop / postffn. sha256 0aef516ec6415c6bd81975e96ec88c509321b69d69ae97625bbdf203032065e3; chain-verified by target/npu-dev/lfm3-block-patch.sh; built in target/npu-dev/lfm3-runtime",
+    "patch": "lfm3-block-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "lfm3_q40_20261103": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030",
+      "gemma4_kvslice_20261030",
+      "gptoss_runtime_20261031",
+      "gptoss_prefill_runtime_20261031",
+      "flint_runtime_20261031",
+      "hyv3_runtime_20261031",
+      "lfm2moe_block_20261103",
+      "lfm3_block_20261103"
+    ],
+    "files": [
+      "src/open_qwen36/gguf_pack_test.cpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/pools.cpp"
+    ],
+    "note": "LFM3-1.7B decode bytes (OPEN-FAMILY-LFM3, 2026-11-03, LFM3_Q40=1 / LFM3_HEAD=bf16) on top of lfm3-block-runtime.patch: fl_q4 under the Q4_0-native 4608-B chunk law (bf16 d plane, m = -8 d on the core; byte-identical to std_perm_gguf's Q4_0 pool, checked in gguf_pack_test) and the pack op gx_lmhead_bf16 (the tied Q8_0 head with RNE bf16 per-32 scales, 8704-B chunks; equal to gx_lmhead with its scales rounded).",
+    "patch": "lfm3-q40-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "hyv3_block_20261104": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030",
+      "gemma4_kvslice_20261030",
+      "gptoss_runtime_20261031",
+      "gptoss_prefill_runtime_20261031",
+      "flint_runtime_20261031",
+      "hyv3_runtime_20261031",
+      "lfm2moe_block_20261103"
+    ],
+    "files": [
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp"
+    ],
+    "note": "Hy-Memory-30B-A3B block prefill (OPEN-FAMILY-HYV3, 2026-11-04, the recipe's default; HYV3_BLOCK=0 drops it): gemm_block kind `lfm` (lfm2moe-block-runtime.patch, mixer att) gains two optional route fields, both absent for LFM2-MoE: `shared` (pool experts every token also takes at weight 1 after the router's top k: HY V3's ungated shared expert, pool expert 128) and `dense` (n slots = pool experts 0..n-1 at weight 1, no router: the dense layer's 768-wide MLP slices). The manifest checks topk + shared = layout.moe.topk and experts + shared = layout.moe.experts; block_layer_lfm fills the route record accordingly and runs moe_block (mbl). attention_block and block_host.cpp are untouched; no new pack op. sha256 1668b6c4724520a1e4738dd4f238c614eba4e807a303daee3b179e79d06e7b13; chain-verified by target/npu-dev/hyv3-block-patch.sh; built in target/npu-dev/hyv3-runtime",
+    "patch": "hyv3-block-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "block_host_attention_20261104": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030",
+      "gemma4_kvslice_20261030",
+      "gptoss_runtime_20261031",
+      "gptoss_prefill_runtime_20261031",
+      "flint_runtime_20261031",
+      "hyv3_runtime_20261031",
+      "lfm2moe_block_20261103",
+      "lfm3_block_20261103",
+      "lfm3_q40_20261103"
+    ],
+    "files": [
+      "src/open_qwen36/block_host.cpp"
+    ],
+    "note": "host::attention_block vectorised and tiled (the block routes' host attention: the lfm kind, LFM3 and LFM2.5), bit-identical output and cache rows: K transposed into 64-row L1 tiles, each (kv head, 8 tokens) unit's queries dotted eight rows a lane group with the same j-ordered separate multiplies and adds, softmax and the V sum per query in row order. 2026-11-04: CPU harness target/npu-dev/attn-bench (27 edge cases identical; 8192 / 16384 cached rows 15-20x at 4 threads); NPU A/B target/npu-dev/prefill-prof/ab-lfm3.json, ab-lfm25.json (last-position and 8 greedy decode logits identical; LFM3 8192 tokens 221 -> 52-56 s at 4 threads). The lfm2moe-runtime clone (bridges/lfm2moe-blk) carries the same function body over its pre-window version.",
+    "patch": "block-host-attention-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "flint_block_20261104": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030",
+      "gemma4_kvslice_20261030",
+      "gptoss_runtime_20261031",
+      "gptoss_prefill_runtime_20261031",
+      "flint_runtime_20261031",
+      "hyv3_runtime_20261031",
+      "lfm2moe_block_20261103"
+    ],
+    "files": [
+      "src/open_qwen36/block_host.cpp",
+      "src/open_qwen36/block_host.hpp",
+      "src/open_qwen36/block_host_test.cpp",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp"
+    ],
+    "note": "Recursive Flint block prefill (OPEN-FAMILY-FLINT, 2026-11-04, the recipe's default, FLINT_BLOCK=0 drops it): gemm_block kind `flint` = kind `lfm` mixer `att` through block_layer_lfm plus cd_sinks (bf16 [nh] learned sinks), window (rows (p - window, p]; only the reached KV rows are read back), nope (rot 0: no rotation) and route.shared (pool experts appended to every token's routed slots at weight 1; no selection bias). host::attention_block gains `const float* sinks = nullptr` (the max includes the sink, the denominator gains exp(sink - max)) and honours AttnGeom::window, edits to the REFERENCE (scalar) body; block-host-attention-runtime.patch's vectorised body has the window but not the sink, so stacking the two needs the sink folded in. block_host_test gains the sink / window / NoPE checks. No new pack op. Alternative to hyv3-block-runtime.patch and lfm3-block-runtime.patch on one clone (all three extend kind lfm). sha256 55607ff8d34ce6b5eba5ca7b826fc4e7b77a8fc905c974e5dec2a6f3c2ec4239; chain-verified by target/npu-dev/flint-block-patch.sh; built in target/npu-dev/flint-blk-runtime",
+    "patch": "flint-block-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "block_host_attention_lfm2moe_20261104": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030",
+      "gemma4_kvslice_20261030",
+      "gptoss_runtime_20261031",
+      "gptoss_prefill_runtime_20261031",
+      "flint_runtime_20261031",
+      "hyv3_runtime_20261031",
+      "lfm2moe_block_20261103"
+    ],
+    "files": [
+      "src/open_qwen36/block_host.cpp"
+    ],
+    "note": "The same attention_block replacement as block-host-attention-runtime.patch, against the lfm2moe-block point of the chain (attention_block before lfm3's window): the lfm2moe-runtime clone (bridges/lfm2moe-blk) and the hyv3-runtime clone (bridges/hyv3-blk, over hyv3-block-runtime.patch, which does not touch block_host.cpp). Flint's flint-block-runtime.patch carries the same body with its sinks argument folded in (regenerated 2026-11-04). NPU A/B: target/npu-dev/prefill-prof/ab-lfm25.json, ab-hy.json.",
+    "patch": "block-host-attention-lfm2moe-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "saluki_runtime_20261106": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030",
+      "gemma4_kvslice_20261030",
+      "gptoss_runtime_20261031",
+      "qwen35moe_gguf_20261031"
+    ],
+    "files": [
+      "src/open_qwen36/block_host.cpp",
+      "src/open_qwen36/block_host.hpp",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/gguf_file.cpp",
+      "src/open_qwen36/gguf_iq.hpp",
+      "src/open_qwen36/gguf_iq_tables.hpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp",
+      "src/open_qwen36/pools.cpp",
+      "src/open_qwen36/q35_pack_dump.cpp"
+    ],
+    "note": "Underdog Saluki 27B (Qwen3.8-27B as an IQ2-mix llama.cpp qwen35 GGUF) on the all-q8 Qwen3.5 dense view (OPEN-FAMILY-SALUKI, recipes/qwen35.py gguf_view): gguf_iq.hpp decodes IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS / Q2_K per 32-block as ggml-quants.c (tables generated from llama.cpp a34de8618b25 ggml-common.h, MIT) with the block's integer law where it has one; q35 ops read them; new op q35_q8 (q8_perm half-tiles; a law block keeps its codes, scale RNE bf16, others requantized amax/127); q35_mat `split` hi / lo (the block route's exact q4_1 split of the same q8); q35_lmhead keeps an i-quant head's codes; q35_put keeps a law block's codes on the q4_1 grid when they are uniform; GGUF embed_row and sizes for the i-quants; the manifest accepts q35_q8, q35_mat split and q35_mat route weights; the 27B decode state ABI on the block route (layout attn_kv_dtype bfloat16_pair: host attention_block reads / writes [K hi, K lo, V hi, V lo] rows and the NPU block attention is off; linear_conv_dtype float32: deltanet_block keeps an f32 conv history) -- without it the route's prefill is right and the decode after it is not; OFLM_OPEN_GEMM_BLOCK=0 skips the route weights at load; q35_pack_dump dumps route weights. A diff over base plus the nine Gemma 4 patches, gptoss-runtime.patch (8a5f808e) and qwen35moe-gguf-runtime.patch (30d20e96); regenerated as the diff of target/npu-dev/saluki-runtime against qwen35moe-runtime, round-trip checked; built in target/npu-dev/saluki-runtime, bridge target/npu-dev/bridges/saluki",
+    "patch": "saluki-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "nemotronh_runtime_20261106": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030",
+      "gemma4_kvslice_20261030",
+      "gemma4_moe_20261031",
+      "gemma4_moe_decode_20261101",
+      "gemma4_moe_block_20261103"
+    ],
+    "files": [
+      "src/open_qwen36/CMakeLists.txt",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp",
+      "src/open_qwen36/nemotronh_pack_check.cpp",
+      "src/open_qwen36/pools.cpp"
+    ],
+    "note": "NVIDIA Nemotron-H MoE (OPEN-FAMILY-NEMOTRONH, 2026-11-06): host program steps nh_pre / nh_ssm (Mamba-2: conv, selective-state update, gate, grouped norm) / nh_attn (GQA without positional encoding over f32 K | V rows) / nh_route (sigmoid router with selection bias, the shared expert as two slots, the `nhroute` fill table) / nh_add / nh_final (also allowed in the tail); a layer type's own pool size (`buffers.pool`); pack ops nh_q40 (g4_q40 with a column window) and nh_lmhead (the flint chain's gx_lmhead law, absent from this chain); the GEMV input as bf16 or f32 (x_f32, the one-image program); nemotronh_pack_check (CPU readback of the packing). sha256 32af8919140c62dc62cb79c1c069bf15e8b74fc68b2b87cccd1a6ea1ad89a268; built in target/npu-dev/nemotronh-runtime, a copy of the gemma4-moe-runtime clone (the unmodified copy: nemotronh-runtime-base; base + patch = the clone, checked by nemotronh/scripts/mkpatch.sh)",
+    "patch": "nemotronh-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "nanbeige_runtime_20261107": {
+    "base": "478dbea3f00f868ac58205803cc537b402c6cad5",
+    "applies_after": [
+      "linux_runtime_pr209_20261024"
+    ],
+    "files": [
+      "src/open_qwen36/CMakeLists.txt",
+      "src/open_qwen36/gguf_pack_dump.cpp",
+      "src/open_qwen36/gguf_pack_test.cpp",
+      "src/open_qwen36/pools.cpp"
+    ],
+    "note": "Nanbeige4.3-33B (dense llama, OPEN-FAMILY-NANBEIGE) from its pure Q4_0 GGUF on the q4_1-law GGUF view (recipes/dense.py gguf_q41_view), which this lineage already packs (std_perm_gguf at the 5120-B chunk with llama.cpp's Q/K rows un-permuted; lmhead_q8 for the Q8_0 head). Fixes lmhead_q8's raw-GGUF Q8_0 path: its hand-rolled fp16 -> f32 widening wrapped a subnormal scale's exponent to inf / NaN / 1e38 (227 461 of the head's 37.4 M blocks); it now uses weight_file.hpp fp16_to_f32 (gguf_pack_test: a subnormal-scale head, 4096 of 4096 scales wrong before, 0 after). Adds gguf_pack_dump (no XRT): a GGUF view's packed pool / consts / head bytes for open_kernels/model/nanbeige_gguf_check.py. A diff over reference-runtime-next (478dbea + linux-runtime-pr209.patch, which reverse-applies cleanly to it); built in target/npu-dev/nanbeige-runtime (the unmodified copy: nanbeige-runtime-base; base + patch = the clone), bridge target/npu-dev/bridges/nanbeige",
+    "patch": "nanbeige-runtime.patch",
+    "source_head": "478dbea3f00f868ac58205803cc537b402c6cad5"
+  },
+  "xing_runtime_20261108": {
+    "base": "beccd4699d812642b63741255322d19a0c1dd738",
+    "applies_after": [
+      "gemma4_block_prefill_20261029",
+      "gemma4_bringup_dumps_20261029",
+      "gemma4_compact_gguf_20261029",
+      "gemma4_attn_block_20261029",
+      "gemma4_prefill_host_20261029",
+      "gemma4_bfp16_prefill_20261030",
+      "gemma4_prefill_pipeline_20261030",
+      "gemma4_q40_gguf_20261030",
+      "gemma4_kvslice_20261030",
+      "gemma4_moe_20261031",
+      "gemma4_moe_decode_20261101",
+      "gemma4_moe_block_20261103",
+      "nemotronh_runtime_20261106"
+    ],
+    "files": [
+      "src/open_qwen36/CMakeLists.txt",
+      "src/open_qwen36/core.cpp",
+      "src/open_qwen36/core.hpp",
+      "src/open_qwen36/manifest.cpp",
+      "src/open_qwen36/manifest.hpp",
+      "src/open_qwen36/pools.cpp",
+      "src/open_qwen36/xing_pack_check.cpp"
+    ],
+    "note": "Xing 4.0 / Xing4.0-29B-A4B (OPEN-FAMILY-XING, recipes/xing.py) from our pure Q4_0 GGUF: host program steps xg_pre (mHC pre: the 4 f32 residual streams in the xres global, the 24 mixes through hc_fn, pre / post / the 20-step Sinkhorn comb, the collapsed input and its norm, as the GEMV's f32 x or as the expert program's bf16 xm with the slots' weights f32[16]; route mode: the sigmoid router with exp_probs_b, the top 4 + the shared expert as pool expert 64, the expert stream's gate|up and down fills re-pointed (nhroute with a pool base); dense mode: the 9 dense-MLP slices at weight 1), xg_qnorm (q_a / kv_a norms, interleaved-pair YaRN RoPE on the rope key, the layer's f32 KV row [latent 512 | rope 64] in its kv state), xg_mla (the absorbed MLA attention: q_nope through attn_k_b into the latent, the scores over the KV rows, the output through attn_v_b; both widened to f32 from the GGUF at first use by xg_tensor, which reads any rank), xg_post (S_i <- post_i y + sum_j comb_ij S_j), xg_final (the stream mean, output_norm; also allowed in the tail); nh_q40 gains band_stride (the gate | up band interleave); xing_pack_check (CPU readback of the packing, a sample file for open_kernels/model/xing_gguf_check.py). A diff over the nemotronh-runtime clone (beccd46 + the Gemma 4 / gemma4-moe chain + nemotronh-runtime.patch, verified equal to base + the checked-in patch). Block prefill (2026-11-08 evening): gemm_block kind xing parsed in manifest.cpp (role / pool_off / rows / count / stride per GEMM step, the xmb streams and the pool law; patch xgbatch), Core::xg_prefill (layer-major; step_gemm_block and step_gemm_prompt route to it), xg_gemm (q4_0 GEMMs on the layer pool in place, the weight fills re-pointed per dispatch, x / y double-buffered), xg_experts (xmb passes, x / y double-buffered), xg_attention (AVX2 f32 GEMMs, absorbed or expanded, OFLM_OPEN_XG_ATTN), calls under 16 tokens stepped one token at a time (OFLM_OPEN_XG_BLOCK_MIN), the per-token host rows with xg_pre's sums (four tokens a pass over hc_fn / the router), xg_absorb (attn_k_b / attn_v_b transposed once at load; xg_mla reads them with the same sums). sha256 2e6f9d519d427ab9b3442d6a52e2cabaeb1b1e4d103ea02b05fcde36353a675e; built in target/npu-dev/xing-blk-runtime (the unmodified copy: xing-runtime-base; base + patch = the clone, checked by the worktree's target/xgb/mkpatch.sh), bridge target/npu-dev/bridges/xing-blk. The sequential-only version was sha256 9209fadd33a344c36fca90aef401a2cd0e87fa703030f5559a83ff3203af87bc (target/npu-dev/xing-runtime). manifest_test does not compile on this chain (pre-existing).",
+    "patch": "xing-runtime.patch",
+    "source_head": "beccd4699d812642b63741255322d19a0c1dd738"
+  },
+  "dense_gguf_carriage_20261109": {
+    "base": "478dbea3f00f868ac58205803cc537b402c6cad5",
+    "applies_after": [
+      "linux_runtime_pr209_20261024",
+      "nanbeige_runtime_20261107"
+    ],
+    "files": [
+      "src/open_qwen36/pools.cpp",
+      "src/open_qwen36/gguf_pack_test.cpp"
+    ],
+    "patch": "dense-gguf-carriage-runtime.patch",
+    "patch_sha256": "2db9928d8c3e86200064101a4b63a486f7ebc5b54029f8bb67d6be0714ae90a1",
+    "base_file_sha256": {
+      "src/open_qwen36/pools.cpp": "822bd897f550581042a2a441c55b0c5facc1cfd85d37f7ca3a1ffa69811eb5a2",
+      "src/open_qwen36/gguf_pack_test.cpp": "dc9948cbb12c689286f30cc8cc28f806b4e284a200ea69c7c5a75e1ff48bd189"
+    },
+    "result_file_sha256": {
+      "src/open_qwen36/pools.cpp": "2196f0d6c59b607d9a0353ffc974b73491b22f10ed5ba70cb8c0bdfeef40fec9",
+      "src/open_qwen36/gguf_pack_test.cpp": "bbbc51d51b13fd8db21fc39d1119c691738736c12b8358ec3dcfa69728976969"
+    },
+    "note": "P5 S1, OPEN-GGUF-DENSE: code-preserving Q4_K with f32 scale products and one RNE bf16 rounding; GGUF q8_perm uses existing padded 5120-byte half-tiles, keeps Q8_0 codes and requantizes Q6_K per 32 at bf16(amax/127). Higher-precision inputs to std_perm_gguf are refused rather than refitted to four bits. Existing lmhead_q8 reciprocal arithmetic and subnormal fix unchanged. No manifest ABI, dispatch, DIT7 or probability-hi/lo change. Applies to a reflink copy of nanbeige-runtime at target/npu-dev/p5/runtime; round trip verified, bridge in p5/bridges/dense. Per-layer export remains blocked pending S2; offline tests do not accept NPU execution."
+  }
+}

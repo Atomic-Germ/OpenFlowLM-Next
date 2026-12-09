@@ -45,9 +45,9 @@ flags per geometry are the same, and both repositories check their own list
 against their own artifacts. If they ever disagree on a flag, upstream is the
 source of truth.
 
-They are a **synced copy**; upstream is
-[NpuEmbeddings](https://github.com/vegardberget/NpuEmbeddings), MIT here and
-Apache-2.0 there. Edit them upstream.
+They came from [NpuEmbeddings](https://github.com/vegardberget/NpuEmbeddings)
+(MIT here, Apache-2.0 there). Since 2026-11-28 they are developed here, not
+synced; see `open_kernels/UPSTREAM.md`.
 
 ## Environment
 
@@ -69,6 +69,28 @@ Two traps that cost an hour each if you meet them cold:
   `iron.get_current_device()` still says NPU2.
 
 ## Building them
+
+The experimental `--bert-gate gelu` (GTE) and `--bert-gate silu` (Nomic)
+exports use the 768-wide gated BF16 configuration. Each writes
+`gemm_rtp_gated` for the updated worker. The worker takes the existing Q8_0
+GGUF-derived pack and stages the paired weights at startup. Use
+`--keep-elf-projects` when composing Nomic's 2,048-token full ELF.
+The 8,192-token route uses the separate attention context.
+
+For the LayerNorm experiment, `long_layernorm.py` builds one graph for
+each projection batch tier. Pass each graph as `--layernorm BATCH=DIR` to
+`compose_bert_elf.py`. At 8,192 tokens place the resulting ELF in
+`projection-elf/` under the projection design root and supply the separate
+attention directory to the worker. At 2,048 tokens compose with attention
+and supply that combined ELF directory as the attention argument.
+
+The long-context device attention route adds `--bert-attention-head-major` to
+the projection export. Build `long_qkv.py --seq SEQ --rows BATCH*SEQ`
+for each tier, then pass `--qkv BATCH=DIR` alongside its LayerNorm graph
+to the composer. The worker matches the resulting ELF to the projection
+layout and consumes its BF16 device buffers with NPU attention.
+For the 4,096-token tier use a separate attention image, exported with
+`open_kernels/export_bert_attention.py --sequence 4096 --out DIR`.
 
 ```powershell
 cd C:\dev\mlir-aie; . .\iron_env.ps1        # MUST be dot-sourced

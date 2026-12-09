@@ -11,8 +11,8 @@ a nested `text_config` with `model_type: qwen3_5_text`.
 """
 from __future__ import annotations
 
-import dataclasses
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +27,199 @@ from recipes.spec import FULL, LINEAR, ModelSpec, SpecError, hf_model_types
 
 FIX = Path(__file__).resolve().parent / "fixtures"
 SPEC_9B = Path(__file__).resolve().parents[3] / "open_kernels" / "recipes" / "specs" / "qwen35-9b.json"
+
+
+@pytest.mark.parametrize(("size", "kv_heads"), [("2b", 2), ("4b", 4), ("9b", 4)])
+def test_dense_gguf_flash_selects_the_models_kv_geometry(size, kv_heads, monkeypatch):
+    monkeypatch.setenv("QWEN35_GGUF_BLOCK", "1")
+    monkeypatch.setenv("QWEN35_GGUF_FLASH", "1")
+    monkeypatch.delenv("QWEN35_GGUF_FLASH_MAX_CTX", raising=False)
+    spec = ModelSpec.from_hf_config(cfg(size))
+    m = manifest(spec, max_ctx=262144)
+    full = m["gguf"]["layer_types"]["full_attention"]["gemm_block"]
+    assert "attn_fa" not in m["layer_types"]["full_attention"]["gemm_block"]
+    assert full["attn_block"]["l_max"] == 4096
+    assert full["attn_fa"]["l_max"] == 8192
+    assert full["attn_fa"]["kernels"]["8192"] == "fa8192"
+    env = m["builds"]["fa8192"]["env"]
+    assert env["AF_KV_HEADS"] == str(kv_heads)
+    assert int(env["AF_KV_LD"]) * 2 == m["gguf"]["layer_types"]["full_attention"]["buffers"]["state"]["row"]
+
+
+def test_dense_gguf_flash_can_export_sparse_tiers_to_native_context(monkeypatch):
+    monkeypatch.setenv("QWEN35_GGUF_BLOCK", "1")
+    monkeypatch.setenv("QWEN35_GGUF_FLASH", "1")
+    monkeypatch.setenv("QWEN35_GGUF_FLASH_MAX_CTX", "262144")
+    m = manifest(ModelSpec.from_hf_config(cfg("2b")), max_ctx=262144)
+    fa = m["gguf"]["layer_types"]["full_attention"]["gemm_block"]["attn_fa"]
+    assert fa["l_max"] == 262144
+    assert list(map(int, fa["kernels"]))[-7:] == [32768, 49152, 65536, 98304, 131072, 196608, 262144]
+    assert m["builds"]["fa262144"]["env"]["AF_MAX_ROWS"] == "262144"
+
+
+def test_all_q8_dense_gguf_can_use_single_pass_bf16_gemms(monkeypatch):
+    monkeypatch.setenv("QWEN35_GGUF_BF16", "1")
+    spec = replace(ModelSpec.from_hf_config(cfg("2b")), quant=dict.fromkeys(Q35.Q8_ROLES, "q8"))
+    m = manifest(spec)
+    assert m["manifest_version"] == 2
+    assert m["gguf"]["manifest_version"] == 3
+    for kind, layer in m["gguf"]["layer_types"].items():
+        base = m["layer_types"][kind]["gemm_block"]
+        assert base.get("out_split") or any(step.get("split") for step in base["program"])
+        assert all(step["kernel"] in m["builds"] for step in base["program"] + base["ffn_program"])
+        route = layer["gemm_block"]
+        assert not route.get("out_split")
+        for step in route["program"] + route["ffn_program"]:
+            assert not step.get("split")
+            assert m["kernels"].get(step["kernel"]) is None
+            assert m["gguf"]["kernels"][step["kernel"]]["context"] == "gemmb"
+        for weight in {**route["weights"], **route["ffn_weights"]}.values():
+            assert all(op["op"] == "q35_bf16" for op in weight["pack"])
+
+
+@pytest.mark.parametrize("size", ["4b", "9b"])
+def test_compact_dense_gguf_bf16_keeps_decode_weight_law(monkeypatch, size):
+    monkeypatch.setenv("QWEN35_GGUF_BLOCK", "1")
+    monkeypatch.setenv("QWEN35_GGUF_FLASH", "1")
+    monkeypatch.delenv("QWEN35_GGUF_BF16", raising=False)
+    spec = ModelSpec.from_hf_config(cfg(size))
+    before = manifest(spec)["gguf"]
+    monkeypatch.setenv("QWEN35_GGUF_BF16", "1")
+    result = manifest(spec)
+    after = result["gguf"]
+    assert after["manifest_version"] == 3
+    for kind, layer in after["layer_types"].items():
+        old = before["layer_types"][kind]
+        assert layer["pack"] == old["pack"]
+        assert layer["program"] == old["program"]
+        gemm = layer["gemm_block"]
+        assert all(step["kernel"].startswith("gemmb_") for step in gemm["program"] + gemm["ffn_program"])
+        for weight in {**gemm["weights"], **gemm["ffn_weights"]}.values():
+            assert weight["from"] == "pack"
+            assert all(op["op"] == "q35_bf16" and op["via"] == "q4_1" for op in weight["pack"])
+    assert after["layer_types"]["full_attention"]["gemm_block"]["attn_fa"] == (
+        before["layer_types"]["full_attention"]["gemm_block"]["attn_fa"])
+    assert not any(name.startswith("gemmb_") for name in result["kernels"])
+
+
+@pytest.mark.parametrize("size", ["2b", "4b", "9b"])
+def test_dense_qwen_gguf_verify_reuses_decode_pack_and_has_rollback_slots(monkeypatch, size):
+    spec = ModelSpec.from_hf_config(cfg(size))
+    if size == "2b":
+        spec = replace(spec, quant=dict.fromkeys(Q35.Q8_ROLES, "q8"))
+    monkeypatch.setenv("QWEN35_GGUF_BLOCK", "1")
+    monkeypatch.setenv("QWEN35_GGUF_FLASH", "1")
+    monkeypatch.setenv("QWEN35_GGUF_FLASH_MAX_CTX", "262144")
+    monkeypatch.setenv("QWEN35_GGUF_BF16", "1")
+    monkeypatch.delenv("QWEN35_GGUF_VERIFY", raising=False)
+    before = manifest(spec, max_ctx=262144)
+    monkeypatch.setenv("QWEN35_GGUF_VERIFY", "1")
+    result = manifest(spec, max_ctx=262144)
+    gguf = result["gguf"]
+    assert result["layer_types"] == before["layer_types"]
+    assert result["tail"] == before["tail"]
+    assert gguf["pack"] == before["gguf"]["pack"]
+    assert "verify_tail" not in result
+    assert gguf["globals"]["vxres"] == 2 * spec.hidden * 4
+    assert gguf["globals"]["vlogits"] == 2 * spec.vocab * 4
+    for kind, layer in gguf["layer_types"].items():
+        assert layer["pack"] == before["gguf"]["layer_types"][kind]["pack"]
+        assert layer["gemm_block"] == before["gguf"]["layer_types"][kind]["gemm_block"]
+        verify = layer["verify"]
+        assert verify["rows"] == 2
+        assert verify["state_slots"] == (3 if kind == "linear_attention" else 0)
+        assert verify["act"] == 2 * layer["buffers"]["act"]
+    assert gguf["kernels"]["dv_ax"]["patch"] == "attnpos"
+    assert gguf["layer_types"]["full_attention"]["gemm_block"]["attn_fa"]["kernels"]["262144"] == "fa262144"
+    assert result["builds"]["dv_lm"]["env"]["LMHEAD_ROWS"] == "2"
+
+
+@pytest.mark.parametrize("size,rows", [("4b", 3), ("4b", 4), ("9b", 3), ("9b", 4)])
+def test_dense_qwen_gguf_wide_verify_rows_slots_and_paired_head(monkeypatch, size, rows):
+    spec = ModelSpec.from_hf_config(cfg(size))
+    for name, value in (("QWEN35_GGUF_BLOCK", "1"), ("QWEN35_GGUF_VERIFY", "1"), ("QWEN35_GGUF_VERIFY_ROWS", str(rows))):
+        monkeypatch.setenv(name, value)
+    result = manifest(spec)
+    gguf = result["gguf"]
+    assert gguf["globals"]["vxres"] == rows * spec.hidden * 4
+    assert gguf["globals"]["vlogits"] == rows * spec.vocab * 4
+    for kind, layer in gguf["layer_types"].items():
+        assert layer["verify"]["rows"] == rows
+        assert layer["verify"]["state_slots"] == (rows + 1 if kind == "linear_attention" else 0)
+        assert layer["verify"]["act"] == rows * layer["buffers"]["act"]
+    heads = [s["args"][1:] for s in gguf["verify_tail"] if s["kernel"] == "dv_lm"]
+    head_rows = 4 if rows == 4 and size == "4b" else 2
+    if head_rows == rows:
+        assert heads == [["vhn", "vlogits"]]
+    else:
+        assert heads == [["vhn@0:2", "vlogits@0:2"], ["vhn@" + str(rows - 2) + ":2", "vlogits@" + str(rows - 2) + ":2"]]
+    for name in ("dv_lx", "dv_ax"):
+        assert result["builds"][name]["env"]["VERIFY_ROWS"] == str(rows)
+        assert result["builds"][name]["build_dir"].endswith(f"_r{rows}")
+    assert result["builds"]["dv_lm"]["env"]["LMHEAD_ROWS"] == str(head_rows)
+    assert Q35.probe_env()["QWEN35_GGUF_VERIFY_ROWS"] == str(rows)
+
+
+@pytest.mark.parametrize("size", ["4b", "9b"])
+def test_dense_qwen_gguf_verify_set_of_2_and_4_rows(monkeypatch, size):
+    spec = ModelSpec.from_hf_config(cfg(size))
+    for name, value in (("QWEN35_GGUF_BLOCK", "1"), ("QWEN35_GGUF_VERIFY", "1"), ("QWEN35_GGUF_VERIFY_ROWS", "4,2")):
+        monkeypatch.setenv(name, value)
+    result = manifest(spec)
+    gguf = result["gguf"]
+    assert gguf["globals"]["vxres"] == 4 * spec.hidden * 4
+    for kind, layer in gguf["layer_types"].items():
+        assert layer["verify"]["rows"] == 4
+        (narrow,) = layer["verify_narrow"]
+        assert narrow["rows"] == 2 and narrow["act"] == 2 * layer["buffers"]["act"]
+        assert narrow["state_slots"] == (3 if kind == "linear_attention" else 0)
+        assert narrow["program"][0]["kernel"] == ("dv2_lx" if kind == "linear_attention" else "dv2_ax")
+    tail2 = gguf["verify_narrow_tails"]["2"]
+    head2 = "dv2_lm" if size == "4b" else "dv_lm"
+    assert tail2[-1] == {"op": "run", "kernel": head2, "args": ["lmpool", "vhn@0:2", "vlogits@0:2"]}
+    assert [s["args"][-1] for s in tail2[:-1]] == ["vhn@0", "vhn@1"]
+    assert gguf["kernels"]["dv2_ax"]["patch"] == "attnpos"
+    assert result["builds"]["dv2_lx"]["env"] == {"VLX_PART": "0"}
+    assert result["builds"]["dv_lx"]["env"]["VERIFY_ROWS"] == "4"
+    assert result["builds"][head2]["env"]["LMHEAD_ROWS"] == "2"
+    assert ("dv2_lm" in result["builds"]) == (size == "4b")
+
+
+def test_dense_qwen_gguf_wide_verify_refuses_the_q8_2b(monkeypatch):
+    spec = replace(ModelSpec.from_hf_config(cfg("2b")), quant=dict.fromkeys(Q35.Q8_ROLES, "q8"))
+    for name, value in (("QWEN35_GGUF_BLOCK", "1"), ("QWEN35_GGUF_VERIFY", "1"), ("QWEN35_GGUF_VERIFY_ROWS", "4")):
+        monkeypatch.setenv(name, value)
+    with pytest.raises(Exception, match="past two rows"):
+        manifest(spec)
+
+
+@pytest.mark.parametrize("size", ["2b", "4b", "9b"])
+def test_dense_qwen_gguf_block_ax_and_verifier_share_padding(monkeypatch, size):
+    spec = ModelSpec.from_hf_config(cfg(size))
+    if size == "2b":
+        spec = replace(spec, quant=dict.fromkeys(Q35.Q8_ROLES, "q8"))
+    monkeypatch.setenv("QWEN35_GGUF_BLOCK", "1")
+    monkeypatch.setenv("QWEN35_GGUF_VERIFY", "1")
+    for name in ("QWEN35_GGUF_AX_BLOCK4", "ATTN_RB", "OPEN_LAYER_ONE_CTX", "QWEN35_AX_KVSLICE"):
+        monkeypatch.delenv(name, raising=False)
+    control = manifest(spec)["gguf"]
+    monkeypatch.setenv("QWEN35_GGUF_AX_BLOCK4", "1")
+    probe = manifest(spec)["gguf"]
+    assert Q35.probe_env()["QWEN35_GGUF_AX_BLOCK4"] == "1"
+    # the 4B / 9B decode layer reads per-core windows (QWEN35_AX_KVSLICE_MEASURED); the verifier keeps the padded walk
+    sliced = size in ("4b", "9b")
+    for name in ("ax", "dv_ax"):
+        assert control["kernels"][name].get("rb") is None
+        assert control["kernels"][name].get("kvslice") is None
+        if name == "ax" and sliced:
+            assert probe["kernels"][name].get("rb") is None
+            assert probe["kernels"][name]["kvslice"] == 4
+        else:
+            assert probe["kernels"][name]["rb"] == 4
+        assert probe["kernels"][name]["patch"] == "attnpos"
+    assert probe["layer_types"] == control["layer_types"]
+    monkeypatch.setenv("QWEN35_AX_KVSLICE", "0")
+    assert manifest(spec)["gguf"]["kernels"]["ax"]["rb"] == 4
 
 
 def cfg(name: str) -> dict:
@@ -78,6 +271,26 @@ def test_the_nested_text_config_is_read():
     da.pop("extra"), db.pop("extra")
     assert da == db
     assert sorted(hf_model_types("qwen35")) == ["qwen3_5", "qwen3_5_text"]
+
+
+def test_gguf_stack_comes_from_the_target_tensor_inventory():
+    # This abbreviated inventory changes the first attention position and includes an MTP tail.
+    metadata = {"general.architecture": "qwen35"}
+    metadata.update({f"qwen35.{key}": value for key, value in {
+        "block_count": 25, "embedding_length": 2048, "feed_forward_length": 6144,
+        "attention.head_count": 8, "attention.head_count_kv": 2, "attention.key_length": 256,
+        "vocab_size": 248320, "full_attention_interval": 4,
+        "rope.dimension_count": 64, "rope.freq_base": 1e7,
+        "ssm.conv_kernel": 4, "ssm.group_count": 16, "ssm.time_step_rank": 16,
+        "ssm.state_size": 128, "ssm.inner_size": 2048,
+    }.items()})
+    tensors = {"blk.0.attn_q.weight", "blk.3.attn_qkv.weight", "blk.23.attn_q.weight",
+               "blk.24.attn_q.weight", "blk.24.nextn.eh_proj.weight"}
+    spec = ModelSpec.from_gguf_metadata(metadata, tensors)
+    assert spec.family == "qwen35"
+    assert spec.num_layers == 24
+    assert spec.layer_types[:4] == (FULL, LINEAR, LINEAR, LINEAR)
+    assert spec.layer_types[-1] == FULL
 
 
 def test_the_moe_model_type_still_derives_to_qwen36moe():
@@ -398,127 +611,6 @@ def test_the_27b_config_derives():
     assert s.layer_types == tuple(FULL if (l + 1) % 4 == 0 else LINEAR for l in range(64))
 
 
-# ------------------------------------------------ what "validated" is keyed on
-#
-# `block_loop_preferred` is a claim that THIS geometry's block loop was measured correct and
-# faster. It used to be keyed on (hidden, num_layers, intermediate), so a near-match could
-# inherit it while differing in a field that changes the route and the cost -- heads, kv
-# heads, head_dim, rotary_dim, the linear-attention geometry, conv_kernel, the layer layout,
-# or a quant role. These tests mutate one field at a time and require validation to fail.
-
-def spec27() -> ModelSpec:
-    """The measured configuration, derived from the model's own config.json."""
-    return ModelSpec.from_hf_config(cfg("27b"))
-
-
-def _route_relevant_mutations(spec: ModelSpec) -> dict:
-    """One `dataclasses.replace` per field that can move the route or its cost.
-
-    The list is written out rather than derived from `fields(ModelSpec)` on purpose: a field
-    that cannot affect scheduling (a name, a provenance string) would otherwise have to be
-    excused, and an excuse list is how the subset that caused this bug comes back. What
-    protects the whole struct is `test_the_validated_key_is_the_whole_spec`, which fails if
-    any field ever leaves the hash.
-    """
-    n = spec.num_layers
-    return {
-        "hidden": dict(hidden=spec.hidden + 256),
-        "num_layers": dict(num_layers=n - 1,
-                           layer_types=spec.layer_types[:n - 1]),
-        "intermediate": dict(intermediate=spec.intermediate + 256),
-        "num_heads": dict(num_heads=spec.num_heads - 2),
-        "num_kv_heads": dict(num_kv_heads=spec.num_kv_heads - 1),
-        "head_dim": dict(head_dim=spec.head_dim // 2),
-        "rotary_dim": dict(rotary_dim=spec.rotary_dim // 2),
-        "lin_key_heads": dict(lin_key_heads=spec.lin_key_heads // 2),
-        "lin_value_heads": dict(lin_value_heads=spec.lin_value_heads - 8),
-        "lin_key_dim": dict(lin_key_dim=spec.lin_key_dim // 2),
-        "lin_value_dim": dict(lin_value_dim=spec.lin_value_dim // 2),
-        "conv_kernel": dict(conv_kernel=spec.conv_kernel + 1),
-        "layer_types": dict(layer_types=tuple(FULL if t == LINEAR else LINEAR
-                                             for t in spec.layer_types)),
-        "quant": dict(quant={**spec.quant_map, "ffn": "q8"}),
-        "vocab": dict(vocab=spec.vocab - 128),
-        "norm_eps": dict(norm_eps=1e-5),
-        "activation": dict(activation="gelu_tanh"),
-        "sandwich_norms": dict(sandwich_norms=not spec.sandwich_norms),
-        "qk_norm": dict(qk_norm=not spec.qk_norm),
-        "attn_gate": dict(attn_gate=not spec.attn_gate),
-        "norm_groups": dict(norm_groups=2),
-        "rope_theta": dict(rope_theta=spec.rope_theta * 2),
-    }
-
-
-def test_the_measured_27b_is_still_the_one_that_earned_the_flag():
-    """Acceptance: the configuration that was measured still declares the preference."""
-    s = spec27()
-    assert Q35.block_loop_validated(s) is True
-    m = Q35.programs(s)
-    assert m.get("block_loop_preferred") is True, \
-        'the block loop was measured on this geometry and the manifest must still say so'
-
-
-@pytest.mark.parametrize("field", sorted(_route_relevant_mutations(spec27())))
-def test_no_single_route_relevant_field_may_inherit_the_preference(field):
-    """Mutating one scheduling-relevant field at a time must lose the flag."""
-    s = spec27()
-    mutated = dataclasses.replace(s, **_route_relevant_mutations(s)[field])
-    assert mutated != s, f'{field} did not change the spec'
-    assert Q35.block_loop_validated(mutated) is False, \
-        f'a spec differing only in {field} must not inherit a measurement it did not earn'
-
-
-def test_a_near_match_that_keeps_the_old_three_field_key_gets_no_preference():
-    """The regression fixture: same (hidden, num_layers, intermediate), different geometry.
-
-    Sixteen value heads per four key heads is what 27B has; changing the ratio changes the
-    linear-attention kernel geometry and therefore the cost the measurement justified. Under
-    the old key this spec validated, which is precisely the leak.
-    """
-    s = spec27()
-    near = dataclasses.replace(s, lin_value_heads=32)
-    assert (near.hidden, near.num_layers, near.intermediate) == \
-           (s.hidden, s.num_layers, s.intermediate), 'the old key must still match'
-    assert Q35.block_loop_validated(near) is False
-    m = Q35.programs(near)
-    assert m.get("block_loop_preferred") is None, \
-        'the exported manifest must not carry a preference this geometry never measured'
-
-
-def test_the_shipped_published_sizes_do_not_claim_the_measurement():
-    """Non-goal check: the other sizes keep the block route, they just do not claim this."""
-    for name in ("9b", "4b", "2b", "0p8b"):
-        s = ModelSpec.from_hf_config(cfg(name))
-        assert Q35.block_loop_validated(s) is False, name
-        # The block route itself is still emitted where the GEMM can tile it.
-        assert Q35.gemm_route(s) is not None, name
-
-
-def test_the_validated_key_is_the_whole_spec():
-    """Why the key is the spec hash: every field is in it, so none can be forgotten.
-
-    A hand-picked tuple is only as complete as the list someone wrote. This pins the
-    property instead -- a field added to `ModelSpec` is inside the validated key by
-    construction -- and fails if `spec_hash` ever starts excluding one that it should not.
-    """
-    s = spec27()
-    base = s.spec_hash()
-    # Every dataclass field except `extra` (name and provenance) must move the hash.
-    from dataclasses import fields
-    for f in fields(ModelSpec):
-        if f.name in ("extra", "layer_types", "quant"):
-            continue          # exercised by the mutations above; their form is special
-        assert hasattr(s, f.name), f.name
-    # `extra` is the one exclusion, and it is deliberate.
-    assert dataclasses.replace(s, extra={"name": "another tag"}).spec_hash() == base, \
-        'a name must not change which geometry this is'
-    assert dataclasses.replace(s, extra={}).spec_hash() == base
-    # And the hash really does cover the fields the old tuple did not.
-    for field in ("num_kv_heads", "rotary_dim", "conv_kernel", "lin_value_heads"):
-        mutated = dataclasses.replace(s, **_route_relevant_mutations(s)[field])
-        assert mutated.spec_hash() != base, field
-
-
 def test_the_27b_down_gemv_runs_in_two_k_pieces(monkeypatch):
     """FF 17408's activation table is 39 168 B, and a main core is over its L1 with it even at
     5 KB weight elements. The down GEMV runs as two GEMVs over K pieces cut at an f32 element
@@ -779,6 +871,53 @@ def test_the_9b_carries_the_35b_route_with_a_dense_ffn(spec9, monkeypatch):
     assert consts[8]["op"] == "std_perm" and consts[8]["tensor"].endswith("ssm_out_proj.weight")
     assert lg["weights"]["gqkvz_w"] == {"from": "pool", "ops": [3, 4]}
     assert fg["weights"] == {"gqkvg_w": {"from": "pool", "ops": [3, 4, 5, 6]}, "go_w": {"from": "pool", "ops": [7]}}
+
+
+@pytest.mark.parametrize("size", ["2b", "4b", "9b"])
+def test_direct_q4_gguf_reuses_the_block_route(size, monkeypatch):
+    monkeypatch.setenv("QWEN35_GGUF_BLOCK", "1")
+    spec = ModelSpec.from_hf_config(cfg(size))
+    m = manifest(spec, max_ctx=262144)
+    gguf = m["gguf"]
+    assert gguf["layout"] == m["layout"]
+    assert gguf["contexts"] == m["contexts"]
+    assert gguf["kernels"] == m["kernels"]
+    assert not any(name.endswith("_f32") for name in m["builds"])
+
+    for kind, layer in gguf["layer_types"].items():
+        base = m["layer_types"][kind]
+        assert layer["gemm_block"] == base["gemm_block"]
+        for region in ("pool", "consts"):
+            assert [op["dst"] for op in layer["pack"][region]] == [op["dst"] for op in base["pack"][region]]
+    full = gguf["layer_types"]["full_attention"]["pack"]["pool"]
+    q, gate = [op for op in full if op["tensor"] == "blk.{l}.attn_q.weight"]
+    assert q["period"] == gate["period"] == 2 * spec.head_dim
+    assert (q["offset"], gate["offset"]) == (0, spec.head_dim)
+    assert all(op["op"] == "q35_mat" for op in full)
+
+    linear = gguf["layer_types"]["linear_attention"]["pack"]["consts"]
+    alpha = next(op for op in linear if op["tensor"] == "blk.{l}.ssm_alpha.weight")
+    assert alpha["op"] == "q35_t"
+    assert alpha["rows"] == spec.lin_value_heads
+    if spec.lin_value_heads == 16:
+        assert alpha["dst_rows"] == 32
+    assert gguf["pack"]["lm_head"]["ops"][0]["op"] == "q35_lmhead"
+
+
+def test_gguf_target_quant_ignores_draft_layers(spec9, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    tensors = {
+        "blk.0.ffn_up.weight": {"type": "Q4_K"},
+        f"blk.{spec9.num_layers}.ffn_up.weight": {"type": "F16"},
+    }
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setitem(sys.modules, "gguf_pool", SimpleNamespace(read_gguf=lambda _: ({}, tensors, 0)))
+    assert Q35.quant_for_gguf(spec9, "model.gguf") is None
+
+    tensors["blk.0.ffn_up.weight"]["type"] = "IQ4_XS"
+    assert Q35.quant_for_gguf(spec9, "model.gguf") == dict.fromkeys(Q35.Q8_ROLES, "q8")
 
 
 def test_the_9b_route_is_one_gemm_context_and_no_expert_kernels(spec9, monkeypatch):

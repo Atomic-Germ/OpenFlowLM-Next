@@ -1,9 +1,13 @@
-# Synced from NpuEmbeddings
+# Imported from OpenFlowLM-Next
 
-This directory is a **copy**, written by `tools/sync_openflowlm.py` in
-[NpuEmbeddings](https://github.com/vegardberget/NpuEmbeddings). Edit it there,
-not here: the accuracy gates that make these numbers mean anything live in
-that repository, and a local edit here silently detaches this code from them.
+This directory came from OFLM `src/open_npue` at commit
+`9b1409d3e150e3602936307f5ff725c7bb4ac8af` on 2026-11-28. OFLM's copy was in turn
+a copy of [NpuEmbeddings](https://github.com/vegardberget/NpuEmbeddings) (the record
+below). From 2026-11-28 it is developed here, and OFLM receives it from a periodic
+release (`open_kernels/UPSTREAM.md`). The BERT encoder changes are the commits after
+the import.
+
+## Origin of the OFLM copy
 
 - **Source commit** `b082eb1e6645f129b3caf95e60146a8bffe9b239`
 - **Synced** 2026-09-04

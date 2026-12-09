@@ -50,7 +50,7 @@
   "num_kv_heads": 8,
   "head_dim": 128,
   "rotary_dim": 128,
-  "rope_theta": 1000000.0,
+  "rope_theta": 1000000,
   "rope_scaling": null,
   "rope_local_theta": 0.0,
   "sliding_window": 0,

@@ -29,7 +29,11 @@ def test_wide_route_exports_all_companions_with_version_negotiation():
             assert b['env']==dict(m['builds'][high]['env'],GQP_WEIGHT_LOW='1',GQP_BREUSE='0')
             assert b['build_dir']!=m['builds'][high]['build_dir']
             lows.add(low)
-    assert len(lows)==5 and len(m['builds'])==46
+    assert lows == {
+        'gemm_n14336_k5120_low', 'gemm_n16384_k5120_low', 'gemm_n34816_k5120_low',
+        'gemm_n5120_k17408_low', 'gemm_n5120_k6144_low',
+    }
+    assert m['block_loop_preferred'] is True
 
 
 def test_other_sizes_and_moe_do_not_enable_paired_projection():

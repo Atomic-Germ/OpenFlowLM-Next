@@ -2,7 +2,7 @@
 
 Prefix `OPEN`. Home repo: openflowlm-next. Covers `src/open_qwen36/` (the
 resident engine behind the app's `causal_lm` seam) and `open_kernels/recipes/`
-(the ModelSpec → kernel-set generator whose `manifest.json` the engine reads).
+(the ModelSpec â†’ kernel-set generator whose `manifest.json` the engine reads).
 Plan: `.claude/plans/open-kernels-phase3-model-recipes.md`.
 
 Tests: `python -m pytest specs/open-engine/tests` (recipe, spec derivation,
@@ -28,9 +28,10 @@ with the manifest's `hf_config_check` is refused at engine construction with
 the offending key named.
 
 **Acceptance criteria:**
-- `Manifest::load` on the checked-in fixture (`tests/fixtures/manifest_qwen36.json`) yields 40 layers, two layer types with the 27B's buffer sizes and three-step programs, four contexts, six kernels with their patch kinds (`ax0` attnpos, `lx1`/`ax1` moeroute2), the tail `ln` → `lm`, and the MoE pool geometry `stripe 163840, up 655360, down_core 81920, pool_down 335544320, share 503316480 / 503971840 / 504627200`.
-- A config with `hidden_size: 2560` → error naming `hidden_size`; `model_type: llama` → error naming `model_type`; a missing `num_experts` → error `lacks 'num_experts'`; a 24-layer config → error naming `num_hidden_layers`; `full_attention_interval: 5` → error naming `layer_types`; `full_attention_interval: 4` without `layer_types` → accepted.
-- `manifest_version: 8` → refused by the parser. Version 2 is version 1 plus split route steps (OPEN-PREFILL-BATCH): the recipe writes 2 exactly when a `gemm_block` step carries `split: true`, so an engine that reads only 1 refuses such a set by name instead of ignoring `split` and reading each split weight's hi half alone. A split step in a version 1 manifest is refused; `out_split` alone stays version 1, since every engine that reads it folds that step. Version 3 is version 2 plus the `bf16_gemm` pack op (OPEN-PACK-PLAN): the recipe writes 3 exactly when a route weight packs it, a `bf16_gemm` weight in an older manifest is refused, and so is a weight that mixes `std_perm` and `bf16_gemm` ops (`manifest_test.cpp`). Version 4 adds paired prefill products (`low_kernels`) and the `bfp16_dit` pack op (OPEN-PREFILL-GEMM8): the recipe writes 4 when either capability is present. Both paired products and `bfp16_dit` weights are refused in older manifests; generated Qwen3.8 paired and Qwen3-8B GEMM8 manifests are checked by `test_prefill_precision_runtime.py`. Version 5 adds the `bfp16_gemm` pack op and the `bfp16` step format (OPEN-PREFILL-BFP16), version 6 the `glu` epilogue, steps reading its H operand and the `glu` pack halves (OPEN-PREFILL-BFP16-FFN), version 7 the fourth `attn_fa` buffer (OPEN-PREFILL-GLUE-PREP); each is written exactly when a route uses it and refused below it.
+- `Manifest::load` on the checked-in fixture (`tests/fixtures/manifest_qwen36.json`) yields 40 layers, two layer types with the 27B's buffer sizes and three-step programs, four contexts, six kernels with their patch kinds (`ax0` attnpos, `lx1`/`ax1` moeroute2), the tail `ln` â†’ `lm`, and the MoE pool geometry `stripe 163840, up 655360, down_core 81920, pool_down 335544320, share 503316480 / 503971840 / 504627200`.
+- A config with `hidden_size: 2560` â†’ error naming `hidden_size`; `model_type: llama` â†’ error naming `model_type`; a missing `num_experts` â†’ error `lacks 'num_experts'`; a 24-layer config â†’ error naming `num_hidden_layers`; `full_attention_interval: 5` â†’ error naming `layer_types`; `full_attention_interval: 4` without `layer_types` â†’ accepted.
+- `manifest_version: 8` â†’ refused by the parser. Version 2 is version 1 plus split route steps (OPEN-PREFILL-BATCH): the recipe writes 2 exactly when a `gemm_block` step carries `split: true`, so an engine that reads only 1 refuses such a set by name instead of ignoring `split` and reading each split weight's hi half alone. A split step in a version 1 manifest is refused; `out_split` alone stays version 1, since every engine that reads it folds that step. Version 3 is version 2 plus the `bf16_gemm` pack op (OPEN-PACK-PLAN): the recipe writes 3 exactly when a route weight packs it, a `bf16_gemm` weight in an older manifest is refused, and so is a weight that mixes `std_perm` and `bf16_gemm` ops (`manifest_test.cpp`). Version 4 adds the `bfp16_gemm` pack op and the `bfp16` step format (OPEN-PREFILL-BFP16), version 5 the `glu` epilogue, steps reading its H operand and the `glu` pack halves (OPEN-PREFILL-BFP16-FFN); each is written exactly when a route uses it and refused below it.
+Version 6 adds the attention-prep stream; version 7 adds `bfp16_dit` (OPEN-PREFILL-GEMM8). Consumers must implement each feature they accept and reject newer versions.
 - An optional `hf_config_defaults` object names what an absent `config.json` key means: `check_model` compares the expected value against it instead of refusing for the missing key, and still refuses when the default disagrees (the phi3 fixture: a config without `head_dim` accepted, one without `partial_rotary_factor` refused against a 96-dim kernel set, one without `rope_scaling` refused against a longrope one). A key with no default stays a hard requirement.
 - `gemm_block`, when present, is parsed per kind (`dense` | `linear` | `full`) with its weight map and, for the MoE kinds, its `moe_kernel`; the 35B fixture carries the linear and full routes, and a route naming a pack op past the plan, with a third step or whose MoE dispatch lacks the patch table is refused by name (OPEN-PREFILL-BATCH). For the `dense` kind, `attn_kernel` / `attn_args` name which attention kernel and buffer args drive the route's T single-token dispatches (default `dxB` / `pool, xres, consts, state, act, ptab`, so a manifest predating the fields still parses), letting a layer type with its own sliding window (Gemma 3's `dense_local`) name its own kernel and position table instead of sharing the whole model's one; `sandwich` and `act` (default `false` / `silu`) select the residual/norm chain and FFN activation the host stages compute. A manifest naming an `attn_kernel` that is not declared, or that is not built with the `attnpos` patch table, is refused by name. A `linear` / `full` route carries exactly one FFN tail: the MoE block (`moe_kernel`, `shared_program`, requiring `layout.moe`) or a dense `ffn_program` of two steps (up|gate, down) whose buffers `ffn_weights` defines, with its width `ff`; both, or neither, is refused by name. A route weight is normally a run of the layer type's pool or consts ops; `from: "pack"` instead carries its own `std_perm` ops, which the engine packs into that buffer alone, and any other op there is refused. A `std_perm` may carry `split: "hi" | "lo"` (anything else, or on another op, is refused): one half of a q8 source's exact q4_1 split. A `linear` route with `out_split` runs its out projection over both halves stacked, 2 x hidden rows, and adds them.
 - A layer type may carry `gemm_block_variants`, a map of whole routes the engine may load in place of `gemm_block` (OPEN-PREFILL-MODE). Each variant is parsed and refused exactly as `gemm_block` is; a variant without a `gemm_block`, one whose `t` or `kind` differs from it, and a set whose layer types carry different variant names are refused by name. `files()` names every variant's streams, so a set missing one is not a kernel set. An engine that predates the field ignores it and runs `gemm_block` (`manifest_test.cpp`).
@@ -53,7 +54,7 @@ installing a model, `oflm-add` shall derive that model's spec the way the recipe
 do (`recipes.load.spec_from_model_dir`: config.json, the tokenizer's real vocab,
 and the per-role weight format read from the `model.q4nx` safetensors header) and
 link the installed set whose `open_kernels/manifest.json` carries the same
-`spec_hash`, at `<model dir>/open_kernels` — the candidate `Engine::find_kernels`
+`spec_hash`, at `<model dir>/open_kernels` â€” the candidate `Engine::find_kernels`
 checks before any xclbins root. With no matching set installed, the model's
 closed-kernel install is unchanged and the command that would build one is printed.
 
@@ -99,7 +100,7 @@ kernels that shipped.
 
 **Acceptance criteria:**
 - `recipe(default_spec()).layout.constants()` equals the frozen `LAYOUT_27B` dict (every consts / act / state / pool / KV offset, `LMHEAD_POOL_BYTES 542113792`); `Common`, `Linear`, `Attn` equal their frozen dicts.
-- Manual: `python open_kernels/export_qwen36_kernels.py --out <new> --check <previous export>` reports every `insts.bin` byte-identical and every `final.xclbin` identical apart from build stamps. Done 2026-09-05 against the kernels built from the hand-written sources: 6/6 streams identical, xclbins 75–82 stamp bytes each.
+- Manual: `python open_kernels/export_qwen36_kernels.py --out <new> --check <previous export>` reports every `insts.bin` byte-identical and every `final.xclbin` identical apart from build stamps. Done 2026-09-05 against the kernels built from the hand-written sources: 6/6 streams identical, xclbins 75â€“82 stamp bytes each.
 - Re-run 2026-09-06 on the qwen35 working tree: 6/6 streams still identical, but `lx0` / `lx1` were 2688 B smaller because `xcommon.DN_FLAGS` passed `-DDNX_PAD=Common.DN_PAD` (140, the padded S row count) where `dnx.h`'s `kPad` is the hi/lo record stride (160). Fixed by removing the `DNX_PAD` knob (`.claude/plans/q-qwen35-handoff.md`, "the lx xclbin size").
 - **Result 2026-09-06 (the confirming rebuild):** `--force` re-export of the 35B spec against the shipped set -- 6/6 `insts.bin` byte-identical and 6/6 `final.xclbin` stamps-only (76-83 bytes each), `lx0` / `lx1` back at 176 399 B. `manifest.json` differs only in `build_key` / `spec_hash`, the new `builds.lm_head_q8.env.LMHEAD_K`, the `qwen3_5_moe_text` alias in `hf_config_check.model_type` and four `spec` fields the dense families added -- no layout, kernel, program or packing-plan field moves. Log: `.claude/plans/q-hw-results.md`.
 - **Result 2026-09-07 (after the native-q8 merge):** the same `--force` re-export, run as the gate for OPEN-QUANT-Q8 after eleven recipe files and every design changed -- 6/6 `insts.bin` byte-identical, 6/6 `final.xclbin` stamps-only (77-83 bytes), `lx0` / `lx1` at 176 399 B, `manifest.json` equal apart from `build_key`. A per-role quant map that is all q4_1 moves nothing. Log: `.claude/plans/q8-hw-results.md`.
@@ -114,6 +115,9 @@ kernels that shipped.
 `ModelSpec.from_gguf_metadata` (llama.cpp's key names) shall produce the
 hyperparameter tuple for every supported family; an unknown family or a
 missing key is an error naming it.
+
+The dedicated fixed-loop Inkling GGUF reader validates its geometry under
+OPEN-FAMILY-INKLING2.
 
 **The weight format is per role, and only the model FILE says what it is.**
 `config.json` does not record whether a projection is stored at q4_1 or q8, so
@@ -130,10 +134,10 @@ with no q8 projection derives byte for byte what it derived before roles
 existed. `OPEN_KERNELS_FORCE_Q4_1=1` forces the fallback for an A/B.
 
 **Acceptance criteria:**
-- The 27B's `config.json` fields (+ the tokenizer's 248070 ids) → a spec equal to `recipes/specs/qwen36-35b-a3b.json`; `layer_types` from the list when present, else from `full_attention_interval`.
-- GGUF metadata for arch `qwen35moe` (or `qwen3next`) → the same hyperparameters (`real_vocab` = `vocab_size`, GGUF has no tokenizer-side count).
+- The 27B's `config.json` fields (+ the tokenizer's 248070 ids) â†’ a spec equal to `recipes/specs/qwen36-35b-a3b.json`; `layer_types` from the list when present, else from `full_attention_interval`.
+- GGUF metadata for arch `qwen35moe` (or `qwen3next`) â†’ the same hyperparameters (`real_vocab` = `vocab_size`, GGUF has no tokenizer-side count).
 - HunYuan's `rope_scaling` (`type: dynamic`, an alpha) folds into ONE static base, `rope_theta * alpha^(d/(d-2))`, which is what a `hunyuan-dense` GGUF already carries in `rope.freq_base`; a `yarn` type, a factor or an mscale other than 1, `use_cla`, a bias or a MoE variant is refused by name.
-- `model_type: llama` → `SpecError` naming `model_type 'llama'`; `general.architecture: gemma3` likewise; a missing `linear_num_value_heads` / `qwen35moe.expert_count` → `SpecError` naming the key.
+- `model_type: llama` â†’ `SpecError` naming `model_type 'llama'`; `general.architecture: gemma3` likewise; a missing `linear_num_value_heads` / `qwen35moe.expert_count` â†’ `SpecError` naming the key.
 - JSON round trip preserves the spec and its hash; an unknown field is refused.
 - A container header with q8 attention / linear / out / shared projections and q4_1 routed experts gives `{"attn": "q8", "linear": "q8", "linear_out": "q8", "shared": "q8"}`; a stock container (only the head at q8) gives `{}`; a Qwen3.5 container gives `{"linear_out": "q8"}`. A role at two formats is refused naming the second tensor. An unknown quant role in a spec JSON is refused naming it.
 - An all-`q4_1` map serialises as `"q4_1"`, hashes as `"q4_1"` and round-trips to it; a map with a q8 role changes `spec_hash` and round-trips unchanged. Every checked-in spec under `recipes/specs/` still reads `"quant": "q4_1"`, and the 27B's manifest fixture is byte-identical.
@@ -158,15 +162,15 @@ model. A call site that does not pass `qk_norm_post_rope` is read as `False`.
 
 **Acceptance criteria:**
 - The 27B spec passes every check.
-- `head_dim=64` on the 27B → `attn: ('head_dim', ..., 'qk_norm_post_rope') = (64, 16, 2, 64, True, True, False) is outside the validated combinations {...}` — head dim 64 is validated at Llama 3.2 1B's and Granite 4.2 3B's geometries only, so it is the COMBINATION that is refused here, not the value; `hidden=5120` → `ln: width=5120 is outside the validated set {1024, 2048, 2560, 3072, 4096}`; `gemv_q4 K=5120` → names `{1024, 2048, 2560, 3072, 3584, 4096, 6144, 8192, 9216, 9728, 10240, 12288, 14336}`; `quant='q4_k'` → refused.
+- `head_dim=64` on the 27B â†’ `attn: ('head_dim', ..., 'qk_norm_post_rope') = (64, 16, 2, 64, True, True, False) is outside the validated combinations {...}` â€” head dim 64 is validated at Llama 3.2 1B's and Granite 4.2 3B's geometries only, so it is the COMBINATION that is refused here, not the value; `hidden=5120` â†’ `ln: width=5120 is outside the validated set {1024, 2048, 2560, 3072, 4096}`; `gemv_q4 K=5120` â†’ names `{1024, 2048, 2560, 3072, 3584, 4096, 6144, 8192, 9216, 9728, 10240, 12288, 14336}`; `quant='q4_k'` â†’ refused.
 - A combination of individually validated values that no procedure has run is refused: `(128, 16, 4, 128, True, False, False)` names itself, not one parameter, even though 128, 16 and 4 are each in a validated tuple.
 - Points enter only after a compare. 128 / 2560 / 9728 entered with OPEN-FAMILY-QWEN3 on 2026-09-05; the post-RoPE tuple `(128, 32, 8, 128, True, False, True)` with OPEN-FAMILY-HUNYUAN on 2026-09-06; and on 2026-09-06 OPEN-FAMILY-QWEN3 added `gemv_q4` K 1024 / 3072 / 6144 / 12288, `ln` width 1024, `lm_head_q4` K 1024 / 2048 and the tuple `(128, 16, 8, 128, True, False, False)`, while OPEN-FAMILY-LLAMA3 added `gemv_q4` K 8192, `ln` width 3072, `lm_head_q4` K 3072 and the tuples `(128, 24, 8, 128, False, False, False)` and `(64, 32, 8, 64, False, False, False)`. On 2026-09-06 OPEN-FAMILY-QWEN35's 4B pass added `gemv_q4` K 9216, `lm_head_q8` K 2560 and the tuple `(256, 16, 4, 64, True, True, False)`; `deltanet heads=16` (Qwen3.5 2B / 0.8B) and `lm_head_q8 K=4096` (the 9B) stayed out because those runs did not pass. On 2026-09-07 OPEN-QUANT-Q8's pass added `gemv_q8` K 2048 and 4096 (Ornith-1.0-35B-A3B and five sibling containers); the Qwen3.5 4B's q8 variant added nothing, its `lx` build having overflowed program memory. OPEN-FAMILY-GRANITE added the tuple `(64, 40, 8, 64, False, False, False)` and `gemv_q4` K 8192 on 2026-09-06 -- the first entry at 40 heads. On 2026-09-07 OPEN-FAMILY-QWEN35's remaining three sizes passed and added `deltanet heads=16`, the tuple `(256, 8, 2, 64, True, True, False)` (the 2B / 0.8B), `lm_head_q8` K 1024 and 4096, and `gemv_q4` K 3584 -- the two points that had been held out since 2026-09-06 among them.
-- Nine buffer arguments → `9 buffer arguments`.
+- Nine buffer arguments â†’ `9 buffer arguments`.
 - The `gemv_q8` template's validated `K` set holds 2048 and 4096, entered by OPEN-QUANT-Q8's hardware pass on 2026-09-07 (Ornith-1.0-35B-A3B); `gemv_q8 K=3072` names that set. Before that pass the set was empty and every q8 export needed `OPEN_KERNELS_UNVALIDATED=1`. The Qwen3.5 family's native-q8 pass on 2026-09-07 added nothing to it: its q8 `linear_out` GEMV reduces over `lin_value_width` (4096 on the 9B / 4B, 2048 on the 2B / 0.8B), not over `hidden`, so all four sizes compose at q8 with no override.
 - `catalogue.MIXED_CORE_FITS` is the same idea one level up: not a template parameter but a PROGRAM MEMORY point, the `(family, hidden)` widths whose main core has been built carrying both weight formats' GEMV bodies. It holds `(qwen35, 4096)`, `(qwen35, 2048)` and `(qwen35, 1024)` from OPEN-QUANT-Q8's 2026-09-07 pass. Unlike a template point this one does not refuse: at an unlisted width `recipes.load` warns in one short line that q8 is NOT IMPLEMENTED YET there and narrows the container's q8 role away, because the alternative is an export that composes cleanly and then dies 60 s into `aiecc`. The line names the width, the reason (program memory) and the format it fell back to; what the fallback costs (0.999682) is recorded here rather than spent on a warning. The warning is worded as a gap in what has been built rather than a permanent limit -- the width wants a mixed core small enough to fit and nobody has built one yet (the maintainer's call on PR #26).
 
 ### OPEN-ATTN-CONTEXT: decode cost stays flat in the context position, on every family
-**Applies to:** openflowlm-next (`open_kernels/designs/attn/attn.h`, `recipes/attnknobs.py`, `designs/dense/dx.py`, `designs/layer_x/ax.py`)
+**Applies to:** openflowlm-next (`open_kernels/designs/attn/attn.h`, `recipes/attnknobs.py`, `designs/dense/dx.py`, `designs/layer_x/ax.py`, `designs/layer_x/dux.py`, `harness/stream_patch.hpp`, `src/open_qwen36/manifest.cpp`, `core.cpp`)
 **Test category:** manual (the sweep below, needs the NPU and the model container); the geometry each family gets is unit-tested in `tests/test_attn_geometry.py`
 
 A decode step's attention cost shall not grow with the context position beyond
@@ -211,6 +215,12 @@ its own measured list (`KVSLICE_MEASURED`, `DXL_KVSLICE_MEASURED`,
   kernel derives its own block count from the same position record, and a kernel
   built one way against a driver patching the other way deadlocks on the `ain` fifo
   rather than answering wrongly. Absent means 1.
+- Ternary Bonsai 2 27B (the all-t2 spec on the merged image, `dux.py`): 6 cores x 4 heads at RB 4 with
+  the window walked in whole blocks (`attn.h ATTN_BLOCK_WIN`); its manifest's `ax` kernel carries
+  `rb_win: 4`; `ATTN_RB=1` or the q4_1 build keeps RB 1 and no `rb_win` (`test_one_context_dense.py`).
+- `stream_patch::attn_apply` with `rb_win` streams `rb * max(1, ceil(valid / rb))` rows -- exactly what
+  the kernel's window blocks consume -- inside `rb` rows of KV slack; a manifest `rb_win` other than
+  1, 2 or 4, or on a kernel without the attnpos table, is refused (`manifest_test.cpp`).
 
 **Procedure (manual):** build the family with `ATTN_FAST=1` into a scratch
 directory; one decode step at positions 0 / 256 / 1024 / 2048 through
@@ -347,6 +357,19 @@ attention cores by kv head (16 cores, each kv head's 5 heads as 3 + 2) take a st
 position from 0.404 to 0.134 us (0.177 at 8 cores of 5 heads). Plain decode at 2048 goes from 12.21 to 16.78 tok/s, context
 0 stays at 20.6. Bit-identical throughout; the tables are in OPEN-ATTN-KVSLICE.
 
+**Measured (2026-10-04, Ternary Bonsai 2 27B on the merged image, `dux.py`: RB 1 -> RB 4 with the window
+walked in whole blocks, PR #115's integer scalar fp and score tree).** The block-only walk of PR #115
+peels the LAST block, whose fifo rows sit in front of the new row's k and v -- which `dux.py`'s attention
+cores take after the window (`DUX_WINDOW_FIRST`). `ATTN_BLOCK_WIN` keeps that order: the window is whole
+blocks (the host pads it to `rb * max(1, ceil(pos / rb))` rows, the slots past `pos` masked) and the new
+row is a block of its own (`attn_stepb_nr`). With the single-row kernel kept, RB 4 overflowed the
+attention cores by 768-1152 B; retired, they are at 14208 / ~13880 of 16384 B. Timer stamps at
+position ~514: attention after its GEMV 514 -> 206 us a layer. Clean A/B (3 rounds, prompt512
+`--gemm-block` + 128 steps): 177 -> 172 ms/token, 129/129 and 33/33 greedy tokens identical to the RB 1
+reference. `--bench-step` against position, with the decode work of the other round-2 items, which do not
+depend on it: 167.3 / 172.1 / 200.4 / 235.6 / 306.8 ms at 0 / 512 / 2048 / 4096 / 8192 before, 163.2 /
+165.0 / 178.2 / 193.1 / 228.1 after -- 17.0 -> 7.9 us per cached token; position 2048 costs 1.09x of 0.
+
 **Measured (2026-09-12, the og split -- `attn_cores` on the head count):**
 
 Until an og element was NHL wide, ACORES was the largest divisor of `NH / HPO`,
@@ -377,25 +400,25 @@ Measured 2026-09-06 on one box, one step per point, `--at-position`:
 | 2048 | 3120.6 ms | 4121.6 ms |
 
 Linear in both: **1.496 ms/position** (Qwen3-4B) and **1.983 ms/position**
-(Granite), i.e. **41.6 µs and 49.6 µs per layer per position**. `lm_head` stays
-flat at 4–6 ms throughout, so it is attention, not the GEMVs. At position 2048
-a single token costs 3–4 seconds.
+(Granite), i.e. **41.6 Âµs and 49.6 Âµs per layer per position**. `lm_head` stays
+flat at 4â€“6 ms throughout, so it is attention, not the GEMVs. At position 2048
+a single token costs 3â€“4 seconds.
 
 **The cost is not bandwidth and not arithmetic.** Granite reads *half* the KV
 bytes per position per layer (KV_ROW 2048 against 4096) and does fewer MACs
-(40×64 = 2560 against 32×128 = 4096), yet its slope is 19% steeper. Qwen3-4B
-additionally carries `qk_norm`, which Granite does not — more work for the
+(40Ã—64 = 2560 against 32Ã—128 = 4096), yet its slope is 19% steeper. Qwen3-4B
+additionally carries `qk_norm`, which Granite does not â€” more work for the
 faster one.
 
 What does track is **head count**: 40/32 = 1.25 against a measured 1.19. The
 hypothesis that fits is a fixed per-head cost in the position loop that does
-not shrink when `head_dim` halves — i.e. `attn.h` not saturating the vector
+not shrink when `head_dim` halves â€” i.e. `attn.h` not saturating the vector
 unit at hd 64. Suggestive, not proven: two families is two points, and a third
 (Llama 3.1 8B is 32 heads at hd 128, Gemma 3 4B is 8 at 256) would separate
 head count from head width properly.
 
 Consequence for anything quoting a tok/s number: **say the position.** Granite
-measured 5.92 tok/s over 63 tokens and 1500 µs/layer at position 0; both are
+measured 5.92 tok/s over 63 tokens and 1500 Âµs/layer at position 0; both are
 true and they are not the same measurement.
 
 **Mechanism found, and the guess above was wrong (2026-09-07).** It is not the
@@ -489,11 +512,19 @@ of one kv head share every K and V row they load, and give logits byte-identical
   below one row is a window fill, its BD length patched to the padded rows times its own per-row words, its offset to its base
   plus `start * kv_row`; the KV buffer keeps `kvslice - 1` rows of slack.
 - `dx.py` counts its own shim MM2S producers and refuses, naming the free columns, a design with more window streams than
-  free channels (Granite: columns 3..7); a q / k / v bias or a sliding window keeps the broadcast.
+  free channels (Granite: columns 3..7); a q / k / v bias or a sliding window keeps the broadcast. A recipe may set
+  the windows itself (`DenseGeometry.KVSLICE`): Gemma 4's decode layers take them on both layer types, the
+  local one's 1024-row window included, with 8 kv heads in 4 shared streams of 2 (OPEN-FAMILY-GEMMA4).
 - **`dxl`** (the L-row pass) takes the same per-core windows when its family is in `DXL_KVSLICE_MEASURED`: core c of every row
   group reads one slice stream shared by the groups, each group walking its own blocks and tail element and skipping the rest
   (`dxl_attn_skipw`), so `dxl` stays bit-identical to `dx`.
-- Probe variables (OPEN-ATTN-CONTEXT): `ATTN_KVSLICE`, `ATTN_DXL_KVSLICE`, `ATTN_KVCORES`, `ATTN_G5_PVROLL`.
+- **4 cores a kv head (`KVCORES` 4)** for the shapes in `KVCORES4_MEASURED`, keyed by (family, heads, kv heads, head dim) so
+  a family's other shapes keep their kernels: a kv head's query heads split evenly over 4 cores (MiniCPM5-2B, 16 over 2 at
+  head dim 128: 8 cores of 2 heads on row 4, attn.h `ATTN_G5` at `ATTN_NHL=2`). MiniCPM5-2B's later defaults, the fused
+  exponential and the 8-row block-only walk, are not bit-identical. They are gated in OPEN-FAMILY-MINICPM5.
+  Each kv head is its own window stream (`KVS` 1, two streams read by 4 cores each); kv heads share a stream in pairs only
+  when one stream a kv head would need more free shim channels than there are (Granite, Gemma 4 unchanged).
+- Probe variables (OPEN-ATTN-CONTEXT): `ATTN_KVSLICE`, `ATTN_DXL_KVSLICE`, `ATTN_KVCORES` (0 / 1 / 2 / 4), `ATTN_G5_PVROLL`.
 
 **Acceptance criteria:**
 - `--dump-logits` over 70 prompt tokens + 20 decoded, one token at a time, on the set and on the broadcast set: every logit file
@@ -548,6 +579,50 @@ Plain decode, 128 tokens after N tokens of context (`--gemm-block` prefill; N = 
   GGUF-direct route (`dx_f32`, a model dir holding only `granite-4.2-3b-Q4_1.gguf` as `model.gguf`) at 70 + 20 and 300 + 20;
   the 10 greedy prompts identical; `--rows-check 17` ROWS PASS at 70 / 1030 / 2060.
 
+### OPEN-ATTN-HI-ONLY: Granite's decode attention takes q and p as one bf16 each
+**Applies to:** open-kernels (`open_kernels/designs/attn/attn.h` `ATTN_HI_ONLY`, `recipes/attnknobs.py`
+`HI_ONLY_MEASURED` / `hi_only_flags`, `designs/dense/dx.py`, `designs/dxl/dxl.py`)
+**Verification:** test (the knob: `tests/test_attn_geometry.py::test_hi_only_is_granite_only_and_the_probe_overrides_it`);
+manual (the hardware procedure below)
+
+For a family in `HI_ONLY_MEASURED` (Granite), `dx` and `dxl` shall compile attn.h with `ATTN_HI_ONLY=1`: q and every p
+are one bf16 each. The q prep writes q's lo half as zeros and every p split stores a zero lo, so each scorer's hi +
+lo sum is the hi product alone and `dxl` stays bit-identical to `dx`. The G5 block kernel skips the zero halves'
+MACs. `ATTN_HI_ONLY=0` at export gives the hi / lo kernel back; `2` drops p's lo half only (a probe).
+
+Why: past a few thousand rows decode is the attention arithmetic, not its stream. An `ATTN_NULL` build at 32768 took
+107.7 ms a step against 167.1, and a deeper window ring (`DX_KW_DEPTH` 3 and 4) changed nothing. The `ATTN_ABL`
+builds put the scores at 109.1 ms (hidden under the stream), scores and softmax at 152.7, all of it at 167.5.
+
+**Acceptance criteria (manual):**
+- `--rows-check 17` prints ROWS PASS.
+- 32 decoded tokens after 2048- and 8192-token prompts: the same greedy tokens as the hi / lo kernel, and the same
+  top-1 at every step.
+- Decode faster at 8192 and 32768, `dibs run --measure` CLEAN.
+
+**Result 2026-11-19 (HX PRO 370, IBM's Q4_1 GGUF):**
+- ROWS PASS; greedy identical at 2048 and 8192, top-1 32 of 32. Logit corr against the hi / lo kernel: min 0.999908 at
+  2048; at 8192 min 0.995000 at one step (KL 0.0069, top-2 margin 5.28), the other 31 steps 0.9998 or more. With p
+  alone in bf16 that step is 0.997157, so q and p both move it.
+- `--bench-step 20` wall time a step, min (one unit, CLEAN): 8192: 65.8 ms against 73.4 (p alone 71.2); 32768: 137.2
+  against 167.2 (p alone 158.9), 1.22x.
+- With `ATTN_HI_ONLY` the exponential is ATTN_EXPA 3's (`attn_expa`: x + 1.5 * 2^23 rounding in fp32, single bf16
+  Horner products; ATTN_EXPA 2's polynomial): 8192: 63.3 ms against 65.8; 32768: 128.0 against 137.1. `dxl`'s scorer
+  (`attn_score2g`) and its value pass skip the zero halves too: ROWS PASS, SPEC IDENTICAL on the four prompt-lookup
+  prompts at 2000 and 8000.
+- `ATTN_G5_MMUL=1` (a probe, off): the block scores as bf16 8x8x4 mmuls, S^T = K . Q^T, with Q^T built at a token's
+  first block. In `dxl`'s 8-head cores a group of 4 heads that spans two kv heads runs one mmul set a kv head with the
+  other's Q^T columns zero, so each head gets `dx`'s sums plus exact zeros: ROWS PASS, SPEC IDENTICAL. Decode (one
+  unit, CLEAN): 32768 120.9 ms against 128.1, 8192 61.6 against 63.5, 2048 46.7 against 47.1. Rolled to fit `dxl`'s
+  program memory (unrolled it overflows the 16 KB), the verify pass got slower: quote at 8000 1.21x against 1.81x,
+  at 2000 2.01x against 2.29x. Not the default for that reason. `ATTN_T8_MMUL_U=2` and `ATTN_T8_MMUL_FIX2=1` (two
+  sets a group always) brought the verify pass at 8000 to 144 and 132 ms (v4 113; spec 1.38x and 1.48x against 1.83x),
+  still behind; unroll 4 overflows program memory.
+- Against llama.cpp's top 10 over 32 teacher-forced steps (OPEN-FAMILY-GRANITE's production bar), every variant sits
+  at the same distance: RMS deviation at 8192 0.298 (hi / lo), 0.278 (bf16 q and p), 0.272 (with ATTN_EXPA 3). The
+  one step where the hi / lo kernel was nearer the reference (0.32 against 0.90 / 1.51) is offset by steps where it
+  is farther (its worst |d| 3.52 against 1.53 / 1.50).
+
 ### OPEN-ATTN-BLOCK8: Granite's attention takes 8-row blocks and a cheaper exponential
 **Applies to:** openflowlm-next (`open_kernels/designs/attn/attn.h` `ATTN_RB`, `ATTN_EXPA`, `recipes/attnknobs.py` `BLOCK8_MEASURED`, `src/open_qwen36/manifest.cpp`)
 **Verification:** test (the knobs and the manifest key: `tests/test_attn_geometry.py`, `manifest_test.cpp`); manual (the hardware procedure below)
@@ -557,9 +632,7 @@ manifest `kvslice` 8) with one 64-lane exponential a block and the fused-Horner 
 not bit-identical to the 4-row kernel (the running max moves once a block of 8, and the polynomial is shorter), so the gates are
 correlation, not bytes: logits against the 4-row kernel over 20 steps with corr >= 0.9998 and the same top-1, every greedy prompt
 identical, Uno IDENTICAL, and `--rows-check 17` ROWS PASS, which holds `dxl` to `dx` because both compile the same block structure.
-`ATTN_RB=4` / `ATTN_EXPA=0` give the old kernel back for an A/B build. `dx_attn` (the block route's `dxB`, which Granite runs only
-under `OFLM_OPEN_HOST_ATTN=0`) has no per-core windows and `attn_stepb.cc` has no 8-row body, so it keeps the 4-row kernel
-(`attnknobs.unwindowed_rb`).
+`ATTN_RB=4` / `ATTN_EXPA=0` give the old kernel back for an A/B build.
 
 **Acceptance criteria:**
 - `decode_gates.py corr` of the set against the 4-row set: corr min >= 0.9998 and top-1 equal 20 of 20, with the prompt prefilled
@@ -854,7 +927,7 @@ changes nothing. The 4B is the only size whose hidden width is not a multiple of
 element, so its glue side channel walks two unequal halves and its all-q4_1 `lx` is already
 the largest of the four (178 239 B against the 9B's 156 623). What is left is a design
 change -- splitting the FFN tail off that core -- or leaving the 4B on the re-quantizing
-fallback its three siblings no longer need. `.claude/plans/q8m-hw-results.md` §2.
+fallback its three siblings no longer need. `.claude/plans/q8m-hw-results.md` Â§2.
 
 **No catalogue point was earned, and none was needed.** The q8 out projection's GEMV
 reduces over `lin_value_width` -- 4096 on the 9B and 4B, 2048 on the 2B and 0.8B -- not over
@@ -1004,6 +1077,334 @@ integers, and is what lets a GEMV keep its multiply integer (`.claude/plans/gpto
 halves, and reshaping the scale array transposed each break two tests. The suite is not
 passing by construction.
 
+### OPEN-HADAMARD: a rotated-basis model's projection inputs go through the Walsh-Hadamard
+**Applies to:** openflowlm-next (`open_kernels/recipes/spec.py`, `designs/gemv_q4/wht.h`,
+`designs/gemv_q4/wht_int.h`, `designs/fwht_int/`, `designs/layer_x/gen_kernels.py`, `designs/layer_x/dux.py`, `src/open_qwen36/block_host.cpp`, `core.cpp`,
+`manifest.cpp`)
+**Verification:** test (the spec field, the generated sign table, the build-directory suffix) and
+manual (the transform on the NPU)
+**Tests:** `tests/test_ternary_hadamard.py`
+
+PrismML's Ternary Bonsai 2 stores every projection after a blockwise Walsh-Hadamard rotation, so
+the engine shall take each projection input through `H(x)/32` per 1024-value block before its
+GEMV. The 6144-wide attention output (DeltaNet and full attention alike) shall be multiplied by the
+model's Â±1 signs first; every other sign is folded into weights by the converter
+(OPEN-CONVERT-PRISM-TERNARY). The t2 decode path does it in the main cores' preps (`dense_prep`,
+`dense_prep_f32`) in integers, straight into the per-128 t2 table the GEMV reads (`wht_int.h`):
+each 1024 block is rounded to int16 at one exponent for the block, `H1024 = H32 âŠ— H32` runs as two
+exact int16 Ã— Â±1 mmul passes with the intermediate rounded back to int16 at one shift for the block,
+and each 128-group is rounded to int16 at its own shift, its sum taken before that rounding. This is
+not bit-exact against an fp32 transform; it shall stay within 2^-10.8 relative RMS of fp64
+`H x / 32` (the fp32 path's bf16 write-back costs ~2^-9.8). The down projection's second K piece on
+the merged t2 image (`dux.py` HPREP, OPEN-DECODE-ONE-CONTEXT-QWEN35) runs the same transform on a
+row-4 prep core, which builds that piece's whole per-128 table for the main cores to copy in. The
+rotated lm head's prep (the merged image's tail, and `designs/lm_head_t2`) runs it too. Only a q4_1
+spec's preps keep wht.h's fp32 transform. The block
+prefill route does it on the host in `Core::gemm_run` (`host::hadamard_tile_x`: the transform and the GEMM's
+activation tiling in one pass, bit-identical to `host::hadamard_rows` followed by `tile_x`). The container's
+`prism_hadamard {block_size, og_signs}` becomes `ModelSpec.hadamard {block, og_signs}`, which is
+absent from `to_dict()` when unset, so no shipped spec hash moves. A container whose
+`prism_hadamard.lm_head` is `"rotated"` adds `"lm_head": "rotated"`: its lm head reads a rotated
+input too, and runs as t2 (OPEN-QUANT-T2). `"unrotated"` or absent adds nothing.
+
+**Acceptance criteria:**
+- A config with `prism_hadamard` derives `hadamard = {"block": 1024, "og_signs": [...]}`. A block
+  other than 1024, a sign vector of the wrong width, or values other than Â±1 are refused by name.
+- A plain 27B config derives no `hadamard`, `quant_hash() == ""`, and an unchanged `to_dict()`;
+  two different sign vectors give two different `quant_hash()` values.
+- `lm_head: "rotated"` derives `hadamard["lm_head"] == "rotated"`, a different `spec_hash()` and the
+  SAME `quant_hash()` (the lx / ax build directories are shared); `"unrotated"` derives the same spec
+  as no key; any other value is refused.
+- The generated `xh_signs.h` has bit `32w + b` set exactly where `og_signs` is -1. A Hadamard
+  spec changes only `dense_prep.cc` and `dense_prep_f32.cc` and adds `xh_signs.h`; a plain spec's
+  TU set is unchanged.
+
+**Verification (manual):** export `OFLM_TERNARY_FORMAT=q4_1` kernels for the converted container
+and run `open_qwen36_cli --ids-file` on "The capital of France is Paris. The three largest planets
+in the solar system, in order, are" (20 tokens), 40 greedy tokens. They must equal PrismML's
+llama.cpp greedy output on the PQ2_0 GGUF.
+**Result 2026-10-03:** all 40 tokens identical (" Jupiter, Saturn, and Uranus. The capital of Italy
+is Rome. ..."). The lx main core fits at 16 016 of 16 384 B with the transform.
+
+**Verification (manual), moving the transform:** a change to WHERE a transform runs (a different
+core, a different split of the blocks) keeps every operation, so the logits must not move by a bit.
+Run `open_qwen36_cli --dump-logits <dir>\s --ids-file short.ids --max-tokens 33` and
+`--dump-logits <dir>\p --ids-file prompt512.ids --gemm-block --max-tokens 33` on the previous kernel
+set and on the new one; every `<prefix>_t<i>.bin` and the prefill's `<prefix>_p511.bin` must be
+byte-identical (68 files), before the token gates.
+**Result 2026-10-05 (round 2, `memfit`; container `Ternary-Bonsai-2-27B-NPU2-lmhead`):** the prep core
+moving piece 1's transform (`open_kernels_m3`) and a split of piece 0's blocks over the main cores
+(`open_kernels_m3b2`, not kept) each gave 68 of 68 logits files byte-identical to `open_kernels_a35`.
+
+**Verification (manual), the integer transform:**
+1. Probe (`designs/fwht_int`): `make_test.py` writes a bf16 and an fp32 activation of 8192 values,
+   each block a different kind of input (gaussian, outliers, all zero, tiny, huge, one-hot, every
+   value at the int16 edge), and the tables `fwht_ref.py` models for the integer and the fp32 path.
+   Build `fwht_int.py` for every `FWHT_KIND` at `FWHT_REPS` 1 and 33 and run `probe.py`: every table
+   must equal the model's bit for bit, and the integer path's error against fp64 `H x / 32` must be
+   within the bound above.
+2. Tokens: 33/33 on short.ids and 129/129 on prompt512.ids with `--gemm-block` (OPEN-DECODE-ONE-CONTEXT-QWEN35
+   step 2), and the logits against the previous kernel set (`--dump-logits`, every file) with the
+   same top-1: the arithmetic changed, so the logits move.
+3. The 40-token check against PrismML's llama.cpp, above.
+**Result 2026-10-06 (`open_kernels_fwht2`, container `Ternary-Bonsai-2-27B-NPU2-lmhead`):** every
+probe table bit-exact against the model, both paths (integer error at the 2026-10-05 probe: 5.3e-5
+bf16 and 6.7e-5 fp32 relative RMS, against 1.7e-3 for the fp32 path). 33/33 and 129/129; logits against `open_kernels_r2`
+Pearson r min 0.99753, top-1 the same in 164/164 files. The 40-token check holds. Main cores at 15024
+of 16384 B. Decode step minimum 155.8 -> 154.4 ms (same-window A/B, 3 rounds). History:
+`plans/archive/bonsai2-round3.md`.
+
+### OPEN-QUANT-T2: ternary projections stream as 2-bit codes
+**Applies to:** openflowlm-next (`open_kernels/designs/gemv_q4/gemv_t2.h`, `recipes/qwen36moe.py`,
+`recipes/qwen35.py`, `recipes/catalogue.py`, `designs/layer_x/xcommon.py`, `gen_kernels.py`,
+`src/open_qwen36/pools.cpp`, `manifest.cpp`, `open_kernels/t2_pack.py`; open-kernels `src/open_qwen36/pools.cpp` `q35_t2` / `t2_chunk`,
+`manifest.cpp` `rb_win`)
+**Verification:** test (recipe geometry, pack plan, packing against PrismML's decode) and manual
+(the kernel and the whole model on the NPU)
+**Tests:** `tests/test_ternary_hadamard.py`, `src/open_qwen36/pools_test.cpp` (`t2_stride_tests`, `t2_head_tests`)
+
+An all-`t2` spec (the default for a rotated-basis ternary container; `OFLM_TERNARY_FORMAT=q4_1`
+keeps q4_1) shall stream its projections as 2-bit chunks. A chunk is 32 rows x 256 K: bf16 scales
+per (row, 128 K) at `[0, 128)`; codes at `[128, 2176)`, byte `(kb, oc, kk, p)` holding rows `8j + p`
+in bits `2j`; 2176 B with no padding. Value is `s*code - s`. The engine shall pack these at load
+from the container's exact q4_1 copy (`t2_perm`: std_perm's band order, at the op's `chunk_bytes`
+stride, 2560 when an older manifest names none) and refuse any chunk that is not exact ternary
+(`q > 2`, `m != -d`, or four 32-blocks of a 128-group with unequal `d`). The GEMV is gemv_q4's
+integer mmul over one masked 2-bit field per product, with the activation table and the float
+epilogue per 128 K. One chunk per w element: two per element made the lx main core's control
+program overflow (LLVM fully unrolled the halved GEMV loops, and a second call per element cost
+1.3 KB of argument setup). The DeltaNet state rides the same w elements, and 2176 B is 4.25 rows
+of S, so a slice is 4 rows read at a 2048 B stride: 32 slices of exactly the head's 128 rows, each
+element carrying 128 B of the next slice that nothing reads, and a 128 B tail on the state buffer
+for the last head's last element. (Until 2026-10-03 the chunk was padded to 2560 B, 5 rows x 26
+slices, so 15% of every layer's weight stream was zeros.) The block prefill GEMMs read the same
+2-bit chunks (OPEN-GEMM-T2): each GEMM weight is its own `from: pack` buffer of the same `t2_perm`
+ops at their 2176 B stride, packed back to back (the route copies every weight into its own buffer
+either way).
+
+**The lm head.** A rotated head (`hadamard.lm_head == "rotated"`, OPEN-CONVERT-PRISM-TERNARY) shall
+run as t2 whatever format the layers stream: `t2_perm` packs `lm_head.weight` in std_perm's 64-row
+band order into UNPADDED 2176 B chunks (the op's `chunk_bytes`; the layer pools keep 2560 when it is
+absent), 337,715,200 B for the 27B -- exactly PrismML's own PQ2_0 bytes. `designs/lm_head_t2` is
+lm_head_q4's dataflow (8 cores, one shim stream each, bands split evenly) over gemv_t2.h's tile,
+with a prep that takes `hn` through `H/32` per 1024 block straight into the per-128 table
+(wht_int.h's integer transform, OPEN-HADAMARD). The s5120 signs are in the final norm's gain, so
+the prep applies no signs. Every other spec
+keeps the q8 head (`lmhead_q8`, `lm_head_q8`).
+
+**Acceptance criteria:**
+- The t2 recipe's Common is `TILE 2176, PER_CALL 1, CALL_BYTES 2176, DN_ROWS 4, DN_SLICES 32,
+  DN_PAD 128`; the state buffer is the conv state, then 128 rows per head, then 128 B. A q4_1 spec
+  of the same model keeps `DN_ROWS 10, DN_PAD 130` and no tail.
+- Every projection op in the pack plan is `t2_perm` with `chunk_bytes 2176`; the engine packs the
+  same 2176 B chunks at that stride, at 2560 for an op without one, and refuses a stride under
+  2176. Every block-route GEMM weight is a contiguous `pack` run of `t2_perm` ops at
+  `chunk_bytes` 2176, `dst` advancing by `nch * 2176` (OPEN-GEMM-T2).
+- t2 on only some projections, or t2 without `hadamard`, is refused by the recipe.
+- PQ2_0 blocks round-trip, decode to `(code - 1) * s` (PrismML `runtime/codec.py`), and pack into
+  t2 and q4_1 pool chunks that both dequantize to the same values.
+- A rotated head's plan is one `t2_perm` op of `vocab/32 * hidden/256` chunks at `chunk_bytes`
+  2176; the lmpool global, `pool_bytes` and the layout's `lmhead_pool_bytes` are that many 2176 B
+  chunks; the `lm` kernel and its build are `lm_head_t2`. At either layer format. An unrotated head
+  keeps `lmhead_q8` / `lm_head_q8`.
+- `t2_perm` at `chunk_bytes` 2176 (`src/open_qwen36/pools_test.cpp`): every chunk decodes to the
+  source codes and bf16 scales its band position names, the chunks equal the 2560 B ones minus
+  their zero pad, nothing is written past `nch * 2176`, and a chunk under 2176 B is refused.
+
+**Verification (manual):**
+- Probe 0a (`designs/gemv_t2`, `probe.py gate`): the production body at its DMA floor and bit-exact
+  against fp64. Result: 0.793 ms against a 0.773 ms floor, 2.2x the q4_1 GEMV on the same weights.
+  Unpadded one-chunk elements (`probe.py gate --fmts t2p1,t2p`, 2026-10-03, quiet box): 0.516 ms
+  against their DMA-only build's 0.519 and four-chunk 8704 B elements' 0.511, bit-exact.
+- The whole model: the same 40-token check as OPEN-HADAMARD with the default (t2) export.
+  **Result 2026-10-03:** identical to Phase 1 and to llama.cpp. The lx main core fits at 15 904 B.
+  With unpadded 2176 B chunks: 33/33 tokens on the 20-token prompt and 129/129 on the 512-token
+  prompt with `--gemm-block`, both identical to the padded build's; lx main cores 14 752 B (the
+  32-slice pass-1 loop unrolls by 4 where the 26-slice one was fully unrolled), ax 10 384 B.
+  Same-window A/B against the padded build (512-token prompt with `--gemm-block`, 128 decode
+  steps, 3 rounds, clean box): decode 292-296 -> 274-275 ms/token (3.40 -> 3.64 tok/s); per-kernel
+  minimum lx 4.01 -> 3.66 ms, ax 4.31 -> 3.99 ms; prefill unchanged (15.5 s).
+- The rotated head, standalone: `designs/lm_head_t2/make_test.py` (random ternary weights at the
+  full 248320 x 5120, fp64 reference of the rotated input as the prep's table holds it), the harness's
+  `run_kernel.exe` on `run.cfg` and on `run_null.cfg` (an `LMHEAD_NULL=1` build: DMA only).
+  **Result 2026-10-03:** PASS, cosine 1.000000000, maxrel 1.2e-5, same argmax; 6.44 ms against a
+  6.39 ms DMA-only floor (52 GB/s) -- the head is at its streaming floor.
+  **Result 2026-10-06 (integer prep, `--n 16384`: the full size needs ~10 GB of host RAM for the
+  test vectors):** PASS, cosine 0.999999998, maxrel 4.0e-5, same argmax.
+- The rotated head, whole model: the re-converted container with its own export, 33/33 on the
+  20-token short prompt and 129/129 on the 512-token prompt with `--gemm-block`, against the q8
+  head's reference tokens. **Result 2026-10-03:** both identical. In one clean A/B window (3
+  rounds, 512-token prompt then 128 steps) the `lm` dispatch went from 26.8-29.1 ms to 7.8 ms and
+  decode from 292-296 to 269-271 ms per token (3.40 -> 3.71 tok/s); prefill is unchanged.
+
+### OPEN-GEMM-T2: a ternary model's prefill GEMM reads 2-bit weights on the bfp16 datapath
+**Applies to:** openflowlm-next (`open_kernels/designs/gemm_q4_prefill/` (`gemm_q4_prefill.py`,
+`gemm_q4_dequant.h`, `gemm_c_tok.cc`, `gemm_bfp_mm.cc`), `open_kernels/designs/bfp_cvt/`,
+`recipes/qwen36moe.py`, `recipes/qwen35.py`, `src/open_qwen36/{core,manifest,block_host}.cpp`)
+**Verification:** test (the recipe's build knobs and weight regions; the host's token-major reads
+and bfp16 activation tiles) and manual (the kernel, the conversion and the whole model on the NPU)
+**Tests:** `tests/test_ternary_hadamard.py`, `src/open_qwen36/block_host_test.cpp`
+
+For an all-`t2` spec the block route's GEMM (`gemm_q4_prefill`) shall:
+- **multiply on the bfp16 datapath** (`GQP_BFP16=1`: mm.cc's
+  `AIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16`, `mac_dims` (8, 8, 8)). aie2p has no single-instruction
+  bf16 mmul; Peano lowers `mmul<4,8,8,bf16>` to ~8.5 bundles each, against 7 bundles for four bfp16
+  8x8x8 mmuls including both operands' conversion. The ternary weights are exact in bfp16 (one scale
+  per 128 k, so each 8-k block has one exponent); the activations take one shared exponent per 8 k
+  values (about 7 bits each). This changes the numerics by design.
+- **read the 2-bit pool chunks** (`GQP_WFMT=t2`, `GQP_T2_STRIDE` = the pool's `chunk_bytes`): a band
+  is two consecutive chunks, 4352 B at the 2176 B stride (at the older padded 2560 B stride the
+  tap skips the padding). One 8-bit transpose turns a [8 k][8 rows] code group into
+  [8 rows][8 k], after which each 2-bit field is a whole (8 x 8) A block, `(code - 1) * s`.
+- **take 128 k per matmul call** (`GQP_KT=128`), which halves how often the 64 x 32 fp32 C tile
+  makes its round trip through L1; the host tiles the activation in 128-k tiles to match
+  (`gemm_block.x_tile_k`, `host::tile_x` / `hadamard_tile_x`'s `tk`), and
+- **write y token-major** (`GQP_YT=1`, `gemm_block.y_tn`): each core accumulates privately and
+  reorders its finished tile once per row-block group, so y is [T, N] and the host reads it where it
+  lands -- the DeltaNet and attention stages take the projection's parts at y's row stride
+  (`DeltaGeom::qkv_ld` / `z_ld`, `AttnGeom::q_ld` ...) -- instead of transposing [N, T], and
+- **take both matmul operands as bfp16 blocks** (`GQP_XBFP=1`, `gemm_block.x_bfp`): the host writes
+  the activation tiles as bfp16ebs8 block vectors, 9 B per 8 values instead of 16
+  (`host::hadamard_tile_x_bfp` / `hadamard_tile_swiglu_bfp`), the dequant writes the weight's A
+  blocks as bfp16ebs8, and `gemm_bfp_mm.cc` runs `mac_8x8_8x8T` on them with no conversion in the k
+  loop (5 bundles per four macs against the bf16 path's 7). The host's conversion is the core's own:
+  each value is first rounded to bf16 as the bf16 tiles round it, then a block of 8 k of one token
+  keeps the largest biased exponent E, each value's int8 mantissa is its 8-bit significand shifted
+  right by E - e + 1 and rounded to nearest even, and a block with a value outside [-128, 127] takes
+  E + 1 and is rounded again. That is what `to_v64bfp16ebs8` does under `conv_even`, so y is the bf16
+  path's to the bit. B is stored pair-interleaved ([block pair][k block][block % 2]) and read through
+  a FIFO stream, and
+- **build the weight's bfp16 blocks with integer operations** (`GQP_IDQ=1`): a call is one 128-k scale
+  group, so a row has one scale s and each weight is -s, 0 or +s. Per row the dequant takes the
+  exponent byte and int8 mantissa m that the conversion above gives s (its significand shifted right
+  by one, rounded to nearest even; a significand of 255 rounds to 128 and becomes 64 at exponent + 1),
+  and each block's mantissas are (code - 1) x m, an exact int8 multiply. It writes them as planes --
+  one 64-byte mantissa vector per (8 x 8) block, then one exponent byte per row -- with plain stores,
+  and the matmul loads each A block's mantissas and joins the row block's exponent words, so neither
+  side converts and neither goes through a FIFO store. The bytes differ from the conversion's only where they hold
+  the same numbers (a block row of all-zero weights keeps its exponent; a significand-255 row with no
+  +s in the block stores -64 at exponent + 1, not -128 at exponent), and the mac multiplies the
+  mantissas exactly, so y is unchanged to the bit.
+Every other spec builds the GEMM exactly as before, with the same env and the same build directories
+(checked 2026-10-03: a q4_1 n4096 k2560 build from the edited design and one from the previous source,
+same toolchain, have byte-identical insts.bin and xclbins that differ only in the build stamps).
+
+**Acceptance criteria:**
+- A t2 spec's GEMM builds carry `GQP_BFP16=1, GQP_WFMT=t2, GQP_KT=128, GQP_YT=1, GQP_T2_STRIDE=2176,
+  GQP_XBFP=1, GQP_IDQ=1` and `_t2kyxi` build directories, its `gemm_block`s carry `y_tn: true`, `x_tile_k: 128`
+  and `x_bfp: true`, and its `gemm_x_k{K}` globals hold K x T x 9 / 8 bytes. A q4_1 spec's GEMM
+  builds carry exactly `GQP_N, GQP_K, GQP_T`, with no `y_tn` and the default 64-k tiles.
+- With `QWEN35_GGUF_FLASH=1` (and `QWEN35_GGUF_FLASH_MAX_CTX`), a PrismML t2 set's GGUF view also carries
+  `attn_fa` (`attn_fa256`, every tier to the max) next to `attn_block`, so a window past 4,096 rows stays
+  on the NPU; `QWEN35_PRISM_BLOCK=0` still drops the route (`tests/test_verify_image.py`).
+- A t2 route's GEMM weights are `from: pack` runs of `t2_perm` ops at their `chunk_bytes` stride
+  (the engine accepts `t2_perm` in a packed weight, one op kind per weight, and sizes it by that
+  stride).
+- `split_rows` on y [T, N] gives what `transpose_parts` gives on the same y as [N, T]; `tile_x`
+  and `hadamard_tile_x` at `tk` 128 give the 128-k tiled layout, bit for bit.
+- `deltanet_block`, `attention_block` and `attention_prep` reading their inputs at a token-major y's
+  row stride give the packed calls' outputs bit for bit.
+- `hadamard_tile_x_bfp` / `hadamard_tile_swiglu_bfp` write, for every block, the conversion above
+  of exactly the bf16 values `hadamard_tile_x` / `hadamard_tile_swiglu` write, in the
+  pair-interleaved block order.
+
+**Verification (manual):**
+- The kernel probe (`designs/gemm_q4_prefill/probe.py n4096_k5120 ... --data tern`, interleaved
+  rounds, ternary weights, fp64 reference).
+  **Result 2026-10-03** (n4096 k5120 T256, min of 4 interleaved rounds): native bf16 4.970 ms
+  (2.16 TFLOPS); bfp16 on q4_1 weights 1.891 (2.63x); bfp16 reading the 2-bit pool 1.515 (3.28x);
+  plus 128-k calls 1.339 (3.71x, 8.0 TFLOPS); plus token-major y 1.418 (3.50x). All four give the
+  same output: rel_fro 7.8e-3 against fp64, from the activation rounding (the native build: 4.5e-7).
+  With 2-bit weights the streams alone take 1.136 ms, and the dequant alone or the matmul alone
+  each sit at that floor.
+- The conversion (`designs/bfp_cvt`: the core converts 65,536 bf16 values with
+  `accum<accfloat, 64>` + `to_v64bfp16ebs8` under `conv_even` and dumps the bytes; `check.py bytes`
+  compares them with `bfp16_host.py`) and the GEMM against it (`gemm_q4_prefill/bfp_probe.py`: an
+  identity t2 weight, so the production GEMM's y is the converted activation;
+  `xbfp_probe.py`: the GQP_XBFP build against the production build on the same weights and
+  activations). **Result 2026-10-04:** every block vector byte-identical to the host model (the
+  overflow re-round included); the production GEMM's 1,310,720 identity outputs equal the host
+  model's values; the XBFP build's y equals the production build's on n5120 k6144, all 1,310,720
+  values, at 1.81 against 2.07 ms a dispatch (npu lock, 3 interleaved rounds).
+  **Result 2026-10-05 (GQP_IDQ, `xbfp_probe.py` variants `xbfp` / `idq`, data `rand` and `adv`):**
+  the integer-dequant build's y equals the production XBFP build's on all 1,310,720 values, both on
+  random ternary weights and on weights built to hit the byte-level special cases (30 % of scales
+  with significand 255, negative and zero scales, all-zero and no-+1 block rows); 1.799 -> 1.478 ms a
+  dispatch (timing lock, 4 interleaved rounds). The whole model (`open_kernels_intdq` against
+  `open_kernels_r2`): 129/129 and 33/33, all 130 logits dumps of the 512-token run byte-identical,
+  512-token prefill 4.83-4.86 -> 4.27-4.51 s, decode unchanged. History: `plans/archive/bonsai2-round3.md`.
+- The whole model: `open_qwen36_cli --gemm-block` on `prompt512.ids`, 129 greedy tokens, against
+  the native-bf16 route's tokens, and an interleaved A/B of the prefill time.
+  **Result 2026-10-03:** 129/129 tokens with the bfp16 GEMM on q4_1 weights and with the full t2 form,
+  33/33 on `short.ids`. Interleaved A/B under the timing lock, 512-token prefill: the Phase 2 set
+  15.05-15.30 s; bfp16 on q4_1 8.39-9.02 s; the full t2 form 7.19-7.72 s (its GEMM stage 11.66 ->
+  4.35 s). In the merged set (lmhead + unpad + stream, `open_kernels_full` against `open_kernels_all`,
+  3 rounds): 15.12-15.19 -> 6.68-6.79 s (75 tok/s), decode unchanged at 176 ms/token, and the
+  process's peak commit 30.76 -> 22.60 GiB (the GEMM weight copies at 2 bits instead of q4_1).
+  **Result 2026-10-04 (the bfp16 operands, GQP_XBFP):** 129/129 and 33/33, and the prefill's final
+  logits byte-identical to the bf16-activation set's. Interleaved A/B under the timing lock, 3
+  rounds, against the same engine on the bf16-activation set: 5.38-5.43 -> 5.02-5.06 s for 512
+  tokens, the GEMM stage 3.78-3.86 -> 3.39-3.44 s, the host's transform-and-tile stage 434-440 ->
+  493-503 ms; decode unchanged at 177 ms/token.
+
+### OPEN-CONVERT-PRISM-TERNARY: the engine reads PrismML's ternary GGUF
+**Applies to:** open-kernels (`src/gguf/gguf_file.cpp` `prism_setup` / `embed_row`, `src/open_qwen36/pools.cpp`
+`q35_t2`, `open_kernels/recipes/load.py` `prism_gguf_config`, `recipes/qwen35.py` `gguf_view`); historically
+openflowlm-next (`utilities/q4nx-build/q4nx/prism.py`, `models/qwen35.py`, `safetensors_stream.py`)
+**Verification:** test (PQ2_0 to t2 chunks, the sign folds and the un-rotated embedding) and manual (greedy
+tokens against PrismML llama.cpp on the same GGUF)
+**Tests:** `src/open_qwen36/gguf_pack_test.cpp` (`q35_t2 PQ2_0 ...`, `PrismML sign folds ...`); historically
+`tests/test_ternary_hadamard.py` in openflowlm-next
+
+**Since 2026-12-06 q4nx is retired for this family.** A model directory holding PrismML's `model.gguf`
+(`qwen35`, `prism.hadamard.*`, PQ2_0 projections) and no `model.q4nx` loads the GGUF directly:
+- The recipe reads the GGUF header (`prism_gguf_config`) and derives `prism_hadamard` itself: the
+  attention-output-width signs become `og_signs`, `lm_head` is `"rotated"`, the embedding `"unrotated"`.
+- `GgufFile::prism_setup()` applies the rules below at read time: the hidden signs scale
+  `attn_norm` / `post_attention_norm` / `output_norm` and alpha / beta's columns, the ffn signs flip
+  `ffn_up`'s rows (code to 2 - code), and the PQ2_0 embedding row comes back as s_hidden * H(row) / 32
+  per 1024 block.
+- The GGUF view packs every projection and the head with `q35_t2`: the exact q4_1 chunk of the codes
+  (`q = code`, `d = s`, `m = -s`), then its 2176 B t2 chunk (OPEN-QUANT-T2). A non-ternary chunk is refused.
+- `ssm_out`'s columns keep their grouped value-head order (`gdn_v_grouped`).
+- The view keeps the t2 block route (OPEN-GEMM-T2): each GEMM weight is a `pack` buffer of `q35_t2` ops, and
+  `Core::gemm_run` takes the Hadamard transform and the signs from `GgufFile` (`prism_block`,
+  `prism_og_signs`). `QWEN35_PRISM_BLOCK=0` at export drops `gemm_block` (step prefill only). In this repo
+  the host copies the token-major y's parts out (`host::split_rows`) instead of reading them at y's row
+  stride, and a linear layer's state buffer may run past S (the t2 DeltaNet's DMA tail).
+
+The rules, as the retired q4nx-build wrote them into its container (a `qwen35` GGUF carrying
+`prism.hadamard.*` metadata and PQ2_0 (type 142) tensors into an exact-ternary q4_1 container):
+- **Projections:** each one is written as q4_1 with `q = code`, `d = s`, `m = -s` (ssm_out
+  included, at q4_1 rather than q8).
+- **Sign folds:** the 5120-wide signs fold into `attn_norm` / `post_attention_norm` / `output_norm`
+  and the alpha/beta columns; the 17408-wide signs fold into `ffn_up`'s rows. `output_norm` feeds only
+  the lm head, so its fold is exact the same way.
+- **Embedding:** un-rotated to bf16.
+- **Head:** PrismML's `output.weight` is its own PQ2_0 tensor (untied, rotated, ternary). It is
+  written like a projection, as exact q4_1 in the rotated basis, in 8192-row bands so it never sits
+  in memory whole; `prism_hadamard.lm_head` says `"rotated"`. (Before 2026-10-03 the converter
+  un-rotated it to q8: the one lossy step, cosine 0.99998, and 4x the bytes.)
+- **Value-head order:** `ssm_out`'s grouped value-head columns are left unpermuted, as
+  `gdn_v_grouped` says.
+- **Config:** config.json gains `prism_hadamard {block_size, og_signs, folded, lm_head, embedding}`.
+
+**Acceptance criteria:**
+- The head's bands, concatenated, are `q = code`, `d = s` per 32-block (fp16 exact), `m = -d`, and
+  read back `(code - 1) * s` exactly; a band is whole 32-row blocks and the last one may be short.
+- `output_norm.weight` comes out as the gain times s_hidden; `config_entry()` says `lm_head:
+  "rotated"` and lists `output_norm` as folded.
+
+The save streams tensor by tensor (peak ~3.6 GiB).
+**Result 2026-10-03, rotated head:** 18.63 GB container in 409 s (the q8 head's un-rotation and
+quantization had made it 47 min). Against the q8-head container, every tensor is byte-identical
+except `lm_head.weight` (q4_1 now; its codes, bf16 scales and `m = -d` equal the GGUF's PQ2_0
+decode in all 248,320 rows) and `model.norm.weight` (bf16 of the gain times s_hidden).
+**Result 2026-10-03, q8 head (superseded):** 19.18 GB container. 1232 structural checks over all 64 layers are
+bit-exact. Every projection matches the reference math exactly at bf16 scale precision. The lm head
+gives cosine 0.99998 with argmax and top-10 identical. The remaining gap to PrismML's fp16 path is
+the bf16 scale storage (~0.2%).
+
 ### OPEN-PACK-CHUNK-FUSE: two half-width chunks make one pool chunk
 **Applies to:** openflowlm-next (`open_kernels/recipes/pack.py`, `src/open_qwen36/pools.cpp`)
 **Test category:** unit (`tests/test_chunk_fuse.py`, `src/open_qwen36/pools_test.cpp`)
@@ -1141,8 +1542,8 @@ coherently.
 **Procedure:**
 1. `python -m recipes.manifest --model-dir ~/.oflm/models/Qwen3.6-35B-A3B-NPU2 --out src/xclbins/Qwen3.6-35B-A3B-NPU2/open_kernels/manifest.json` (or a full `export_qwen36_kernels.py` run).
 2. `src\open_qwen36\out\open_qwen36_cli.exe --model <model dir> --kernels src/xclbins/Qwen3.6-35B-A3B-NPU2/open_kernels --ids 248045 --max-tokens 3 --layers 8 --dump-logits <dir>/y --twice`
-3. Correlate `y_t{0,1,2}.bin` with `open_kernels/model/out8t3/ref_logits{,_t1,_t2}.bin` over the first 248070 ids: corr ≥ 0.9999, same argmax; the second request reproduces the first.
-4. `python src/open_qwen36/chat.py "Explain what an NPU is in two sentences."` → a coherent two-sentence answer ending in `<|im_end|>`.
+3. Correlate `y_t{0,1,2}.bin` with `open_kernels/model/out8t3/ref_logits{,_t1,_t2}.bin` over the first 248070 ids: corr â‰¥ 0.9999, same argmax; the second request reproduces the first.
+4. `python src/open_qwen36/chat.py "Explain what an NPU is in two sentences."` â†’ a coherent two-sentence answer ending in `<|im_end|>`.
 
 **Result 2026-09-05:** corr 0.999998 / 0.999996 / 0.999991, argmax and top-5 identical at every position, request 2 reproduced request 1 (8 layers, 35 ms/step). Full model: see the plan's "Phase A result".
 
@@ -1178,6 +1579,523 @@ correlation -- three orders of magnitude more than the kernels' own 1e-5 -- and 
 change generated text. That is the evidence for a main-core q8 GEMV. Log:
 `.claude/plans/q-hw-results.md`.
 
+### OPEN-FAMILY-QWEN36MOE-GGUF: the 35B-A3B geometry runs straight from a llama.cpp GGUF
+**Applies to:** `open_kernels/recipes/qwen36moe.py` (`gguf_view`), the runtime companion
+`open_kernels/upstream-patches/qwen35moe-gguf-runtime.patch`
+**Test category:** unit (`specs/open-engine/tests/test_qwen36moe_gguf.py`) + manual (NPU and model)
+
+A `qwen35moe` GGUF (Ornith 1.5 35B-A3B, Nex N2.5 mini, KAT Coder V2.5 Dev: the reference 35B's
+`spec_hash sha256:32e980528551`) shall load through the manifest's `gguf` section. That section
+is the q4_1 manifest, with the same kernels, programs, layouts and block prefill route. Every
+pack op is translated in place to a `q35_*` op that writes the q4nx op's bytes in the q4_1
+chunk law. Q4_0 / Q4_1 / Q4_K blocks keep their codes, with the scale pair rounded to bf16 by
+RNE, which is the value the f32-scale kernels use on the core. Q8_0 / Q5_0 / Q6_K blocks are
+requantized: to q4_1 for projections, to `lm_head_q8` for the head. The ops undo the
+converter's per-head `[q | gate]` interleave and its tiled linear-attention value heads
+(OPEN-CONVERT-QWEN35-VHEADS's rule). They also transpose alpha, beta, the router and conv1d.
+No q4nx file is written and no weight is held in f32 on the device. A spec with a t2 role, or a
+rotated one, gets no view; q8 roles follow OPEN-GGUF-Q8-ROLES-QWEN36MOE and OPEN-SHARED-HOST-Q8.
+
+**Acceptance criteria:**
+- The view's op order, `dst`, `nch` and `in_dim` equal the q4_1 plan's. The block route's
+  weight indices name `q35_mat` ops. The untile map inverts llama.cpp's `_reorder_v_heads`.
+- `q35_pack_dump` plus `open_kernels/model/qwen35moe_gguf_check.py` (gguf-py dequantization,
+  inverse band laws): exact types within 4e-3 relative L2 (Q4_1 within 1e-2, from the bf16
+  min); norms, A, dt, conv, alpha, beta and router bit-equal to their bf16 / f32 values.
+- Full model on the NPU, against llama.cpp on the same GGUF and on the NPU-weights control
+  (`open_kernels/model/qwen35moe_gguf_npulike.py`, requantized tensors replaced by the values
+  the pool holds).
+
+**Result 2026-10-31 (KAT-Coder-V2.5-Dev Q4_0, bartowski, sha256 `aa7d33c9...`; Strix Halo):**
+The pack check on layers 0, 3, 5 and 7 and the head reports ALL OK. Exact tensors are within
+1.6-1.7e-3 relative L2 (Q4_1 down 5-7e-3). Requantized tensors are 8.1-8.6e-2 (Q8_0 / Q5_0 /
+Q6_K to q4_1) and 5.6e-3 (Q6_K head to q8). A 32-token chat prompt with 64 greedy tokens
+matches llama.cpp (CPU) for the first 40 tokens and the NPU-weights control for all 64, on
+both the sequential and the block route. A 491-token prompt crosses the 256-row block; its
+partial KL is over llama.cpp's top 20:
+
+| pair | argmax agree | KL median | KL mean | KL p95 |
+| --- | --- | --- | --- | --- |
+| NPU block route vs llama.cpp | 430/491 | 1.9e-2 | 4.3e-2 | 1.4e-1 |
+| control vs llama.cpp (requantization alone) | 431/491 | 1.7e-2 | 3.9e-2 | 1.4e-1 |
+| NPU block route vs control (NPU arithmetic) | 469/491 | 2.1e-3 | 9.8e-3 | 4.2e-2 |
+| NPU sequential vs control | 470/491 | 2.2e-3 | 8.8e-3 | 4.6e-2 |
+
+Positions 240-271 have median 1.8e-3 and 32/32 argmax against the control. The second
+block's median equals the first block's. Requantizing the GGUF's Q8_0 / Q5_0 / Q6_K tensors
+accounts for nearly all of the gap to llama.cpp. A per-role q8 view would keep them, and
+remains open. `phlegm run` and `phlegm serve` answer correctly, including a streamed
+response. Qwen's `<think>` text goes to `reasoning_content` (SERVER-REASONING in
+`specs/server/spec.md`; checked live on KAT Q4K 2026-11-01). The development
+timing is 4.6 s for the 491-token block prefill, 30.7 s sequential, and 84-86 ms per decode
+token (npu and cpu held; `dibs --measure` was blocked by a GPU lease; not a benchmark).
+Evidence: `.plans/qwen35moe-gguf.md`.
+
+**Result 2026-10-31 (KAT-Coder-V2.5-Dev, our own all-Q4_0 GGUF, sha256 `c1dfbb9a...`):** We built it
+from the BF16 safetensors with llama.cpp build 12015, using `llama quantize --pure
+--output-tensor-type q8_0 --tensor-type ssm_alpha=bf16 --tensor-type ssm_beta=bf16 ... Q4_0`
+and no imatrix. Nothing is requantized at pack time. Every Q4_0 tensor packs bit-exactly
+(relative L2 0): from a BF16 source, Q4_0's scale (block max / -8) is already a bf16 value. The
+Q8_0 head is within 1.7e-3. A pure Q4_1 build packs at about 4e-3, from the bf16 rounding of the
+scale and min. On the 491-token prompt the NPU agrees with llama.cpp on this same file at
+461/491 argmax (block route; median KL 2.1e-3) and 462/491 (sequential; 2.7e-3). On the
+32-token prompt the 64 greedy tokens all match. The window over positions 240-271 is 30/32
+and 31/32. Against BF16, llama.cpp on this file agrees 404/491 (median KL 5.5e-2). Bartowski's
+imatrix Q4_0 mix agrees 427/491 (2.2e-2), so the exact fit costs quantization quality.
+The same recipe with our own imatrix (`--imatrix`, 802 chunks of calibration_datav5, sha256
+`3ea5ab3f...`) packs at 1.6-1.7e-3. llama.cpp on that file agrees with BF16 at 411/491
+(4.3e-2), and the NPU agrees with llama.cpp on it at 456/491 and 457/491. Imatrix Q4_K keeps
+its codes too, but packs at 5-7e-3, so it falls outside the 4e-3 exact bound. The NPU on it
+agrees with BF16 at 428/491, with median KL 1.8e-2. Evidence: `.plans/qwen35moe-gguf.md`.
+
+**Packing bound (2026-10-31, user-approved; `qwen35moe_gguf_check.py` `EXACT_LIMIT`):** the
+bound is relative L2 per source type.
+- Q4_0 and a Q8_0 head: 2.5e-3 (measured 1.6-1.7e-3).
+- Q4_1: 1e-2.
+- Q4_K: 7e-3. The q35 ops keep Q4_K's codes and only round its d·sc and dmin·mn scale pairs to
+  bf16 (measured 5.0-6.7e-3). Its measured cost on KAT is 452/491 (block) and 458/491
+  (sequential) argmax against llama.cpp on the same file, against 456/457 for imatrix Q4_0.
+
+A requantized tensor (a Q8_0 / Q5_0 / Q6_K pool, or a head other than Q8_0) fails the check
+unless `--allow-requant` is given. Imatrix Q4_K `--pure` with a Q8_0 head is the standard
+recipe for this family.
+
+**Result 2026-10-31 (Ornith 1.5 35B-A3B and Nex N2.5 mini, own all-Q4_0 GGUFs):** No published
+Ornith GGUF packs exactly. ornith-ai's Q4_K_M and bartowski's Q4_0 both mix Q6_K / Q8_0 / Q5_0
+types. So both models were built like KAT's: from the BF16 safetensors (ornith-ai/Ornith-1.5-35B-A3B
+@ `10fbf86f`, nex-agi/Nex-N2.5-mini @ `87420286`), with the same convert and `quantize --pure`
+commands. The sha256 values are `bf9255db...` (Ornith) and `8439836e...` (Nex).
+- Ornith's GGUF keeps its MTP layer as blk.40. llama.cpp ignores it ("unused tensor"), and the view
+  never names it: config.json gives 40 layers.
+- Nex has no MTP weights, so it converts with `--no-mtp`. Its transformers-5
+  `tokenizer_class` was mapped to `Qwen2Tokenizer` for the converter only.
+- Ornith derives KAT's spec. Nex differs only in `real_vocab` (248077), which is
+  kernel-independent. Both run on KAT's kernel files unchanged; Nex has a regenerated manifest.
+- The pack check on layers 0, 3, 5, 7, 38 and 39 is rel L2 0 for every Q4_0 tensor, and the head
+  is 1.65e-3.
+
+The 491-token prompt, against llama.cpp CPU on the same file:
+
+| pair | argmax agree | KL median | KL mean | KL p95 |
+| --- | --- | --- | --- | --- |
+| Ornith NPU block route | 413/491 | 1.3e-3 | 1.8e-2 | 9.4e-2 |
+| Ornith NPU sequential | 407/491 | 1.4e-3 | 2.0e-2 | 1.0e-1 |
+| Ornith llama.cpp CPU vs Vulkan (control) | 411/491 | 1.3e-3 | 1.0e-2 | 8.4e-2 |
+| Nex NPU block route | 451/491 | 5.7e-3 | 2.6e-2 | 8.2e-2 |
+| Nex NPU sequential | 444/491 | 4.3e-3 | 1.9e-2 | 6.8e-2 |
+| Nex llama.cpp CPU vs Vulkan (control) | 450/491 | 4.5e-3 | 2.0e-2 | 6.5e-2 |
+| KAT llama.cpp CPU vs Vulkan (control) | 469/491 | 1.2e-3 | 9.7e-3 | 4.6e-2 |
+
+- The NPU sits at the level of two llama.cpp backends on each model. Ornith's argmax agreement is
+  low for any pair, because it has many near ties on this prompt.
+- Ornith's NPU tail is heavier than its control's (mean 1.8e-2 against 1.0e-2, max 1.56 against
+  0.62). That is open.
+- On the 32-token prompt Nex matches llama.cpp for all 64 greedy tokens on both routes. Ornith
+  differs at token 0, a near tie (−0.65 / −0.74) that llama.cpp Vulkan resolves the NPU's way.
+- `phlegm run` and `serve` (streamed and not) answer correctly for both.
+- Development timing equals KAT's paired control in the same window. No BF16 comparison was made
+  for these two. Evidence: `.plans/qwen35moe-gguf.md`.
+- Since the 2026-11-08 moe_batch rounding-mode fix (OPEN-MOE-BATCH, which has the re-gate of all eight
+  folders) Nex Q4pure's block route departs from llama.cpp CPU at short token 22, a near tie (CPU -1.03 /
+  -1.14, the NPU -1.049 / -1.051), and matches llama.cpp Vulkan for all 64.
+
+#### Production bar (AGENTS.md, OFLM #240): qwen3.6-moe:35b-a3b
+
+Audited 2026-11-24 on the in-tree engine (`src/open_qwen36`, the phlegm runtime). Source: Unsloth's
+`unsloth/Qwen3.6-35B-A3B-MTP-GGUF` `UD-Q4_K_S` (revision `5bc3e238`), run directly as `model.gguf`. Kernel set
+`kernels-q8s` (Q8_0 projections at q8, OPEN-GGUF-Q8-ROLES-QWEN36MOE; shared expert on the host, OPEN-SHARED-HOST-Q8).
+Machine: HX PRO 370 (Strix Point), NPU performance mode, Windows 11, NPU driver 32.0.20102.3930, mlir-aie 1.4.2.
+Development runs, not a release benchmark. Plan: [qwen36moe-production-bar.md](plans/qwen36moe-production-bar.md).
+Updated 2026-11-26 on a second machine: Ryzen AI MAX+ 395 (Strix Halo), Linux 7.2.15-1-omarchy, amdxdna in-tree, NPU
+firmware 1.1.2.65, XRT 2.27.0, kernel set `kernels-fa262k` (the same recipe plus `attn_fa256` and the verify
+images), NPU power mode Default (setting it needs root there), on a box shared with other sessions' work.
+
+| Bar item | State | Evidence |
+|---|---|---|
+| Block prefill | Done. The layer-major block route (T = 256) is the default in the CLI, `phlegm run` and `serve` | speed table |
+| Near optimal | Done (2026-11-26). Decode streams 2.9 GB a step: floor about 56 ms at 52 GB/s; measured 73.0 ms a step (13.7 tok/s), dispatch minima 68.5 ms, after OPEN-DECODE-ONE-CONTEXT-Q8 (the 20 lx / ax context switches a step gone: 94.0 -> 78.9 ms) and OPEN-DECODE-STREAM-UX's knobs (-> 73.5 ms), bit-identical. Prefill 2.99 ms a token at 8k (334 tok/s) after `attn_fa256`, OPEN-MOE-PIPE, OPEN-DN-FUSED and OPEN-MOE-DQBUF (the experts at 16 tokens a visit: 1.17x). What is left is spread over the streams' rates (38-43 GB/s against 52) and named under "What is left". 2026-11-27: OPEN-DECODE-STREAM-UG and OPEN-LMHEAD-Q6 exported, 71.3 ms a step (1.27x the floor), tokens unchanged by the first and KL unchanged by the second | measure units, "What is left" |
+| Real context | Done. Needles pass at 4k, 8k (x3), 32k (10/50/90 %), 131,072 (50 %) and 262,000 (50 %), on `attn_block` (2026-11-25) and again on `attn_fa256` (2026-11-26): 262,000-token prefill 2,457 s against 14,706 s. Through `phlegm serve` on Strix Halo (MTP on, `--max-ctx 263168`, a 262,005-token chat prompt): PASS, 2,163 s end to end | speed table, [qwen36moe-attn-fa256.md](plans/qwen36moe-attn-fa256.md) |
+| All on the NPU | Done with named host stages (tables below): in prefill the DeltaNet conv and delta rule (0.77 ms a token at 4k), the layer tails and routers, the MoE gather / scatter (now under the NPU's passes); in decode the router read and the q8 shared expert (overlapped); the vision tower (3.7-4.0 s for 3,200 patches) | host stages, "What is left" |
+| Drafter | Done: the MTP head (`blk.40`) drafts one token and a two-row verify pass checks it (OPEN-VERIFY-ROWS-QWEN36MOE, OPEN-SPEC-MTP-QWEN36MOE), on one context since 2026-11-26 (`vux`, verify 142.5 -> 121.8 ms); output byte-identical to `off`, also after an image. Strix Point (split decode): `phlegm serve --speculative mtp` 1.24-1.40x. Strix Halo with one-context decode (plain 73 ms): 1.05x on code, and phlegm's cost-aware policy (SERVER-SPEC-COST) falls back to plain steps where drafting does not pay (prose 0.97x). Prompt lookup runs on the same pass (1.06x / 0.98x). The verify pass costs 1.67 plain steps: glue, DeltaNet and post run once a row, and two rows stream twice the experts | plan phase 5, OPEN-DECODE-ONE-CONTEXT-Q8 |
+| `phlegm run` / `serve` | Done: plain, streamed, reasoning on and off, a tool-call round trip, images (`phlegm run --image`, `serve` image parts), MTP speculation, needles through `serve` at 32,768 (PASS, 189 s) and 262,005 tokens (PASS, 2,163 s) | plan log, OPEN-VISION-BLOCK |
+| Quantized | Done. Unsloth UD-Q4_K_S: Q4_K experts keep their codes, Q8_0 projections and the shared expert stay q8; the 3 Q6_K `ffn_down_exps` go to q4_1; the Q6_K head ran as `lm_head_q8` until 2026-11-27 and now streams its own Q6_K codes (OPEN-LMHEAD-Q6: KL 0.02402 against the q8 head's 0.02408). Sequential gate KL 0.0230 (median 0.0084, same top 93.0 %) against the 0.019 llama.cpp backend spread. Strix Halo, 2026-11-26 (another text, OPEN-DN-FUSED): block-route KL 0.0241 against llama.cpp Vulkan and 0.0278 against llama.cpp CPU, inside llama.cpp's own CPU-vs-Vulkan 0.0269 | OPEN-SHARED-HOST-Q8, OPEN-DN-FUSED |
+| Benchmarks | Done for the kernel side: `phlegm bench --development` on Strix Point (a measure unit) and on Strix Halo (Linux, Default power mode, a shared box), 512 to 4k (below; latest 2026-11-27, the shipped set: prefill 223 / 277 / 313 / 332, decode 13.5 / 13.1 / 12.5 / 11.4 tok/s), with CLI runs to 262k; the docs page and README row are OFLM's | bench tables |
+| Features | Reasoning, tool calling, the MTP head (drafter row) and vision pass. Vision: the mmproj tower on the host CPU (named below), image prompts on the block route at M-RoPE positions, `phlegm serve` image parts, answers equal to llama.cpp's on the test image (OPEN-VISION-BLOCK, SERVER-IMAGE-INPUT). Left out: video input (phlegm takes no video) | this table |
+
+**Closed 2026-11-28: the bar is met.** Every row above is measured. Two rows pass on their evidence but are the
+weakest, and are the next work on this model, not bar gaps:
+
+1. Drafter: MTP's one-token drafts are taken about 90 % of the time, but the two-row verify pass costs 1.67 plain
+   steps, so on Strix Halo's one-context decode MTP nets 1.05x on code and phlegm falls back to plain steps on prose.
+   A verify pass of three or four rows near the price of two would lift MTP and any other drafter (MemDraft too,
+   with a Qwen3.6-trained table).
+2. Long context is not re-profiled on the shipped set: the 131k / 262k rows of the speed table are Strix Point runs
+   from before one-context decode and `attn_fa256`, and at 131k the host stages (DeltaNet conv and delta rule, the
+   layer tails, routers) took 1,066 s of prefill against the NPU's 910 s. The near-optimal audit covers short-context
+   decode.
+
+Caveats on the evidence: the Strix Halo numbers are NPU power mode Default on a shared box; `phlegm bench` stops at
+4k and longer contexts are CLI and `phlegm serve` needle runs; the lost routed dispatch (below) is recovered, not
+gone.
+
+Reliability: about one routed MoE dispatch in 30,000 to 300,000 is lost by the driver or firmware (OPEN-ROUTE-ALT).
+The engine runs the layer again on a new hardware context (OPEN-ROUTE-REDO); 8 real losses in one gate run were
+recovered with bit-identical logits.
+
+**Speed (development; CLI unless marked).**
+
+| context | prefill | decode step |
+|---|---|---|
+| 1 | | 107-109 ms (9.2-9.3 tok/s) |
+| 4,096 | 23.1-24.2 s (169-177 tok/s) | 123.6 ms (8.1 tok/s) |
+| 8,192 | 44.8-49.4 s (166-183 tok/s) | 138-145 ms (6.9-7.2 tok/s) |
+| 32,768 | 286 s (115 tok/s) | about 240 ms (4.2 tok/s) |
+| 131,072 | 2,328 s (56 tok/s; NPU GEMMs and block attention 910 s, host 1,066 s) | 607-645 ms (1.55 tok/s) |
+| 262,000 | 14,706 s (17.8 tok/s; NPU GEMMs and block attention 9,943 s, host 3,974 s) | 1,120-1,189 ms (0.84 tok/s) |
+
+`phlegm bench --development` (128 output tokens, 2026-11-24 20:45, one `dibs run --measure` unit: CLEAN before,
+NOISY after because another session's `llama-bench.exe` started at the end; `bench/phlegm_bench_measure.json`):
+
+| input tokens | prefill tok/s | decode tok/s | first token ms |
+|---|---|---|---|
+| 512 | 156.3 | 9.10 | 3,276 |
+| 1,024 | 179.6 | 8.91 | 5,703 |
+| 2,048 | 188.1 | 8.58 | 10,886 |
+| 4,096 | 188.5 | 8.08 | 21,734 |
+
+An earlier run beside another session's builds (19:31) read 90-129 tok/s prefill and 6.3-7.2 tok/s decode; it is
+not used.
+
+`phlegm bench --development` on the Strix Halo box (Ryzen AI MAX+ 395, Linux 7.2.15-1-omarchy, amdxdna in-tree, NPU
+firmware 1.1.2.65, XRT 2.27.0, `kernels-fa262k`, 128 output tokens, 2026-11-26 12:00; NPU power mode Default because
+`--pmode` needs root there; a shared box: another session's iGPU training at 93-99 % and CPU load average 16-28;
+`bench/phlegm_bench_20261126_1200.json`). With OPEN-MOE-PIPE and OPEN-DN-FUSED; plain decode (`--speculative off`):
+
+| input tokens | prefill tok/s | decode tok/s | first token ms |
+|---|---|---|---|
+| 512 | 111.6 | 5.84 | 4,590 |
+| 1,024 | 138.8 | 5.54 | 7,379 |
+| 2,048 | 161.4 | 6.79 | 12,689 |
+| 4,096 | 181.1 | 5.94 | 22,623 |
+
+The decode rate here is not comparable with the Strix Point table (performance mode, a quiet box): decode at
+position 1 read 150-250 ms a step on this box the same day.
+
+The same on a quiet box: one `arbiter run --measure` unit (2026-11-26 14:25, load 2.3 before and 5.0 after, the iGPU idle;
+arbiter's verdict NOISY because one other process used one core for 407 s), the OPEN-DECODE-STREAM-LX set, NPU
+power mode Default, `bench/phlegm_bench_measure_1425.json`:
+
+| input tokens | prefill tok/s | decode tok/s | first token ms |
+|---|---|---|---|
+| 512 | 211.9 | 10.39 | 2,416 |
+| 1,024 | 250.6 | 10.18 | 4,087 |
+| 2,048 | 275.7 | 9.79 | 7,429 |
+| 4,096 | 287.3 | 9.10 | 14,256 |
+
+In the same unit (CLI): 4,096- and 8,192-token block prefill 14.2 s and 28.4 s (3.48 / 3.47 ms a token, 288 tok/s);
+decode 94 ms a step at position 24-87 (10.6 tok/s; step-trace minima sum 79.0 ms). Prefill profile at 8k, ms a token:
+linear layers 2.49 (token-batched experts 1.31, GEMMs 0.40, DeltaNet host 0.27, tails 0.09), full layers 0.98
+(experts 0.44, GEMMs 0.34, attention 0.03).
+
+With the one-context images (OPEN-DECODE-ONE-CONTEXT-Q8, 2026-11-26 15:09, the same kind of measure unit, NOISY only for
+one other process at one core for 365 s; `bench/phlegm_bench_measure_1509.json`): prefill 212.2 / 251.6 / 275.0 / 287.4
+tok/s and decode 13.22 / 12.89 / 12.28 / 11.21 tok/s at 512 / 1k / 2k / 4k; CLI decode 73.5 ms a step (13.6 tok/s).
+
+With OPEN-MOE-DQBUF as well (2026-11-26 15:44, measure unit; NOISY only for kswapd at 93 % of a core for 14 s;
+`bench/phlegm_bench_measure_1544.json`): prefill 227.0 / 280.0 / 315.1 / 333.7 tok/s and decode 13.33 / 12.98 / 12.35 /
+11.25 tok/s at 512 / 1k / 2k / 4k; CLI 4k / 8k prefill 3.03 / 2.99 ms a token (330-334 tok/s), decode 73.0 ms a step.
+Prefill at 8k, ms a token: linear layers 2.14 (experts 0.97, GEMMs 0.43, DeltaNet host 0.27, tails 0.09), full layers
+0.85 (experts 0.32, GEMMs 0.35, attention 0.03).
+
+With OPEN-DECODE-STREAM-UG as well (2026-11-26 20:32, measure unit, CLEAN; `bench/phlegm_bench_measure_wug.json`):
+prefill 220.8 / 275.4 / 309.9 / 328.6 tok/s and decode 13.38 / 12.92 / 12.09 / 10.78 tok/s at 512 / 1k / 2k / 4k. The
+prefill route is unchanged by it and moved 1.5-3 % between the two runs, so this bench does not resolve the step's
+2 % (the alternating step-trace A/B in OPEN-DECODE-STREAM-UG does).
+
+**Where the time goes.** Decode step at position 52 (110 ms): the first dispatch of each layer (`lx0` / `ax0`:
+norms, q8 projections, DeltaNet or attention, router) 68 ms; the wait on the routed MoE (`lx1` / `ax1`) 8 ms with
+the shared expert overlapped; lm_head 12.5 ms. The q8 projections are the largest stream (decision 2 of the plan:
+about +30 % decode bytes for the KL). Past 32k the attention walk dominates and is compute-bound.
+
+Prefill of 4,096 tokens (23.1 s, block route): NPU MoE 9.2 s, NPU GEMMs 2.3 s; host DeltaNet conv and delta rule
+3.8 s, transposes 1.4 s, prefill attention host part 1.4 s, tail 1.4 s, MoE prep and read-back 1.4 s, tiling 0.6 s,
+syncs 0.4 s, shared expert 0.2 s.
+
+**What is left (2026-11-26).** Decode, per step at a short position, on the one-context images (Strix Halo
+measure unit, `OFLM_OPEN_STEP_TRACE=1`, 63 steps; bytes from the manifest's streams):
+
+| part | dispatches | min ms | MB | stream rate | named remainder |
+|---|---|---|---|---|---|
+| `lx0` (q8 projections, conv, DeltaNet, router) | 30 | 1.126 | 48.6 | 43 GB/s | the stream's issue rate and its waits on the conv glue and DeltaNet; the main core has 128 B of program memory free |
+| `ax0` (q8 projections, attention, router) | 10 | 0.868 | 33.7 | 39 GB/s | as `lx0`; past 32k the attention walk dominates (compute-bound, 0.37 us a row a full layer) |
+| `lx1` / `ax1` (8 routed experts) | 40 | 0.372 | 15.3 | 41 GB/s | per expert the hidden makes a DDR round trip between up / gate and down; the down and the next up / gate fills now stream through it (OPEN-DECODE-STREAM-UG, 0.407 before) |
+| `lm` (q8 head) | 1 | 10.21 | 516 | 51 GB/s | at its floor; the Q6 head (OPEN-LMHEAD-Q6, 2026-11-27) streams 421 MB in 8.9-9.1 ms a step |
+| `ln` + the two context changes of the tail | 1 | 0.20 | | | `lx0` after `lm` costs 2.75 ms against 1.15 in place: about 1.6 ms a step |
+| host | | 0.1 | | | router read and patch; the q8 shared expert overlaps the MoE dispatch |
+
+Sum of minima 69.2 ms, step 73.5 ms, against a 56 ms stream floor at 52 GB/s (1.24x / 1.31x). A build with the main cores' GEMV and DeltaNet
+arithmetic compiled out and every DMA kept (`LX_NULL_GEMV=1 LX_NULL_DN=1`, timing only, 2026-11-26, two alternating
+rounds) steps in 73.1 / 73.4 ms against 74.5 / 74.3 (`lx0` 1.11 against 1.13 ms): the arithmetic is hidden, and what
+is left above the floor is the data movement -- the streams' issue order and waits, the hidden's round trips, the
+tail's two context changes -- not the cores. The tail's switches, measured: `lm` in place (`--bench-kernel lm`) 9.62 ms against
+10.12-10.21 in the step, `ln` 0.074 against 0.18-0.20, and `lx0` after `lm` 2.73 against 1.13: about 2.2 ms a step.
+The head cannot join the layer image: every shim tile's two input channels already carry the layer image's streams
+(eight weight fifos plus x, the norm helper, the glue, post, attention and the router's second channel), and the
+main cores have 128 B of program memory left. With OPEN-DECODE-STREAM-UG the step is 72.4-72.8 ms (CLEAN, 2026-11-26). Issuing each DeltaNet round as soon as its glue tile's
+records are in DDR (glue value tile h holds exactly round h's eight records), with the next tile queued, instead of
+after the whole glue: `lx0` 1.125-1.131 against 1.125-1.130 ms, step 72.7-72.9 against 72.7-72.8 (CLEAN, three
+alternating rounds, tokens identical) -- the glue's tail is not on `lx0`'s critical path; not kept. Transfers a dispatch issues (BD writes in the instruction
+streams of `kernels-fa262k`): `lx0` 234, `lx1` / `ax1` 233, `ax0` 107, `lm` 17. At ~0.7 us an issue that is a 0.16 ms
+floor for `lx0` against 1.125 ms, and `lx1` issues as many transfers for a third of the bytes in 0.372 ms: the issue
+rate alone does not bound either; what is left is waits between dependent stages (the hidden's round trip, the
+glue / DeltaNet / post hand-offs through DDR), which only an on-chip hand-off (memtile join and broadcast) removes, and
+the main cores' two input channels are both taken. A 24-deep weight ring (`UX_WRING=24`) steps in 73.9 / 73.7 ms against
+74.1 / 74.2 (noise; `lx0` 1.115 either way): the ring's depth is not what holds the linear front at 43 GB/s. Before today the step
+was 94 ms (split images: 20 context switches a step at about 1.2 ms each).
+
+The tail with the Q6 head (2026-11-27, from the step traces above; inferred, not built): `ln` 0.18-0.20 ms in a step
+against 0.074 in place, the Q6 head 8.9-9.0 against 7.54 (its 16-core context is bigger to enter than `ln`'s), `lx0`
+after the head about 1.6 ms over its in-place time: about 3.1 ms a step of context entry, the largest single named
+remainder after the linear front. Two levers are left, both small: (1) the final norm as a first stream on the head's
+image (a free tile in rows 4-5), which removes the `ln` context and one host round trip (about 0.1-0.2 ms); (2) an
+empty fifth instruction stream on the layer image, queued right behind the head, so the switch back to the layer
+context overlaps the host's logit read, sampling and embedding (at most that host time, about 0.3-0.5 ms on a quiet
+box). A bit-exact host final norm is not one of them: `ln_fn` sums hi/lo bf16 products on the accumulator and uses
+`srsqrt`, so a host copy would part from the NPU's `hn` in the last bits and need the KL gate for 0.2 ms. The 1.4 /
+1.6 ms entries themselves only go away with the head inside the layer image, which the shim budget above rules out.
+Probe for lever (2), 2026-11-27 (a temporary env sleep before each step, 0 against 3 ms, two alternating rounds on
+a loaded box, tokens identical): `lx0` after the head 3.18-3.33 ms mean either way against 1.38-1.41 for the other
+29: an idle NPU does not switch back by itself; the switch is paid when the next layer-context dispatch arrives, so
+only a dispatch queued behind the head (the empty stream) can move it under the host's time.
+Lever (2) measured, 2026-11-27: a hand-made empty instruction stream (`lxsw`, a transaction header with no ops) on
+the layer context, started right after the head and waited at the next step's entry (a probe kernel set and an
+env-gated engine change, both removed): `lx0` after the head drops to the plain 1.14-1.40 ms, but the host now
+blocks on `lxsw` instead, and the step stays where it was (70.1 against 70.2 ms on the quietest round, 87.8 against
+88.1 on a loaded one; three alternating rounds, tokens identical). The host's time between the head and the next
+step is too short to hide a 1.5-2 ms switch: lever (2) is rejected; lever (1) is measured next.
+Lever (1)'s ceiling measured the same day: the final norm on the host instead of the `ln` dispatch (an env-gated
+probe, removed: read `xres`, `rmsnorm_rows` with the GGUF's `output_norm`, write `hn` as bf16), so the step goes
+from the layer context straight to the head's: tail 15.3-15.7 ms either way, step 109.2 / 109.5 / 111.0 against
+108.1 / 109.5 / 110.0 (three alternating rounds on a loaded box; all 48 tokens the same). Without the `ln` context
+the head's entry costs what the two did: folding the norm into the head image would buy nothing. Rejected; the
+tail's 3 ms is the two big contexts' entries and only the head inside the layer image removes it.
+What one DDR hand-off costs, measured 2026-11-27 (plan `qwen36moe-decode-onchip.md`, question 3): `lx0` with its
+`xn` and `og` fills issued without waiting for the drains in front of them (timing only) runs 1.106-1.109 ms against
+1.120-1.126, the step 70.9-71.0 against 71.3-71.4 (one `--measure` unit, three alternating rounds): about 7 us a
+wait. Every hand-off on chip would come to roughly 2-4 ms a step at that price (inferred); the memtile schedule that
+would do it is not pursued.
+
+Prefill (Strix Halo measure unit, 8k, after OPEN-MOE-DQBUF: 2.99 ms a token; the older split below is a busy-box 4k run at 5.6 ms a token): the token-batched
+experts 2.1 ms (core-bound at 8 tokens a visit; lever: the native `mmul<4, 8, 8>` and one unpacked weight for both
+sub-tiles, `moe_batch.h`), the DeltaNet conv and delta rule on the host 0.77 ms (the NPU kernel for them is not
+written), GEMM waits 0.5 ms, the layer tails (residual, norms, router) 0.4 ms, attention 0.1 ms. Long context:
+`attn_fa256` runs 7.7 us a 64-key chunk against a 3.35 us transfer floor (plan `qwen36moe-attn-fa256.md`).
+
+Vision: the tower on the host, 2.2 s for 3,200 patches (a 1280 x 640 image, 800 tokens) on a quiet box, attention
+1.2 s of it at about 1.1 TFLOPS; the text prefill of the same 834-token prompt is about 2.5 s, so its GEMMs stay on
+the CPU (AVX-512, OPEN-VISION-BLOCK). AVX-512 BF16 dot products for the linears measured no faster (2.05-2.30 s) and
+2 % less exact, and were dropped.
+
+**Host stages, decode:** router read and stream patch 0.2-0.3 ms a token; the q8 shared expert about 10 ms a token
+of host time, hidden behind the routed MoE dispatch (107.0 ms with the overlap against 112.7 ms without);
+embedding 0.05 ms; the layer copies for OPEN-ROUTE-REDO about 1 ms.
+
+### OPEN-GGUF-Q8-ROLES-QWEN36MOE: a GGUF's Q8_0 projections stream at q8
+**Applies to:** `open_kernels/recipes/qwen36moe.py` (`quant_for_gguf`, `gguf_view`), `src/open_qwen36/pools.cpp`
+(`q35_q8`, `q35_bf16`, `q35_mat` `split`), `manifest.cpp`
+**Verification:** test (`specs/open-engine/tests/test_qwen36moe_gguf.py`, `gguf_pack_test`) + manual (the KL gate below)
+
+For a GGUF-only model directory, the attention, DeltaNet and DeltaNet-out roles whose tensors are not
+Q4_0 / Q4_1 / Q4_K shall stream at q8: the pool op is `q35_q8` (q8_perm half-tiles of the GGUF's codes),
+the block route's GEMM weights are `q35_bf16` from the same codes, and the `lean` variant's are the
+exact hi / lo q4_1 split (`q35_mat` `split`). Q4_K routed experts keep their codes (`q35_stripes` /
+`q35_down`).
+
+**Acceptance criteria:**
+- Every `q8_perm` op of the base manifest becomes `q35_q8` with its `nch` and `in_dim`; every packed
+  route weight, the variants' included, is translated to `q35_*` ops at the same `dst`.
+- `gguf_pack_test`: a `q35_q8` half-tile holds the GGUF block's codes and its scale widened to f32.
+
+### OPEN-SHARED-HOST-Q8: a q8 shared expert runs on the host in decode
+**Applies to:** `open_kernels/recipes/qwen36moe.py` (`shared_host`, `shared_steps`, `gemm_route`),
+`open_kernels/designs/layer_x/` (`xcommon.NX_DECODE`, `lx.py`, `ax.py`), `src/open_qwen36/core.cpp`
+(`Core::shared_q8`), `block_host.cpp` (`shared_expert_q8`), `manifest.cpp`
+**Verification:** test (`test_qwen36moe_gguf.py::test_q8_shared_expert_runs_on_the_host_in_decode`,
+`block_host_test` `shared_expert_q8`) + manual (the KL gate below)
+
+The decode cores have no program memory for a q8 GEMV beside the routed experts' (lx's main core had
+80 B free), so requantizing a Q8_0 shared expert to q4_1 was the only decode route, and it cost the
+whole KL gap to llama.cpp on Unsloth's Qwen3.6-35B-A3B. When the spec's `shared` role is q8 (a GGUF whose
+shared expert is Q8_0):
+- the decode streams `lx1` / `ax1` carry the routed slots only (`nx = NE`, as `mx` does) and close on
+  the residual plus the routed sum;
+- the layer program runs a host step `shared_q8` after `moeroute2`: it reads `xm` (bf16) and the
+  residual (f32) from `act`, adds sigmoid(xm . gate_inp) x down(silu(gate xm) x up xm) computed from the
+  GGUF's Q8_0 codes (scales widened exactly; f32 arithmetic). On the pipelined decode path it runs while the
+  MoE dispatch runs and is added to the dispatch's output residual (`xres`) before the next layer starts
+  (`OFLM_OPEN_SHARED_OVERLAP=0`: added to the input residual before the dispatch, as the serial path does);
+- the block route's shared GEMMs read the q8 codes (`q35_bf16`, and the exact split in `lean`);
+- the pool keeps its q4_1 shared slots, so the layout and the `moeroute2` table do not move.
+A q4_1 shared role is unchanged.
+
+**Acceptance criteria:**
+- The program is `run, moeroute2, shared_q8, run`; the step's `a_xm` / `a_res` are the MoE stream's; its
+  tensor names are the GGUF's `blk.{l}.ffn_{up,gate,down}_shexp.weight` and `ffn_gate_inp_shexp.weight`.
+- The pool ops equal those of the same spec with a q4_1 shared role.
+- `shared_expert_q8` equals an fp64 forward of the same codes within 1e-5 of the output's magnitude.
+
+**Verification (manual), 2026-11-24:** `kernels-q8s`, the 8-chunk teacher-forced gate against llama.cpp
+Vulkan on the same file (2040 positions). Block route: KL mean 0.0235, median 0.0082, same top 92.9% (0.0401 /
+0.0173 / 91.0% with the shared expert at q4_1). Sequential decode route (every position through `lx` / `ax` and
+the host step): KL mean 0.0210, median 0.0079, same top 93.3%; with the overlap, 0.0230 / 0.0084 / 93.0%.
+Decode step at position 1 (`--bench-step 5`, submit-ahead, median): 107.0 ms overlapped, 112.7 ms with the step
+before the dispatch, 104.8 ms for `kernels-q8` (shared expert at q4_1 on the NPU). Host cost of the step before the
+overlap: 10.1 ms a token (40 layers, OpenMP wake-ups included; OFLM_OPEN_PROFILE `shared_ms`). Control, llama.cpp CPU against Vulkan: 0.0190 /
+0.0078 / 94.3%.
+
+### OPEN-ROUTE-ALT: the routed-expert stream is patched into alternate copies
+**Applies to:** `src/open_qwen36/core.cpp` (`Core::load_kernel`, `Core::route`)
+**Verification:** manual (NPU)
+
+A `moeroute2` kernel keeps two instruction BOs. `Core::route` patches the expert addresses into the copy the
+previous dispatch of that kernel did not read, syncs it, and runs it. `OFLM_OPEN_ROUTE_ONE=1` keeps one copy
+(the old behavior) for A/B runs.
+
+Why: with one copy, Qwen3.6-35B-A3B's `lx1` / `ax1` decode dispatches were lost about once in 20,000 (ERT state 8
+after about 7 s; `pci` Event ID 3 with `TxnOp=ffffffff` and zero fault fields, the F-0108 signature). `lx0` / `ax0`,
+which run as often and are not rewritten between their dispatches, never failed. OFLM's own 35B set met the same
+`lx1` timeouts on 2026-10-07 (`plans/archive/q8-gemm.md` there). The root cause in the driver or firmware is not
+known; the measured fact is that rewriting a just-completed command's instruction BO loses commands.
+
+**Verification (manual), 2026-11-24:** the sequential 8-chunk gate (512 positions a run, 40 MoE dispatches a
+position) on `kernels-q8s` and `kernels-q8`:
+
+| instruction BO | runs that hung |
+|---|---|
+| one copy, submit-ahead (three rounds) | 3 (`kernels-q8s`), 6 (`kernels-q8`), 5 (`kernels-q8s`) of 8 |
+| one copy, hw-context priority 0x180 (`OFLM_OPEN_CTX_PRIORITY`) | 7 of 8 |
+| one copy, serial dispatches (`OFLM_OPEN_SUBMIT_AHEAD=0`) | 5 of 8 |
+| two copies | 0 of 8 (about 164,000 MoE dispatches) |
+| two copies, shared expert overlapped (OPEN-SHARED-HOST-Q8) | 1 of 8 |
+| one copy, shared expert overlapped | 1 of 8 |
+
+So the two copies cut the rate (about 20x by these counts) but do not remove the cause; the overlap, which waits
+for `lx1` / `ax1` before the next layer's first dispatch starts, cuts it about as much. The residual is about one
+lost dispatch in 300,000 (one in about 7,500 decode tokens; 16 runs, a small sample). A second submission of the
+lost command on the same hardware context also ends in ERT state 8 (measured once), so the context is dead after a
+loss. OPEN-ROUTE-REDO recovers from it on a new context.
+
+Caveat (2026-11-24): `xrt-smi` samples later showed other agents' NPU processes (`run_kernel.exe`, `bench.exe`) running
+during these rounds although this work held the dibs npu lock, two of them seconds before two hangs. The rows above
+were not taken on a free NPU, so they do not separate this change from a contender (F-0185). The rounds are to be
+repeated with foreign NPU contexts logged (`.plans/qwen36moe/npuq.sh`).
+
+### OPEN-ROUTE-REDO: a lost routed dispatch runs its layer again on a new hardware context
+**Applies to:** `src/open_qwen36/core.cpp` (`Core::wait_run`, `Core::redo_layer`, `Core::rebuild_context`,
+`Core::snapshot_state`, `Core::snapshot_xres`, `Core::step_impl`)
+**Verification:** manual (NPU)
+
+In the decode step, before a layer's first dispatch, the engine copies `xres` and, for a linear-attention layer,
+the layer's recurrent state to the host. When that layer's routed dispatch (`lx1` / `ax1`) ends in ERT state 8 and
+nothing is queued behind it, the engine:
+1. keeps the lost command's run and the old hardware context alive (it never frees them);
+2. makes a new hardware context for that image, new kernel objects, and new instruction BOs with the current
+   stream contents;
+3. writes the copies back to `xres` and the state, and runs the whole layer again (first dispatch, router,
+   routed dispatch). In the overlapped path the shared expert is not run again; its output is still valid.
+
+A second loss in the same layer, or a loss with a dispatch queued behind it, or a loss outside the decode step
+(block prefill), still fails the request. `OFLM_OPEN_NO_RECOVER=1` turns the copies and the redo off.
+`OFLM_OPEN_FORCE_RECOVER=N` treats the first routed dispatch from dispatch N on as lost, to test the redo.
+
+Why each part (measured 2026-11-24, `.plans/qwen36moe/force_ab.sh`):
+- A resubmission on the old context also ends in ERT state 8 (OPEN-ROUTE-ALT).
+- `lx1` alone on a new context completed as a no-op with the old instruction BO (the next router read timed out),
+  and hung with a new BO. Whole layers from `lx0` on a new context give the same tokens as a plain run. So `lx1`
+  needs the tile state that `lx0` leaves, and only a layer redo can recover.
+- A new context made after the old one was freed hung on its first dispatch; with the old one kept, it ran.
+- An exception thrown after a rebuild crashed in `xrt::bo::~bo` inside `xrt_core.dll` (access violation at
+  offset 0x504c3), so a loss is reported by a flag, not by an exception.
+
+**Verification (manual), 2026-11-24:** greedy tokens of a 32-token prompt, 24 new tokens, `kernels-q8s`, against
+the plain run of the same route: forced losses at `lx1` layers 0, 4, 29, 38 and `ax1` layers 3, 39 (submit-ahead)
+and `lx1` layers 0 and 29 (serial) all gave the same tokens. Decode cost of the copies: 106 ms a token
+against 105 ms with `OFLM_OPEN_NO_RECOVER=1` (one run each). A real loss costs about 12 s (the 7 s timeout, the 5 s
+second wait) plus the rebuild.
+
+Real losses, 2026-11-24 (the sequential 8-chunk gate with one routed-stream copy, `OFLM_OPEN_ROUTE_ONE=1`, to
+provoke them; `kl/q8s_redo`): chunk 2 lost 8 routed dispatches (`lx1` layers 4, 10, 12, 36 and 36 again, `ax1`
+layers 19, 23, 39; positions 309 to 363; no foreign NPU context) and the redo recovered every one, including the
+layer lost twice. All 4,096 logit vectors of the 8 chunks are bit-identical to those of the clean overlapped run
+(`kl/q8s_seq_ov`); KL 0.0230, median 0.0084, same top 93.0%. The 8 losses came in one burst within about 4,500
+dispatches, against about one in 100,000 before; whether the first loss or the kept dead contexts caused the
+rest is not known. Chunks 2 to 7 also ran 3 to 5 times slower (330 to 560 ms a position, no losses after chunk 2)
+while another session ran builds; a plain run at 19:29 measured 110 ms a token, so the slowdown did not persist.
+
+### OPEN-FAMILY-CLOVER: Clover-35B-A3B-Preview's causal path on the qwen35moe GGUF route
+**Applies to:** OPEN-FAMILY-QWEN36MOE-GGUF's view and kernels, unchanged; the model directory's
+mapped `config.json`; `phlegm-core/config/model_list.json` (`clover:35b-a3b-q4pure`)
+**Test category:** manual (NPU and model)
+
+DiffuSpace's Clover is a block-diffusion fine-tune of Qwen3.6-35B-A3B. Its causal mode (HF
+`preview=False`) is the Qwen3.5-MoE decoder graph with plain RoPE. It shall run on the
+OPEN-FAMILY-QWEN36MOE-GGUF route from a pure Q4_0 GGUF built from its BF16 safetensors:
+- The model directory's `config.json` is Clover's with `model_type` `qwen3_5_moe_text` and
+  `architectures` `Qwen3_5MoeForCausalLM` (the original is kept as `config.clover.json`). Every decoder
+  field is unchanged, so the spec is one the kernels already serve.
+- The 120 preview-only tensors (`linear_attn.conv_right_weight`, `bd_softmax_logit_scale`,
+  `bd_softmax_history_bias`, `bd_softmax_history_c` of the 30 GDN layers) are not converted.
+- Text positions shall be plain RoPE (theta 1e7, 64 of 256 dims, rotate-half). The route places text
+  at (p, p, p) with no section split, which is that.
+- Block diffusion (the preview pass: in-block bidirectional attention, two-sided conv and softmax
+  history mixer in GDN, coreset routing; LowConfidence or CLOVER self-speculative decoding) is out of
+  scope here.
+
+**Acceptance criteria:** the pack check ALL OK; teacher-forced agreement with llama.cpp on the same
+GGUF at the level of llama.cpp's own CPU-vs-Vulkan control; equal greedy tokens away from near ties;
+`phlegm run` and `serve` answer, with the thinking split.
+
+**Result 2026-11-05 (Clover-35B-A3B-Preview @ `4b0402b6`, own pure Q4_0, sha256 `87f6c129...`; Strix
+Halo):** [meas] unless marked.
+- Spec sha256:2f25c1615e4c (Nex N2.5 mini's: `real_vocab` 248077), kernel hash 2a3631c0cf5f; KAT's
+  kernel files byte for byte, a regenerated manifest.
+- Built with llama.cpp a34de8618's converter on an overlay with the mapped config. The preview-capable
+  converter of llama.cpp PR #31306's head (cb09d4355, arch `clover_moe`) with the same quantize gives
+  byte-identical bytes for all 703 shared tensors except `ssm_a` (raw A_log there, -exp(A_log) here).
+- Pack check (layers 0, 3, 5, 7, 38, 39, head): Q4_0 rel L2 0, head 1.653e-3.
+- RoPE: mainline llama.cpp e4b6c8ca on the same tensor bytes labelled `qwen35moe` (IMROPE, sections
+  [11,11,10,0]) and `clover_moe` (NEOX) gives bit-identical top-20 log-probs at all 491 positions.
+
+| 491-token prompt, teacher forced, top-20 partial KL | argmax | KL median / mean / p95 |
+| --- | --- | --- |
+| NPU block vs llama.cpp CPU (build 12015) | 464/491 | 4.9e-3 / 1.8e-2 / 7.3e-2 |
+| NPU sequential vs llama.cpp CPU | 464/491 | 5.4e-3 / 1.9e-2 / 7.4e-2 |
+| NPU block vs llama.cpp Vulkan | 466/491 | 3.7e-3 / 1.3e-2 / 5.5e-2 |
+| control: llama.cpp CPU vs Vulkan | 462/491 | 3.8e-3 / 1.3e-2 / 6.7e-2 |
+| NPU block vs mainline e4b6c8ca (`clover_moe`) | 465/491 | 5.1e-3 / 1.6e-2 / 7.6e-2 |
+
+- Greedy, 32-token prompt: sequential 64/64 with llama.cpp CPU and Vulkan; block route departs at token 6
+  on a near tie (64/64 since the 2026-11-08 moe_batch rounding-mode fix, OPEN-MOE-BATCH). 491-token prompt,
+  48 greedy: block 48/48; sequential departs at 23 on a near tie.
+  llama.cpp's greedy has to be requested with `repeat_penalty 1.0`, because the converter copies
+  generation_config's 1.05 into `general.sampling.penalty_repeat`.
+- `phlegm run` and `serve` (streamed and not) answer, the thinking going to `reasoning_content`.
+- Development timing, paired and alternating with Nex Q4pure (same kernels): decode 66-67 ms a token at
+  ~500 tokens and 76 ms at ~3000; prefill 2.9-3.3 s (491) and 13.5 s (3000). Nex is the same.
+- Block-diffusion cost [estimate from measured parts]: a 32-row forward on the block route (padded to the
+  route's 256 rows) costs 1.13 s at position 100 and 1.24 s at 3000, 1.44 / 1.57 s with every row's
+  logits. LowConfidence (block 32, threshold 0.95, greedy, Clover's penalties) took 18.5 / 25.9 / 29.9
+  preview passes per block on a reasoning, a code and a chat prompt (llama.cpp cb09d4355, CPU, 256 tokens
+  each), which on this route gives 0.7-1.2 tok/s against 15 tok/s AR. CLOVER self-speculative (w=16)
+  committed 6.7 / 5.5 / 3.3 tokens per preview + verify pair, 1.3-2.6 tok/s on this route. The open
+  preview pass and the cost model are in `.plans/clover.md`.
+
+Sampling: the registry entry carries Clover's recommendations (presence 0.9 and repetition 1.05 on the reply, the
+length and think-end ramps; SERVER-SETTINGS), checked on the NPU with `phlegm run` (2026-11-05).
+Open: a BF16 quality
+comparison; a preview pass validated against HF BF16; a W-row route that does not pad to 256 rows.
+Evidence: `.plans/clover.md`, `target/npu-dev/qwen35moe-ref/clover/`, `target/npu-dev/qwen35moe-run/clover/`.
+
 ### OPEN-FAMILY-QWEN3: Qwen3 dense on the open kernels
 **Applies to:** openflowlm-next (`open_kernels/recipes/qwen3.py`, `designs/dense/dx.py`, `designs/lm_head_q4`, `src/open_qwen36/`)
 **Test category:** manual (needs the NPU and `OpenFlowLM/Qwen3-4B-NPU2`); the recipe's arithmetic is unit-tested in `tests/test_qwen3_dense.py`
@@ -1208,10 +2126,10 @@ are in the catalogue:
 - 0.6B: `ELN 2048` (half an x-stream element), `TAB_BYTES 6912`, band split `(4, 2, 2, 6, 2)`, `attn_q_width == 2 * hidden`, `ln` built at 1024.
 
 **Procedure:**
-1. `python open_kernels/export_qwen36_kernels.py --model-dir ~/.oflm/models/Qwen3-4B-NPU2` (WSL) → `src/xclbins/Qwen3-4B-NPU2/open_kernels/{dx,ln,lm_head_q4}` + `manifest.json`.
+1. `python open_kernels/export_qwen36_kernels.py --model-dir ~/.oflm/models/Qwen3-4B-NPU2` (WSL) â†’ `src/xclbins/Qwen3-4B-NPU2/open_kernels/{dx,ln,lm_head_q4}` + `manifest.json`.
 2. `python open_kernels/model/make_decode.py --model-dir ~/.oflm/models/Qwen3-4B-NPU2 --layers 4 --tokens 2 --out open_kernels/model/out_q3`, then `open_kernels/harness/out/run_kernel.exe open_kernels/model/out_q3/run_decode.cfg` and `python open_kernels/model/compare_decode.py --tokens 2 --out open_kernels/model/out_q3`: every layer's residual corr > 0.9999, logits corr > 0.9999, same argmax at both positions.
 3. `src\open_qwen36\out\open_qwen36_cli.exe --model <model dir> --kernels src/xclbins/Qwen3-4B-NPU2/open_kernels --ids 151644 --max-tokens 3 --layers 4 --dump-logits <dir>/y` matches step 2's reference logits (the engine's packer, manifest path and attnpos on the dense stream).
-4. `python src/open_qwen36/chat.py "Explain what an NPU is in two sentences." --model <model dir> --kernels src/xclbins/Qwen3-4B-NPU2/open_kernels` → a coherent answer ending in `<|im_end|>`.
+4. `python src/open_qwen36/chat.py "Explain what an NPU is in two sentences." --model <model dir> --kernels src/xclbins/Qwen3-4B-NPU2/open_kernels` â†’ a coherent answer ending in `<|im_end|>`.
 
 **Adapters (manual):** every Qwen3-dense adapter class selects the open engine when a
 kernel set is installed for its model, and honours `OFLM_QWEN3_ENGINE=open|closed`:
@@ -1222,13 +2140,13 @@ families `qwen3`, `qwen3-it`, `qwen3-tk`, `deepseek-r1-0528`). Verify with
 `DeepSeek-R1-0528` respectively -- and `OFLM_QWEN3_ENGINE=closed` restores the
 `qwen3_npu` DLL for all four.
 
-**Result 2026-09-05 (Qwen3-4B):** step 2 logits corr 0.999997 / 0.999994, same argmax and top-5, residual corr ≥ 0.999996 in every layer at both positions; step 3 identical through the engine, request 2 reproduced request 1; step 4 a coherent two-sentence answer ending in `<|im_end|>` at token 58 (272 ms/token). Details: `.claude/plans/open-kernels-phase-b-qwen3-dense.md`.
+**Result 2026-09-05 (Qwen3-4B):** step 2 logits corr 0.999997 / 0.999994, same argmax and top-5, residual corr â‰¥ 0.999996 in every layer at both positions; step 3 identical through the engine, request 2 reproduced request 1; step 4 a coherent two-sentence answer ending in `<|im_end|>` at token 58 (272 ms/token). Details: `.claude/plans/open-kernels-phase-b-qwen3-dense.md`.
 
 **Result 2026-09-06 (DynaGuard-4B-NPU2):** a fine-tune whose spec is identical to Qwen3-4B's in every field but `extra` -- step 2 logits corr 0.999999 / 0.999992, same argmax (11619) and top-5, residual corr >= 0.999996 every layer (maxrel <= 1.6e-3); step 3 identical through the engine, request 2 reproduced request 1; step 4 a coherent two-sentence answer ending in `<|im_end|>` at token 62. The SAME check ran first against `src/xclbins/Qwen3-4B-NPU2/open_kernels` with the same numbers, and its own export is byte-identical to that set (3/3 `insts.bin`, xclbins stamps only). Details: `.claude/plans/p0-p1-results.md`.
 
 **Result 2026-09-06 (Qwen3-4B-Thinking-2507-NPU2):** same spec hash as Qwen3-4B (`sha256:602fa1836b21`) -- step 2 logits corr 0.999998 / 0.999994, same argmax (50179) and top-5, residual corr >= 0.999997 every layer; step 3 identical through the engine, request 2 reproduced request 1; step 4 (`--think`) a reasoning chain closed with `</think>` then a coherent two-sentence answer ending in `<|im_end|>` at token 285. Its `--no-build` export is byte-identical to `src/xclbins/Qwen3-4B-NPU2/open_kernels` (3/3 `insts.bin`), and the same slice passed against that directory directly. Details: `.claude/plans/p0-p1-results.md`.
 
-**Result 2026-09-06 (Qwen3-8B-NPU2, and DynaGuard-8B / DeepSeek-R1-0528-Qwen3-8B on its kernels):** the 8B shape's first hardware run. Step 2 logits corr 0.999998 / 0.999997, argmax 104222 / 118063 matching the fp64 replica with identical top-5, residual corr 1.000000 (t0) / >= 0.999998 (t1) in all four layers, maxrel <= 1.1e-3; step 3 through the engine is BIT-IDENTICAL to step 2 (0.000e+00 over all 151936 logits) and request 2 reproduced request 1; step 4 a coherent two-sentence answer ending in `<|im_end|>` at token 63 (540 ms/token, 36 layers, a loaded box). This admits `gemv_q4` K = 12288 to the catalogue; the 4096 norm, the (128, 32, 8, 128, qk-norm, no gate) attention tuple and the K = 4096 q4 head were already in it. DynaGuard-8B (spec hash identical, `sha256:04374f23aede`) passed the same procedure on its own `--no-build` export, byte-identical to Qwen3-8B's in all six artefacts: corr 0.999997 / 0.999997, same argmax and top-5, `<|im_end|>` at token 59. DeepSeek-R1-0528-Qwen3-8B (the same shape, `real_vocab` 151671 instead of 151669) passed on correlation and residuals -- corr 0.999993 / 0.999996, residual corr >= 0.999997 every layer -- but its position-1 ARGMAX differs: the fp64 top two, 102188 and 108204, are 0.004 logits apart on a 14.5-logit scale and the NPU's ~0.015 per-logit deviation flips them, with slots 3-6 unchanged. Harness and engine agree bit for bit, so this is a tie inside q4_1 noise rather than a kernel disagreement, but it is the first time it has crossed `compare_decode`'s "same argmax" bar. `chat.py` handles this tokenizer now (the `<｜Assistant｜>` branch landed this session), answering coherently after a `</think>` chain. Details: `.claude/plans/k-new-points-results.md`.
+**Result 2026-09-06 (Qwen3-8B-NPU2, and DynaGuard-8B / DeepSeek-R1-0528-Qwen3-8B on its kernels):** the 8B shape's first hardware run. Step 2 logits corr 0.999998 / 0.999997, argmax 104222 / 118063 matching the fp64 replica with identical top-5, residual corr 1.000000 (t0) / >= 0.999998 (t1) in all four layers, maxrel <= 1.1e-3; step 3 through the engine is BIT-IDENTICAL to step 2 (0.000e+00 over all 151936 logits) and request 2 reproduced request 1; step 4 a coherent two-sentence answer ending in `<|im_end|>` at token 63 (540 ms/token, 36 layers, a loaded box). This admits `gemv_q4` K = 12288 to the catalogue; the 4096 norm, the (128, 32, 8, 128, qk-norm, no gate) attention tuple and the K = 4096 q4 head were already in it. DynaGuard-8B (spec hash identical, `sha256:04374f23aede`) passed the same procedure on its own `--no-build` export, byte-identical to Qwen3-8B's in all six artefacts: corr 0.999997 / 0.999997, same argmax and top-5, `<|im_end|>` at token 59. DeepSeek-R1-0528-Qwen3-8B (the same shape, `real_vocab` 151671 instead of 151669) passed on correlation and residuals -- corr 0.999993 / 0.999996, residual corr >= 0.999997 every layer -- but its position-1 ARGMAX differs: the fp64 top two, 102188 and 108204, are 0.004 logits apart on a 14.5-logit scale and the NPU's ~0.015 per-logit deviation flips them, with slots 3-6 unchanged. Harness and engine agree bit for bit, so this is a tie inside q4_1 noise rather than a kernel disagreement, but it is the first time it has crossed `compare_decode`'s "same argmax" bar. `chat.py` handles this tokenizer now (the `<ï½œAssistantï½œ>` branch landed this session), answering coherently after a `</think>` chain. Details: `.claude/plans/k-new-points-results.md`.
 
 **Result 2026-09-06 (Qwen3-1.7B-NPU2, and Qwen3-1.7B-NPU2-BASE on its kernels):** the 16/8-head shape's first hardware run, and the first run of the attention TUPLE (128, 16, 8, 128, qk-norm, no gate, pre-RoPE) -- a GQA group of 2 at head dim 128, which the catalogue's per-parameter check had been passing silently and now names. Step 2 logits corr 1.000000 / 0.999993, argmax 1121 / 17764 matching the fp64 replica, top-5 identical at t0 and slots 1-4 identical at t1 (slot 5 differs, 36976 against 78200), residual corr >= 0.999992 in every layer at both positions, maxrel <= 3.9e-3; step 3 through the engine BIT-IDENTICAL to step 2 and request 2 reproduced request 1 (4-layer slice 10-11 ms/token); step 4 a coherent answer ending in `<|im_end|>` at token 50 (139 ms/token, 28 layers). This admits `gemv_q4` K = 6144, `lm_head_q4` K = 2048 and the (128, 16, 8, 128, True, False, False) attention combination. Qwen3-1.7B-NPU2-BASE passed the same procedure identically on a `--no-build` export byte-identical in all six artefacts -- because it IS the same container: its `model.q4nx`, `config.json` and `tokenizer_config.json` have the same sha256 as `OpenFlowLM/Qwen3-1.7B-NPU2`'s, chat template included, so it is the instruct model published under a `-BASE` name rather than a base checkpoint. Details: `.claude/plans/k-new-points-results.md`.
 
@@ -1272,11 +2190,14 @@ model that has `open_kernels/` installed: the load logs `Llama 3 on the open ker
 or `DeepSeek-R1 on the open kernels (<dir>)`, and `OFLM_LLAMA_ENGINE=closed` restores
 the `llama_npu` DLL for both.
 
-**Result 2026-09-05 (Llama-3.1-8B):** slice logits corr 1.000000 / 0.999993, same argmax and top-5, residual corr ≥ 0.999994 every layer; identical through the engine; a coherent two-sentence answer ending in `<|eot_id|>` at token 79 (203 ms/token). Details: `.claude/plans/open-kernels-phase-c-llama3.md`.
+**Result 2026-09-05 (Llama-3.1-8B):** slice logits corr 1.000000 / 0.999993, same argmax and top-5, residual corr â‰¥ 0.999994 every layer; identical through the engine; a coherent two-sentence answer ending in `<|eot_id|>` at token 79 (203 ms/token). Details: `.claude/plans/open-kernels-phase-c-llama3.md`.
 
 **Result 2026-09-06 (Deepseek-R1-Distill-Llama-8B-NPU2):** spec identical to Llama-3.1-8B's in every field but `extra` -- step 2 logits corr 0.999999 / 0.999987, same argmax (12451 / 37533), residual corr 1.000000 / >= 0.999987 every layer; top-5 identical at position 0 and slots 5-6 swapped at position 1 on a 0.025-logit tie; step 3 identical through the engine, request 2 reproduced request 1; step 4 a coherent answer ending in `<|end_of_sentence|>` at token 429. Its own export is byte-identical to `src/xclbins/Llama-3.1-8B-NPU2/open_kernels` (3/3 `insts.bin`), and the same slice passed against that directory directly. Caveat: `chat.py`'s template probe refuses this tokenizer (`tokenizer lacks ['<|end_of_text|>']`) because R1-Distill keeps Llama 3's `<|start_header_id|>` but renames the EOS tokens -- an engine-external gap, driven through `open_qwen36_cli` with DeepSeek's own template instead. Details: `.claude/plans/p0-p1-results.md`.
 
 **Result 2026-09-06 (Llama-3.2-3B-NPU2 and Llama-3.2-1B-NPU2):** both 3.2 shapes' first hardware run, and both containers materialise `lm_head.weight` despite `tie_word_embeddings: true`, as the acceptance criteria above assume. **3B** (3072 / 28 / 8192, 24 query heads over 8 kv heads -- GQA group 3, the first odd group, `OG_AOUT_ELEMS` 3): step 2 logits corr 0.999998 / 0.999995, argmax 2 / 2 matching the fp64 replica with top-5 identical at both positions, residual corr 1.000000 in all four layers at t0 and >= 0.999996 at t1, maxrel <= 5.3e-3; step 3 through the engine bit-identical to step 2 and reproduced; step 4 a coherent answer ending in `<|eot_id|>` at token 72 (334 ms/token). **1B** (2048 / 16 / 8192, head_dim 64 -- `E_A` 1024, `KV_ROW` 2048, `PTAB_ROW` 1024, one KV band per core, a 768-byte RoPE record in a 1024-byte position row): step 2 logits corr 0.999999 / 0.999994, argmax 1757 / 1757 matching, top-5 identical at both positions, residual corr 1.000000 in all four layers at t0 and >= 0.999996 at t1, maxrel <= 2.4e-3; step 3 bit-identical and reproduced; step 4 `<|eot_id|>` at token 92 (262 ms/token). The 1B is the run that decides head dim 64, since a wrong q/k rotation there gives fluent nonsense rather than a crash: position 0 does not rotate and position 1 does, and both are clean in every layer, so the rotation is right. Together these admit `gemv_q4` K = 3072 and K = 8192, `ln` width 3072, `lm_head_q4` K = 3072 and the attention combinations (128, 24, 8, 128, False, False, False) and (64, 32, 8, 64, False, False, False). Note `chat.py`'s default `--max-tokens 64` truncates both models mid-sentence; 200 is enough. Details: `.claude/plans/k-new-points-results.md`.
+
+**MiniCPM5-2B** is a Llama 3 shape with 2 kv heads, run from its own GGUF. Its requirement, acceptance bar and results are
+OPEN-FAMILY-MINICPM5.
 
 **Nanbeige4.1-3B (2026-09-10).** Declares `model_type: llama` and is one for the
 recipe: 2560 / 32 / 10752, 20 query heads over 4 kv heads at head_dim 128 (GQA group
@@ -1345,7 +2266,1038 @@ engine -- the open one has no vision path.
 
 **Result 2026-09-05 (Gemma3-4B):** slice logits corr 0.999998 / 0.999998, same argmax and top-5, residual corr 1.000000 every layer; identical through the engine; a finite step at position 1103; a coherent two-sentence answer ending in `<end_of_turn>` at token 43 (96 ms/token). Details: `.claude/plans/open-kernels-phase-d-gemma3.md`.
 
+**GGUF norm names.** A Gemma 3 GGUF stores HF's `post_attention_layernorm` as `post_attention_norm` and
+HF's `pre_feedforward_layernorm` as `ffn_norm`, where a llama GGUF's `ffn_norm` is HF's
+`post_attention_layernorm`. `GgufFile::resolve` sends `post_attention_layernorm` to
+`post_attention_norm` when the file has that tensor and to `ffn_norm` otherwise. From #180 until this fix the
+map had Gemma's two swapped, so every Gemma 3 GGUF ran with its post-attention and pre-FFN norms exchanged.
+**Acceptance criteria (unit, `gguf_pack_test`):** a Gemma-shaped GGUF (all four norms present) maps
+`post_attention_layernorm` to `post_attention_norm.weight` and `pre_feedforward_layernorm` to
+`ffn_norm.weight`; a llama-shaped one (no `post_attention_norm`) still maps `post_attention_layernorm` to
+`ffn_norm.weight`; `has()` agrees with `tensor()` for both.
+
 **Result 2026-09-06 (Gemma3-4B-Text-NPU2, medgemma-1.5-4b-it-NPU2, Translategemma-4B-Instruct-NPU2):** three fine-tunes whose specs are identical to Gemma3-4B's in every field but `extra` -- step 2 logits corr 0.999998-0.999999 at both positions, same argmax, residual corr 1.000000 in all six layers (maxrel <= 6.1e-4); step 3 identical through the engine, request 2 reproduced request 1; a finite step at position 1101 through the window path for each; step 4 a coherent answer ending in `<end_of_turn>` at tokens 43 / 62 / 27. Each model's own export is byte-identical to `src/xclbins/Gemma3-4B-NPU2/open_kernels` (3/3 `insts.bin`, xclbins stamps only, manifests differing only in `spec.extra.model` and `build_key`), and the same slice passed against that directory directly first. medgemma's top-5 reorders in slots 2-4 at position 1 on a 0.02-logit tie, identically through harness and engine. Gemma3-4B-Text reproduces the reference model's answer token for token. Details: `.claude/plans/p0-p1-results.md`.
+
+### OPEN-FAMILY-GEMMA4: Gemma 4 12B's text decoder on two dense geometries
+**Applies to:** openflowlm-next (`open_kernels/recipes/gemma4.py`, `spec.py`, `pack.py`, `dense.py`, `designs/attn/attn.h`, `designs/dense/dx.py`, `src/open_qwen36/`, `src/common/AutoModel/modeling_gemma4_12b.cpp`)
+**Test category:** manual (needs the NPU and a Gemma 4 12B container); the derivation, the proportional RoPE table, both geometries, the global pack plan, `div_running`, the `rope_parameters` load check and the per-kernel manifest rows are unit-tested in `tests/test_gemma4.py`
+
+Gemma 4 12B's text decoder (`gemma4_unified`) shall run on the open kernels
+from its `config.json` through `designs/dense/dx.py`, built once per layer type
+(`G4_KIND` local or global), each with its own context, layout and position
+table. The 40 sliding layers have Gemma 3 12B's shape; the 8 global layers have
+head dim 512, one kv head, K = V and proportional RoPE. Four `attn.h` switches,
+all off for every other family, carry what is new:
+
+- `ATTN_VNORM`: a weightless RMSNorm on V, every layer.
+- `ATTN_SCALE`: the score scale replacing 1/sqrt(HD); Gemma 4 uses 1.0.
+- `ATTN_ROPE_PAIR`: the rotation partner. The global layers turn 64 pairs of a
+  512-wide head at `1e6^(-2i/512)`, pairing dim i with i + 256.
+- `ATTN_QLOCAL`: each attention core stores only its own q heads.
+
+The global layers have no `v_proj`: k_proj is packed into both the K and V
+slots, and twice into each to fill the attention element's two kv heads.
+`layer_output_scale` is folded into the post-attention and post-FFN norm
+weights by the product of the earlier layers' scales (`div_running`), which
+the residual's RMSNorm readers do not see up to eps. `final_logit_softcapping`
+is applied to the host logits. E2B / E4B (`gemma4`) are refused by name:
+per-layer embeddings and KV sharing across layers have no recipe here.
+
+**Acceptance criteria (unit):**
+- The 12B derives 8 global layers (every sixth), local `(256, 8, 256)` and global `(512, 1, 128)` head geometry, scale 1.0, a V norm, softcap 30 and windows 1024 / 0.
+- The global table has 64 entries `1e6^(-2i/512)`; the local 128 `1e4^(-2i/256)`. The layout carries the local table.
+- The global pack plan is `q, k, k, k, k, o, up, gate, down`; both post norms carry `div_running`, and the Python packer's bits equal `pools.cpp`'s.
+- A config with another theta or rotation width no longer matches `hf_config_check`.
+- Both attention points are refused by the catalogue until this procedure has run (`OPEN_KERNELS_UNVALIDATED` for development), including the sliding layers that share Gemma 3 12B's shape.
+
+**Procedure (manual):** greedy decode against a dequantised reference at a
+short prompt and at a prompt past the 1024 window, the latter also against a
+reference without the window; then window-boundary positions 1023, 1024 and
+1025 against HF's `q - kv < 1024` mask, with logits compared after the cap;
+then `oflm serve` with a two-turn chat.
+
+**Result (reported upstream, openflowlm-next #225, 2026-10-27; not reproduced in Phlegm):**
+Strix Point, `FastFlowLM/gemma-4-12B-it-qat-q4_0-gguf` (the GGUF route). The
+short prompt's greedy tokens match a dequantised-GGUF reference, logit cosine
+>= 0.99996. A 1188-token prompt reaches cosine >= 0.99997; the no-window
+reference gives 0.997-0.999. `oflm serve` answers a two-turn chat, the second
+turn served from the cached prompt. The boundary positions are not reported.
+
+**Result (measured in Phlegm, 2026-10-29, development run):** Strix Halo
+(Ryzen AI MAX+ 395, NPU firmware 1.1.2.65, XRT 2.27.0 `a29919c`, Linux
+7.2.11), the GGUF route: #225's `open_qwen36_cli` at `beccd46`, kernels
+exported from Phlegm `d170281`, the same GGUF, and Google's config and
+tokenizer. The reference is an independent numpy forward over the dequantised
+GGUF, written from transformers 5.15. It uses FP32 GEMMs and FP64 RoPE and
+softmax. On the first 512-token chunk of the long prompt's document its
+perplexity is 53.65, against 54.93 from llama.cpp build 11852 on the same file.
+
+- Greedy decode: 32 of 32 tokens match the teacher-forced reference on a
+  26-token prompt and on a 1450-token prompt. Decode logit cosine is at least
+  0.99973 and 0.99962 respectively, median 0.99997 and 0.99996.
+- Every prefill position of the 1450-token prompt: median cosine 0.99993; 27
+  argmax flips, mostly near ties. Past 1024, the NPU is closer to the windowed
+  reference than to the no-window one at 425 of 426 positions. At position 1449
+  the NPU differs from the windowed reference by 3.0e-5 (1 - cos); the two
+  references differ from each other by 2.5e-2.
+- Window boundary: capped logits cannot resolve it. On the reference, a window
+  one row off moves them by at most 4.8e-5 (1 - cos) at 1023-1025, inside the
+  NPU's own 3e-5 to 1e-4 difference. Layer 0's attention output (`--dump-act`)
+  does resolve it. At all three positions the NPU is closest to HF's
+  `kv > q - 1024`, at 2.8e-6, 3.7e-6 and 3.4e-6. The alternatives each show at
+  one position: one row narrower 9.3e-5 at 1023, one row wider 1.5e-4 at 1024,
+  no window 3.9e-4 at 1025.
+- Prefill error beyond BF16 rounding: a control reference that rounds GEMM
+  inputs and K/V rows to BF16, keeping the residual in FP32, reaches median KL
+  1.6e-4, against the NPU's 2.8e-4. The control has 8 positions above KL 0.1,
+  the NPU 16. The two follow the same sensitive positions (log-KL correlation
+  0.86). The NPU's worst position, 713, has KL 4.54; the control has 1.9e-3
+  there. Per-layer act and KV dumps show the cause is not one kernel.
+  Attention recomputed on the host over the NPU's own cache reproduces its
+  output for every head at layer 22 (1 - cos <= 6e-6). The error comes from
+  cache rows written at earlier positions. From layer 21 on, the model
+  amplifies small errors at some positions, and the control does the same. In
+  the deep layers it pushes as many K/V rows past 1 - cos 1e-3 as the NPU
+  does (52 vs 50 at layer 40), some of them to 0.4-0.6. The NPU's error is
+  1.5-2x the control's at every layer and stage from layer 0, so its
+  amplified positions are more frequent and larger. Which positions blow up
+  depends on the noise.
+
+Prefill ran one token per step, at 277-325 ms/token; this kernel set has no
+`gemm_block` program. Decode ran at 293 ms/token over positions 26-57 and
+396 ms/token over 1450-1481. These timings were taken alongside other host
+load and are not benchmarks. `oflm serve` was not run. Evidence is in ignored
+`target/npu-dev/gemma4-12b-run/`; its `evidence.json` hashes the inputs,
+scripts and summaries (SHA-256 `ec966186…3919bd`).
+
+Decode profile (same day, same host load, so ratios rather than rates).
+Per-kernel traces (`OFLM_OPEN_STEP_TRACE`) show the step is the layer kernels
+back to back:
+
+- A local layer takes 6.3 ms at position 26 and 7.9 ms from 1024, where the
+  window is full. A global layer takes 6.7 ms at 26 and 12.7 ms at 3000. The
+  head takes 24 ms.
+- The KV walk is the broadcast one: about 5 GB/s on local layers and 2.1 GB/s
+  on global layers. The global rows hold the one K = V head four times.
+- `DX_STOP` builds put about 2 ms of each local layer outside weight streaming:
+  norm round trips, attention and phase waits.
+- A memtile weight ring (`DX_WRING=16`) gave the same output bits and no gain.
+- Early weight issue with that ring (`DX_WORDER=1`, which a sandwich family
+  takes only when forced) did not hang and gave the same output bits over 24
+  decoded tokens in two alternating pairs. Local-layer dispatch minima fell
+  6-9% (6.16 and 5.95 to 5.81 and 5.42 ms). The step changed by +0.1% and
+  -3.9% (322.4 and 325.9 to 322.8 and 313.3 ms) at load average 31, which is
+  within this host's noise, so it stays opt-in.
+- Timing-only runs of the q4nx 5120-byte images, which give wrong output on the
+  6144-byte GGUF pools, were 10-11% faster per layer. Fitting both formats puts
+  the weight stream at about 39 GB/s plus that 2 ms fixed cost.
+
+Block prefill (`gemma4.gemm_route`; GGUF only, on by default since the window
+check below, `DENSE_GGUF_GEMM=0` at export leaves it out). Each layer
+type has its own qkv3 and o GEMMs, its own `dx_attn.py` build and its own
+tables. The host chain reads the FFN-side sandwich norms from the consts
+(`cd_preffn` / `cd_postffn`, `upstream-patches/gemma4-block-prefill-runtime.patch`).
+Without that, the unfolded file copy of `post_feedforward_layernorm` broke
+every position.
+
+- With it, greedy decode after the 26- and 1450-token prompts gives the
+  sequential route's 32 tokens, which equal the reference's.
+- Prefill logits against the reference: median KL 3.3e-4 against sequential's
+  2.8e-4, but 31 positions above KL 0.1 against 16, and a maximum of 6.05 at
+  position 713.
+- The 1450-token prompt prefilled at 147 ms/token, against 325 sequentially.
+- Each 256-token block took 4.2-4.4 s of GEMMs and 6-27 s of single-token
+  attention dispatches, growing with the window. The host chain took 4.4 s,
+  and about 14 s of host time is unattributed.
+- Window check on the block route (1026-token prompt, so 1023 ends the fourth
+  block and 1024-1025 start the fifth). Layer 1's cached K | V rows depend on
+  layer 0's attention output at that position, so they were compared with the
+  reference's rows under layer-0 windows of 1022-1026 rows and none
+  (`gemma4-12b-ref/layer1_kv.py`, 1 - cosine). The NPU is closest to the
+  1024-row window at all three positions. At 1024 it excludes row 0 (4.2e-6
+  against 1.8e-5 with it); at 1025 it excludes rows 0 and 1 (4.7e-6 against
+  1.5e-5). At 1023 the 1023-row alternative is weaker evidence: 7.0e-6
+  against 4.4e-6 for 1024, with the two references 2.3e-6 apart.
+
+Compact GGUF pools (`gemma4.finalize_gguf_manifest`, on by default after the
+check below; `DENSE_GGUF_COMPACT=0` at export keeps the f32-scale twin). The
+f32-scale kernels round each block scale to BF16 (nearest even) on the core,
+so the GGUF view can store that BF16 in 5120-byte q4_1-law chunks and run the
+q4_1 decode, head and GEMM builds. The packer change is
+`upstream-patches/gemma4-compact-gguf-runtime.patch`. The per-layer pool
+falls from 178 to 148 MB and the head pool from 720 to 600 MB.
+
+- Every logit file matched the f32-scale twin byte for byte: 75 in three
+  alternating pairs of 24 sequential tokens, and 1540 for block prefill plus
+  32 tokens on both prompts. The patched runtime gives the unpatched one's
+  logits on the twin.
+- Sequential decode at load average 34-38: step median 326.0-331.5 to
+  288.5-293.3 ms (-11%), head 23.4-23.7 to 19.9-20.0 ms. At position 1024:
+  412.1 to 376.5 ms (-9%).
+
+Block attention on the NPU (`gemma4._attn_block`; on by default after the
+checks below; `G4_ATTN_BLOCK=0` at export or `OFLM_OPEN_ATTN_BLOCK=0` at run
+time keeps one dxB dispatch a token). The block route's attention is two BF16
+GEMMs per kv head (OPEN-PREFILL-ATTN's `attn_block`,
+`designs/attn_block/attn_gemm.py`) with the softmax on the host. Before them
+the host does what `dx.py`'s attention core does: q / k RMSNorm with the
+consts' weights, the weightless V norm, the unit score scale, the layer type's
+rotation (the global one turns 64 pairs 256 dims apart) and the sliding window.
+Q goes in as a BF16 hi / lo pair. The runtime change is
+`upstream-patches/gemma4-attn-block-runtime.patch` (prep `qkvnorm_rope`), with
+`attn_window_test` against an fp64 loop. Each product has 5 local tiers (256 to
+1280 rows, 512 rows a product, head 256) and 16 global ones (256 to 4096, 2048
+rows, head 512).
+
+- Greedy decode after both prompts gives the dxB route's 32 tokens, which equal
+  the reference's.
+- Long prompt, prefill logits against the reference, NPU products against
+  dxB: median KL 3.29e-4 for both; mean 0.0118 against 0.0205; 27 positions
+  above 0.1 against 31 and 3 above 1 against 6; maximum 4.36 against 6.05, both
+  at 713. Next-token loss 5.4865 against 5.4818 (reference 5.4901).
+- The window check above gives the same result: closest to 1024 rows at
+  1023-1025, with the same separations.
+- Adjacent runs without per-position logits, load average 33-46: 1450 tokens
+  prefilled in 81.4 s (56 ms/token) against 194.8 s (134 ms/token) for dxB.
+  Attention per block fell from 8.0-30.0 s to 2.5-4.2 s. A block is now GEMMs
+  4.2-4.4 s and 5.7-6.1 s of host stages outside the attention. That figure,
+  the CLI's residue, was first read as unattributed time on top of the host
+  tail; it contains the tail (4.2-4.4 s), GEMM tiling and read-back
+  (1.4-1.8 s) and the entry norm. All of these runs had one host thread:
+  `target/npu-dev/env.sh` exports `OMP_NUM_THREADS=1`.
+
+**Result (measured in Phlegm, 2026-10-29, development runs; host stages and
+schedule):** same machine and kernels, the long prompt, 4 decode tokens, load
+average 16-40 from another session's CPU job holding a shared CPU lease.
+Pairs alternate; each change was checked for bit identity of the prefill's
+last logits and four decode steps against the run before it. The full gate
+ran at the end: every prefill logit of both prompts (1482 and 58 files) and
+both 32-token greedy runs, byte-identical to the 1-thread NPU-attention gate
+above.
+
+- Host threads, `kernels/gemma4-12b-attnblock`, same binary, 1450 tokens:
+  1 thread 78.6 s (54 ms/token), 8 threads 41.2-42.0 s (28-29 ms/token),
+  16 threads 49.1-50.8 s. On the first host-stage build below, 4 threads took
+  40.0 s against 38.4 s at 8. The runtime's own count (32 with
+  SMT, the variable unset) took 133.6-138.4 s (92-95 ms/token) at load
+  average 18-28. Output bits are the same at every count. The dxB route at
+  16 threads took 156.3 s (108 ms/token). The runs below use 8 threads.
+- Host stages (`upstream-patches/gemma4-prefill-host-runtime.patch`):
+  - each sandwich join is one pass over a token row;
+  - the FFN activation's fp64 half (the tanh) runs while the up projection
+    does, and `h = act * up` goes straight into the down projection's tiled x;
+  - `attention_npu`'s row loops and the K / V tilers use every host thread.
+  Two pairs gave 41.3 / 41.0 s against 36.0 / 36.4 s (28 to 25 ms/token).
+  The host time outside the attention fell from 1.2-1.3 s to 0.5-0.7 s a block.
+- One hardware context for every attention product of both kinds (recipe
+  `gemma4.gemm_route`): the 42 xclbins differ only in build stamps by the
+  export's own test (`xclbin_equivalent`). Each local layer's P.V dispatch
+  stops paying a context switch (3.9 against 0.17-0.33 ms). Two pairs: 35.7 /
+  36.1 s against 34.7 / 35.2 s.
+- Dense layer-major schedule (`step_gemm_prompt_dense`): every block's qkv3
+  GEMM, then every block's attention in order, then the rest, so a layer
+  switches context twice instead of twice a block. Two pairs against
+  `--block-major`: 35.2 / 34.4 s against 33.4 / 32.4 s (22-23 ms/token). The
+  o projection takes 5.8 ms in the GEMM context and 9.6 ms after a switch.
+- Of the layer-major run's 32.4 s, GEMM dispatches take 23.8 s (73%) and
+  attention 5.5 s, 2.8 s of it on the host; the remaining host stages take 3.1 s.
+  The q4 GEMMs run at about 1.4 TFLOPS (`gemm_n15360_k3840`: 15.1 GMAC in
+  21.2-21.8 ms).
+
+**The bfp16 prefill route is the default (2026-10-30).** The GGUF view's
+`gemm_block` runs the same five projections on `designs/gemm_bfp16`
+(OPEN-PREFILL-BFP16). That route is prefill mode `fast`, the default. The q4
+route above is the `lean` variant (`--prefill-mode lean`,
+`OFLM_OPEN_PREFILL_MODE=lean`), unchanged, for users who want its accuracy.
+Each weight is its pool ops' tensors, read from the GGUF's own blocks at load,
+stacked in the pool's row order (q, the four `k_proj` copies, v) and padded
+to whole 1024-row groups with zero blocks (o and down: 3840 to 4096 rows).
+The activations are packed to bfp16 on the host. `act * up` goes straight
+into the down projection's operand. The attention products, host stages and
+schedule are the q4 route's. The set is manifest_version 4 in the GGUF
+section. `G4_BFP16=0` at export emits the q4 route alone, at version 1. The
+runtime side is `upstream-patches/gemma4-bfp16-prefill-runtime.patch`.
+
+Gates, declared before the first model run:
+- every shape's output equals the product of its decoded operands;
+- lean's logits and greedy tokens are byte-identical to the q4 route's gate;
+- on both prompts, fast's teacher-forced NLL is within 1% of lean's, and its
+  top-1 agreement with the FP32 reference is at most 5 points lower.
+
+**Result (measured in Phlegm, 2026-10-30, development runs):** same machine,
+kernels `kernels/gemma4-12b-bfp16` (the ag1 set plus the six bfp16 GEMMs),
+8 host threads, load average 48-58 from another session's CPU jobs.
+
+- Kernels: all six shapes (`make_test.py`, random operands, M = 256) match the
+  decoded-operand product exactly (rel_fro 0; `n4096_k15360` 8.2e-10, fp32
+  sum order) and the float product to 8.7e-3. They take 0.84-2.67 ms (min of
+  the last four of five runs), 8.8-12.1 TFLOPS counting the padded rows;
+  `n15360_k3840` takes 2.60 ms against the q4 GEMM's 21.2-21.8. The six
+  xclbins differ only in build stamps, so they share one context.
+- Lean, every prefill logit of both prompts (1482 and 58 files) and both
+  32-token greedy runs: byte-identical to the q4 route's gate.
+- Fast against the FP32 reference, long prompt (1450 positions; lean in
+  brackets):
+  - NLL 5.4711 (5.4865; reference 5.4901), -0.28%;
+  - top-1 agreement 0.949 (0.974);
+  - KL median 3.2e-3 (3.3e-4), mean 0.044 (0.012), 84 (27) positions above
+    0.1, 13 (3) above 1, maximum 6.92 at 992 (4.36 at 713).
+  - Past the 1024-row window the figures are similar: KL median 3.3e-3
+    (3.8e-4), top-1 0.953 (0.970). KL at positions 1021-1027 is 6e-6 to
+    2.0e-2 (4e-7 to 1.1e-3).
+- Short prompt (26 positions): NLL 6.7982 (6.8115; reference 6.7622), top-1
+  25 of 26 (26), KL maximum 0.06 (0.07).
+- Greedy 32 tokens after both prompts: identical to lean's and the
+  reference's.
+- Both gates pass. Fast is about 10x further from the reference than lean by
+  median KL, and its KL tail is heavier.
+- Prefill, 1450 tokens, alternating pairs: fast 18.8 / 17.8 s (12-13
+  ms/token) against lean 41.8 / 42.4 s (29 ms/token), 2.3x. The lean figure
+  was 32.4-33.4 s at load 16-40 the day before, so these absolutes are
+  load-inflated; only the ratio is comparable. The short prompt (one block)
+  takes 3.3-4.2 s against 6.4-7.7 s.
+- Where fast's 18.8 s goes:
+  - The GEMM column is 6.6 s. The up GEMM's mean is 7.9 ms against a 2.5 ms
+    minimum, because it now waits for the host's fp64 GELU (~10 ms a
+    block), which no longer fits under it.
+  - The attention column is 8.6 s.
+  - The other host stages are 3.6 s.
+- Loading: fast 19-24 s against lean 14-16 s (one fast run 35 s). The
+  bfp16 weights are about 12.6 GB (9 bytes per 8 weights). They replace the
+  q4 route's per-layer GEMM weight copies, about 6.8 GB, which `lean` makes
+  from the pool. Sampled `Shmem` rose 21.1 GB under fast against 15.8 GB
+  under lean with the weights resident, 5.3 GB more. The process RSS
+  (6.6 GB) does not see NPU buffers.
+
+**The prefill pipeline (2026-10-30).** Four changes to the runtime and one to
+the kernel set, in `upstream-patches/gemma4-prefill-pipeline-runtime.patch`:
+
+- **Step-major layers.** The dense layer-major prompt now runs each step over
+  every block (`dense_layer_staged`): qkv3 for every block, with each block's
+  attention host half under the next block's GEMM. Then the attention
+  products for every (block, kv head), then o, up, gate and down over the
+  blocks in pairs. One run is outstanding at a time, and every x, y and
+  attention global has a `#1` twin, so the host fills or reads one while the
+  NPU runs the other. Each block sees step_gemm_block_layer's operations on
+  the same data. `OFLM_OPEN_STAGE_MAJOR=0` restores the old stages.
+- **fp32 GELU on the bfp16 route.** The act runs in fp32 on AVX2, fused with
+  `act * up` and the encode (`gelu_bfp16_a`), as `g / (1 + exp(-2z))` without
+  the tanh form's cancellation. `OFLM_OPEN_GELU32=0` keeps the fp64 act; lean
+  is unchanged. The A-operand encoders now write in memory order.
+- **Stacked scores.** `attn_block.kernels_shl` (21 new streams `ag_shl*`, on
+  the `ag` image, AG_M = 2m) puts Q's hi and lo halves in one scores product
+  of twice the rows, so each (block, kv head) takes two dispatches, not three.
+  `OFLM_OPEN_ATTN_SHL=0` keeps three.
+- **Load.** The `bfp16_gemm` packer no longer divides per block, and a
+  pack-built weight zeroes only its padding rows (`pools::unwritten`), not
+  the whole buffer first.
+- **`accurate`** is another name for `lean` (OPEN-PREFILL-MODE).
+
+Gates, declared before the runs:
+- the schedule and the stacked scores leave every prefill logit and both
+  32-token greedy runs byte-identical, fast (with the fp64 act) and lean;
+- the fp32 GELU passes the bfp16 route's own gates (NLL within 1% of lean's,
+  top-1 at most 5 points below), and its distance from the fp64 act is
+  reported.
+
+**Result (measured in Phlegm, 2026-10-30, development runs):** kernels
+`kernels/gemma4-12b-shl` (the bfp16 set plus the 21 `ag_shl` streams),
+binaries `pipe1` (01f6aa44) and `pipe2` (a0797d80, which the patch's
+sources rebuild exactly), 8 host threads, load average 33-40.
+
+- Bit identity: fast with the fp64 act on the new schedule, against the
+  morning's fast route, 0 of 1482 (long) and 0 of 58 (short) dumps differ.
+  Lean 0 of 1482, `accurate` against lean 0 of 58. Stacked scores against two
+  products: fast 0 of 1482 and 0 of 58, lean 0 of 1482. The weights from the
+  new packer are therefore the old ones too. Host unit tests: the reordered
+  encoders and the vector exponent maximum give the same bytes.
+- The fp32 GELU on real activations: 0-3 of the 3.9 M A-operand mantissas of
+  a layer's block differ from the fp64 act's, each by one (short prompt, all
+  48 layers, a one-off probe). The model amplifies even that: KL(fp64 act ||
+  fp32 act) has median 2.2e-3 on the long prompt and 1.2e-3 on the short.
+  Against the FP32 reference, long prompt (fp64 act; lean in brackets):
+  - NLL 5.5141 (5.4711; 5.4865), 0.50% above lean's;
+  - top-1 0.952 (0.949; 0.974);
+  - KL median 3.0e-3 (3.2e-3), 69 (84) positions above 0.1, 10 (13) above 1,
+    maximum 7.08 at 992 (6.92);
+  - KL at positions 1021-1027 is 1e-5 to 2.5e-2.
+  Short prompt: NLL 6.7761 (6.7982; lean 6.8115), top-1 25 of 26. Both
+  32-token greedy runs equal lean's. The gates pass. The two acts are about
+  equally far from the reference, and the difference between them is the
+  size of the bfp16 route's own error.
+- Prefill, 1450 tokens, alternating in one run (pipe2):
+  - old stages with the fp64 act: 16.3 / 16.1 s (11 ms/token);
+  - new, two scores products: 10.0 / 9.7 s;
+  - new, stacked scores: 10.0 / 9.2 s, and 9.3 s traced (6-7 ms/token).
+  - 1.6-1.75x in all. The stacked scores take the attention column from
+    4.7-4.9 s to 4.1-4.8 s, which is within this load's spread of the total.
+  - Lean: 37.5 s old against 28.4 s new (1.32x). A pipe1 pair gave 37.4 /
+    37.7 against 29.8 and 61.8 s; the 61.8 s run's host stages were 3-10x
+    slower than its neighbours' (mid 29.5 s against 3.2 s), from other load.
+- Where 9.2 s goes (stacked, pair b): the attention column 4.1 s, the host
+  blocked on GEMMs 1.6 s, and 3.5 s of host work in the GEMM steps that the
+  NPU does not cover. Inferred, not timed per step: the o and qkv3 GEMMs take
+  0.8-1.4 ms, less than the host work after each. The local layers'
+  attention dispatches average 0.6-1.0 ms against 0.2-0.5 ms minima, and the
+  host waits on them, not they on it.
+- Loading: fast 17-18 s with the new packer, against 20 s for pipe1 at the
+  same load; lean 14-15 s. The packer's microbenchmark on layer 0 gave 12.8
+  against 52.8 ms for gate_proj, the same bytes. The rest of the load is the
+  decode pools, the head and the reads.
+- Memory: sampled `Shmem` peaks 22.3 GB above the run's floor on the new
+  schedule against 22.1 GB on the old (fast) and 16.7 against 16.6 GB
+  (lean): the twins add about 0.15 GB.
+
+**Host copies cut (2026-10-30, later).** Four more changes, none to the
+arithmetic:
+- attention_prep takes each position's rope angles once, not once a head;
+- up writes its own output pair, so gate's post reads it in place;
+- gate's post encodes h straight into its block's down input, and gate
+  reuses the x twin up packed;
+- qkv3's rows go straight into q, k and v, and the stacked scores' softmax
+  adds hi and lo as it reads them.
+`OFLM_OPEN_PIPE_LOG=1` prints each step's host stage and post time and its
+wait on the NPU.
+
+**Result (measured in Phlegm, 2026-10-30, development runs, load average
+33-37):** binary `pipe4` (3dba4894), kernels `gemma4-12b-shl`.
+- Every prefill logit unchanged: fast 0 of 1482 and 0 of 58 dumps differ
+  against the earlier fast runs, lean 0 of 1482. The angle tables alone
+  (`pipe3`) also gave 0 of 1482 and 0 of 58. Host unit tests: the row parts
+  and the summed softmax match the paths they replace bit for bit.
+- Prefill, 1450 tokens, alternating with `pipe2`: 9.7 / 9.4 s against 10.0 /
+  10.1 s, 4-7% faster.
+- The host now mostly waits on the NPU: 1.9-2.0 s blocked on GEMMs and 1.9 s
+  on attention products, against 1.5-1.6 s and 1.7 s with `pipe3`. Each kernel runs
+  slower inside the prefill than alone (`--bench-kernel`, same machine, mean):
+  - `ag_pv1280_local`: 0.73 ms inside against 0.33 alone;
+  - `ag_shl1280_local`: 1.07 against 0.69;
+  - `gemm_bfp16_n15360_k3840`: 3.0-3.3 against 2.61.
+  Where the difference comes from is not measured. Candidates are memory
+  traffic and package power from the host work running beside each dispatch,
+  and from the other session's processes.
+- Host threads on this schedule, two interleaved runs each: 4 threads 9.4 /
+  9.2 s, 6 9.4 / 9.0, 8 9.4 / 9.2, 12 10.3 / 11.5. Four to eight are equal
+  within this load's spread; twelve is slower.
+- The attention products run at 1.1-1.4 TFLOPS alone (`ag_shl1280_local`
+  0.67 GFLOP in 0.49 ms minimum), against 8.8-12.1 for the bfp16 GEMMs.
+
+**Decode: the Q4_0-native view (2026-10-30, evening).** The GGUF view's pools
+now default to a third chunk law: 4608 bytes, holding the codes and the bf16
+`d` plane with no min plane. The cores form `m = -8 d` themselves, which is
+exact in bf16, so every product equals the compact view's. Only Q4_0
+tensors fit; the QAT GGUF is all Q4_0, and the packer refuses anything else.
+`G4_Q40=0` at export gives the compact view. The kernels are `dx_q40`,
+`dxg_q40`, `lm_head_q4_q40` (`GEMV_Q4_0_NATIVE`) and the lean route's six
+GEMMs (`GQP_FMT=q4_0`, `GQD_Q4_0`). The runtime side is
+`upstream-patches/gemma4-q40-gguf-runtime.patch`. A layer's pool is 127-139
+MB instead of 141-155, and the head 566 MB instead of 629.
+
+Gates, declared before the runs: every prefill and decode logit byte-identical
+to the compact view's (fast short and long, lean long), and the compact set
+unchanged on the new binary.
+
+**Result (measured in Phlegm, 2026-10-30, development runs, load average
+17-29 from other sessions' CPU jobs):** binary `q40` (207b6315; the shipped
+build `q40b` differs only in an error message), kernels
+`kernels/gemma4-12b-q40`, against `pipe4` on `kernels/gemma4-12b-shl`.
+- Profile first (`--bench-decode`, compact view): a step is all dispatch
+  time (host residue 0.6 ms). A local layer streams 134 MB in 3.7-4.6 ms,
+  29-36 GB/s; the head 601 MB in 14.9-16.8 ms, 36-40 GB/s. Context switches
+  do not show: the real walk is no slower than each layer alone.
+- The layers are stream-bound: with the GEMV arithmetic compiled out
+  (`DX_NULL=1`, `kernels/gemma4-12b-null`), a local layer alone took 4.56-4.61
+  ms against 4.23-4.41, and the step 233.5 against 233.9-240.9 ms.
+- The memtile weight ring with early weight issue (`DX_WRING=16
+  DX_WORDER=1`, `kernels/gemma4-12b-wo`) gave the same bits (25 short and 17
+  long dumps) and no gain: 64-token decode 251 / 242 against 225 / 241
+  ms/token. It stays off.
+- Q4_0-native: fast short 0 of 58, fast long 0 of 1482, lean long 0 of 1482
+  dumps differ; the compact set on the new binary 0 of 58.
+- Timing, alternating: 64-token decode 240 / 238 against 256 / 255 ms/token
+  (4.2 against 3.9 tok/s, -6.5%). Decode after the 1450-token prompt 313 /
+  318 against 335 / 334 ms. `--bench-decode` step at position 26: 240 against
+  256 ms; at 1024: 309 against 330. Lean prefill 28.0 / 27.9 against 27.2 /
+  27.5 s, within this load's spread or slightly slower. The bytes fell 10%;
+  the time 6-7%.
+- The KV walk at depth, with the attention arithmetic compiled out
+  (`ATTN_NULL=1`, `kernels/gemma4-12b-anull`), one layer alone: a global
+  layer takes 6.96 against 5.59 ms at position 1450 and 10.69 against 6.23
+  at 3000. Its attention arithmetic, about 1.5 us a cached row, is the
+  larger cost: about 36 ms a token at 3000 over the 8 global layers. A local
+  layer's 1024-row window streams 8 MB at about 10 GB/s, about 0.8 ms; its
+  arithmetic adds 0.2-0.9 ms. The full set's step is 230 ms at position 26,
+  327 at 1450 and 360 at 3000; the null set's 254, 282 and 274.
+
+**Result (measured in Phlegm, 2026-10-30 20:42-20:48, quiet machine):** `dibs
+run --measure` CLEAN before and after, load average 8.3 falling to 1.5,
+nothing else on the NPU. Ryzen AI MAX+ 395 (Strix Halo), Linux
+7.2.11-200.fc44 with the in-tree `amdxdna` (no version string); `xrt-smi`
+failed, so the NPU power mode is unrecorded. Binaries `pipe4` and `q40b`,
+kernels `gemma4-12b-shl` and `gemma4-12b-q40`, 8 host threads
+(`target/npu-dev/gemma4-12b-idle-run.sh`, results in
+`gemma4-12b-run/idle/`).
+- Fast prefill, 1450 tokens, three runs after a warm-up: 3.91 / 3.87 / 3.83
+  s (about 375 tokens/s), against 9.4-9.7 s at load 33-37. Weights resident
+  in 11.2-11.5 s, against 17-18.
+- Lean prefill, one run each: 17.5 s compact, 18.2 s Q4_0-native.
+- Decode, 64 tokens after the short prompt, alternating: compact 193 / 191 /
+  191 ms/token (5.2 tok/s), Q4_0-native 181 / 179 / 182 (5.5 tok/s, -6%).
+  Traced: 191.8 against 177.1 ms a step at position 26 and 246.2 against
+  231.6 at 1024 (4.0 and 4.3 tok/s). After the 1450-token prompt, compact
+  decode takes 250-253 ms/token.
+- Per dispatch, compact against Q4_0-native (blocked time, position 26): a
+  local layer 3.48 against 3.18 ms (about 38 GB/s either way), a global
+  layer 4.57 against 4.35. The head's minimum is 12.6-13.0 ms in both,
+  whatever its bytes.
+- Kernels alone (`--bench-kernel`, mean): `ag_shl1280_local` 0.33 ms,
+  `gemm_bfp16_n15360_k3840` 1.65 ms (about 18 TFLOPS) and `n4096_k4096` 0.53
+  ms, against 0.69, 2.61 and 0.89 ms at load 33-40: the load slowed the
+  kernels themselves by 1.6-2.1x. Inferred, not measured inside a quiet
+  prefill: much of the in-prefill slowdown reported above is that load.
+
+**Decode attention at depth (2026-10-30, night).** A quiet profile came first
+(`target/npu-dev/gemma4-12b-depth-probe.sh`, `--bench-decode 7` minima,
+binary `q40b`; `dibs run --measure` CLEAN before and NOISY after, when a
+dotnet build started; load average 0.2-5.7 at the runs). On the compact set a
+global layer took 3.96 / 4.95 / 6.35 / 8.98 ms at positions 26 / 1024 / 2048
+/ 4000, 1.26 us a cached row, and a local layer 3.32 ms at 26 and 4.42-4.48
+at the full 1024-row window. With the attention arithmetic compiled out
+(`ATTN_NULL=1`), the broadcast stream alone cost 0.29 us a global row and
+0.58 ms a local window. At 1024 the local layers were most of the walk: 40
+times 1.1 ms. The step took 189 / 240 / 255 / 278 ms.
+
+The decode layer's attention (`recipes/gemma4.py` `dx_attention` and
+`dx_geometry`, picked for the dx builds by `G4_DX=1`) now runs on 8 cores of
+2 heads on row 4, their og joined in memtiles. Each core takes 4 cached rows
+a call and reads only its own kv heads of the window on a shim channel of
+its own (OPEN-ATTN-KVSLICE). The local layer's 8 kv heads go in 4 shared
+streams of 2, its sliding window included; the global layer's two copies of
+its one kv head go in 2. A local core takes its half of a 4-head q element
+(`attn.h` ATTN_QLOCAL). The block kernel beside the single-row one overflowed
+program memory by up to 448 B at 2 rows a call. attn.h's integer scalar
+routines (ATTN_INTFP) and one 32-lane exponential (ATTN_EXP32) fix that;
+both leave every bit as it was. At 4 rows 656 B remain. The block prefill's
+attention dispatch (`dx_attn.py`) keeps 4 cores and one row. The manifest's
+`dx_local` and `dx` carry `kvslice 4`; the runtime side is
+`upstream-patches/gemma4-kvslice-runtime.patch`, checked by
+`kvslice_patch_test`. `G4_ACORES=4 G4_RB=1 G4_KVSLICE=0` gives the old walk.
+
+Gates, declared before the runs: every prefill logit byte-identical (the
+prefill does not run dx). The head split and the windows must leave every
+decode logit as it was. Rows a call change the online softmax's rounding, so
+there the decode logits must be no further from the independent reference
+than the old kernel's, with the same greedy tokens. Prompts: short (25
+tokens + 32), the long one (1450 + 32) and its first 1000 tokens + 40, which
+decodes across the window boundary. All on binary `kvs1` (c0ec6b37).
+
+**Result (measured in Phlegm, 2026-10-30 22:50 to 2026-10-31 00:30):**
+- Prompt dumps byte-identical in every run (26, 1000 and 1450 of each).
+- Byte for byte, decode included: 8 cores at one row with the broadcast
+  window equal the old kernel (39 of 39 at 1000+). Per-core windows equal
+  the broadcast at 2 rows. 16 cores equal 8, at 2 rows and at 4. The
+  default-configuration export (`kernels/gemma4-12b-dec`: the same 26 core
+  programs and `insts.bin` as the probe set) matches on short and long.
+- Against the reference (`gemma4-12b-ref/compare_g4.py`), decode positions,
+  min / median cosine at 1 / 2 / 4 rows a call. Short: 0.999479 at all three;
+  medians 0.9999538 / 0.9999478 / 0.9999437. Long: 0.997748 / 0.997786 /
+  0.997782; medians 0.9998607 / 0.9998726 / 0.9998643. 1000 + 40: 0.935690 /
+  0.964017 / 0.963989; medians 0.9998785 / 0.9998843 / 0.9998839. Greedy
+  tokens were identical everywhere: 32, 40 and 32. On 1000 + 40, at 1006 the
+  NPU at every setting picks token 100 over the reference's 101 (margin
+  0.165). Every setting strays at 1007 (cosine 0.964). At 1008-1009 the old
+  kernel strays most: 0.936 / 0.972, against 0.991 / 0.988 at 2 rows and
+  0.965 / 0.982 at 4. Reference: `ref-b1000-forced`, numpy over the prompt
+  and the 39 shared greedy tokens.
+- Timing, two `dibs run --measure` units, CLEAN before and after, load
+  average 0.7-3.1 (`gemma4-12b-run/wide-time/`, `w8r4-time/`). Plain decode
+  in ms a token, two runs each:
+
+| kernel | 64 after the short prompt | 32 after the 1450-token prompt |
+|---|---|---|
+| old (4 cores, 1 row, broadcast) | 179, 179; 182, 182 | 240, 237; 237, 237 |
+| 8 cores, 2 rows, windows | 183, 182; 184, 183 | 205, 205; 204, 206 |
+| 16 cores, 4 rows, windows | 193, 192 | 201, 201 |
+| **8 cores, 4 rows, windows (default)** | 184, 185 | 199, 200 |
+
+- `--bench-decode` step, old against the default (second unit): 189.0 /
+  180.8 ms at 26, 238.0 / 205.9 at 1024, 251.7 / 210.3 at 2048 and 264.4 /
+  206.9 at 4000. At 4000 that is 3.8 against 4.8 tok/s. One layer at 4000: a
+  global layer 8.99 against 5.32 ms (0.38 us a cached row); a local one 4.24
+  against 3.40.
+- 16 cores were as fast at depth and slower at the start. Each switch into a
+  layer's context reloads every attention core's program. In the walk a
+  global layer, the one after each switch into its context, took 1.5-1.8 ms
+  more than alone at 16 cores, 0.7-1.0 at 8 and 0.4-0.7 at 4. At the start
+  of a context the default costs 1-2% (3-5 ms a token).
+
+**Open:** the `model.q4nx` route has not run. FLM's 12B package stores 16-row
+signed-q4 tiles (2304 B), a 16-row q8 head (4352 B) and a BF16 embedding
+table; both packers (`pack.q4_chunks_of`, `pools.cpp`) read 5120, 8704 and
+4736-byte chunks only, and the plan packs the head as q4 (`gemma4-text-kernels.md`). Also open: catalogue
+validation, vision and audio. Block prefill is GGUF-only. Its softmax and
+layer tail stay on the host, and its KL tail is still heavier than sequential
+decode's (more so on the default bfp16 route). On the step-major schedule a
+prefill is mostly NPU time: the attention products (about 3,900 small
+dispatches for 1450 tokens, at about a tenth of the GEMMs' rate) and every
+kernel's slowdown inside the prefill against alone. The step-major schedule
+has run only on Gemma 4: the other dense families reach it only through
+`OFLM_OPEN_DENSE_LAYER_MAJOR=1`, ungated. Runs that source `env.sh` must
+set `OMP_NUM_THREADS`. The best count is not settled: 8 measured best under
+other load, and the quiet-machine run used 8 without a sweep. In Phlegm, `oflm serve`'s two-turn chat has not
+run. The source of the NPU's 1.5-2x per-stage error over BF16 rounding is
+unknown. The procedure's logit form of the boundary check cannot detect a
+one-row window error. Decode at depth: a global layer after a switch into
+its context takes 0.7-1.0 ms more than alone, 8 times a token, and it still
+grows 0.38 us a cached row. The head did not speed up with
+fewer bytes on the quiet machine; why is not measured. Lean prefill on the
+Q4_0-native view was 3.5% slower in the one quiet pair.
+
+### OPEN-FAMILY-GEMMA4-MOE: Gemma 4 26B-A4B's text decoder: the 12B's attention and a routed-expert block
+**Applies to:** Phlegm (`open_kernels/recipes/gemma4.py`, `spec.py`, `designs/gemma4_moe/` (`dxm.py`, `gm.py`, the `gm8.py` probe), `designs/dense/dx.py`; the runtime clone's `gemma4-moe-runtime.patch` and `gemma4-moe-decode-runtime.patch`)
+**Test category:** manual (needs the NPU and the GGUF); the derivation, the padding, the pool plan and the program are unit-tested in `tests/test_gemma4.py`
+
+Gemma 4 26B-A4B (`gemma4` / `gemma4_text`, `enable_moe_block`) shall run on the open
+runtime from Google's QAT Q4_0 GGUF. Its attention is the 12B's (OPEN-FAMILY-GEMMA4),
+built once per layer type on `dx.py` with the decode attention at depth (8 cores, 4 rows a
+call, per-core KV windows). Every layer adds a routed-expert block beside the dense MLP.
+
+How 26B-A4B differs from 12B. Sources: Google's `config.json` (base and `-it`
+identical in `text_config`), the GGUF's metadata and tensor table, transformers
+`modeling_gemma4.py` (`Gemma4TextDecoderLayer`, `Gemma4TextRouter`,
+`Gemma4TextExperts`) and llama.cpp's `src/models/gemma4.cpp`, which agree on every
+point below.
+
+| | 12B (`gemma4_unified`) | 26B-A4B (`gemma4`) |
+|---|---|---|
+| hidden | 3840 | 2816 (11 k-tiles; 4 cores of 64-row bands, as the 12B) |
+| layers | 48: 40 sliding, 8 global | 30: 25 sliding, 5 global (layers 5, 11, 17, 23, 29) |
+| q heads | 16 | 16 |
+| sliding layers | 8 kv heads, head dim 256, window 1024, theta 1e4, full rotation | the same |
+| global layers | 1 kv head, head dim 512, K = V | **2 kv heads**, head dim 512, K = V (`attention_k_eq_v`; no `attn_v`) |
+| global RoPE | proportional, 0.25 of 512 (64 pairs), theta 1e6 | the same |
+| dense MLP | GeGLU-tanh, 15360 | GeGLU-tanh, **2112**, in every layer |
+| routed experts | none | **128 experts, top 8, width 704**, GeGLU-tanh, no biases |
+| shared expert | none | none besides the dense MLP, which has its own norms (below) |
+| vocab / head | 262144, tied, cap 30 | the same; the GGUF's `token_embd` is **Q6_K** |
+| GGUF tensors | Q4_0 projections | Q4_0 projections and experts; F32 norms, router, scales |
+
+The block, per layer, with `res = x + post_attention_norm(attn(input_norm(x)))`:
+
+- dense MLP: `t1 = post_ffw_norm_1(mlp(pre_feedforward_layernorm(res)))`.
+- router (`ffn_gate_inp`, F32 [128, 2816]): its input is `res` itself, RMS-normed
+  without weight, times `router.scale` (GGUF `ffn_gate_inp.scale`, F32 [2816], stored
+  raw) and `2816^-0.5`. Softmax over all 128 logits, the top 8, renormalised to sum 1,
+  then each times `per_expert_scale[e]` (GGUF `ffn_down_exps.scale`, F32 [128]).
+- experts: input `pre_ffw_norm_2(res)`. `ffn_gate_up_exps` is Q4_0 [128, 1408, 2816], gate
+  rows first; `ffn_down_exps` is Q4_0 [128, 2816, 704]. `m = sum_e w_e down_e(gelu_tanh(gate_e) * up_e)`.
+- output: `y = (res + post_feedforward_layernorm(t1 + post_ffw_norm_2(m))) * layer_scalar`.
+
+`layer_scalar` folds into the post-attention and post-FFN norms by `div_running`, as on
+the 12B. The router's norm, `pre_ffw_norm_2`, `post_ffw_norm_1` and `post_ffw_norm_2`
+all read normalised values or a residual carried at one scale, so none of them takes the
+fold.
+
+Shapes the kernels need. 2112 and 704 are not whole k-tiles, so the dense MLP pads to
+2304 (36 bands over 4 cores) and the experts to 768 (12 bands, 3 k-tiles) with zero
+rows and columns. A zero gate row gives `gelu(0) * up = 0`, and a zero down column reads
+it, so the padding adds nothing to the products. With 768 rows, an expert's gate (or up)
+and its down hold the same number of chunks, as `moeroute2`'s geometry requires.
+
+**Acceptance criteria (unit):**
+- the 26B config derives a `gemma4` spec with 128 experts, top 8, expert width 704 and 2 global kv heads; E2B / E4B (per-layer inputs or KV sharing) are still refused.
+- the dense MLP pads to 2304 and the experts to 768; the 12B's recipe, pool plan and builds do not move.
+- the pool holds the experts from byte 0 (gate | up per expert, then the down slices), the attention and dense MLP after them, and every offset fits a 32-bit fill word.
+
+Block prefill (2026-11-03, on by default; `G4_MOE_BATCH=0` drops the kernels; `gemma4-moe-block-runtime.patch`): a
+`gemm_block` of kind `dense` per layer type: the five q4 GEMMs on the GGUF's Q4_0-native pool
+(qkv3, o, gate, up, down at the padded 2304; `gemm_q4_prefill`, T = 256), the attention as the
+`attn_block` products (no dxB build), then the layer's close on the host: `t1`, the router over
+the f32 residual, the experts through `designs/gemma4_moe_batch/mb4.py` (each expert streamed
+once per up to eight tokens, a transposed product, the weight codes dequantised to bf16 on the
+core; y leaves in its own [rbg][half][row] order), and the combine. Eight tokens share an
+expert visit, so the expert stream reads each expert's bytes once per eight tokens.
+Default since 2026-11-03: a default export's manifest equals the gated `dxm` + `mb` set's (build
+keys aside); that set is the model dir's `open_kernels/` (the 10-31 set kept as
+`open_kernels.1031`), and `phlegm run` (prefill route `auto`) takes the block route through a bridge
+built from the block runtime (`bridges/gemma4moe-blk`): a ~700-token prompt plus load 37 s against
+105 s with `--prefill-route sequential` (development, one run each).
+
+mb4 rounding mode (2026-11-08): mb4 set the core's rounding mode only in its gelu step, so on the first dispatch after a
+context change (every layer's first `mb` dispatch of a block) each core's first gate and up bands rounded their
+dequantised weights to bf16 in the core's reset mode (OPEN-FAMILY-XING found it in `xmb`). `mb4_zero_ug.cc` now sets
+conv_even first; the core ELFs differ by that one `mov crrnd, #0xc` (program 14400 / 16384, data 53248 / 65536), the
+instruction streams are unchanged. The harness (16 slots, random Q4_0 blocks), one dispatch after the context load: y rel
+3.89e-3, h 3.44e-3 before, 3.24e-3 / 2.92e-3 after = the later dispatches', bit for bit. A token's logits no longer depend on
+the other tokens of its block (the 1450-token prompt against the 1482-token forced one: positions 1283-1449 differed by up
+to 11.8 in a logit before, all 1450 bit-identical after). The gate, paired on one binary (the before run reproduces the
+11-03 `blkgate` dumps bit for bit): short 32 / 32 greedy = llama.cpp, prompt KL(ref32 || npu) median 6.4e-4 -> 5.4e-4, max
+.68 -> .17, flips 1 -> 0; long prompt KL median 1.35e-2 -> 1.24e-2 (the bf16 control 1.26e-2), mean .0639 -> .0641, flips
+147 -> 138 (control 136), and the 32 greedy tokens now equal llama.cpp's all the way (17 / 32 before, the 0.374 / 0.371
+near tie); the 1482 tokens prefilled whole: median 1.27e-2 -> 1.17e-2 (control 1.19e-2), flips 143 -> 138 (control 137).
+The model dir's set is the rebuilt one (old set kept as `open_kernels.prefix-rnd`).
+
+**Procedure (manual):** greedy tokens against llama.cpp on the same GGUF; every prefill
+position's log-KL against an independent fp32 reference and against a BF16-rounding
+control; a prompt past the 1024-row window; `phlegm run` and `phlegm serve`.
+
+The route, per layer and one token a step (`recipes/gemma4.py`, the `MOE_*` block):
+
+1. `dx_local` / `dx`: the 12B's `dx.py` at 8 attention cores, 4 rows a call and per-core
+   KV windows. Its consts put `post_ffw_norm_1` (unfolded) where the 12B has
+   `post_feedforward_layernorm`. The dispatch leaves `res` at `AD_RES` and
+   `t1 = post_ffw_norm_1(mlp)` at `AD_T2`. Its own `xres = res + t1` is overwritten.
+2. `gemma4_route` (host): the router and `pre_ffw_norm_2`. It writes bf16 `xm2` and the
+   eight weights into `act` and patches `gm_moe`'s expert fills (`moeroute2`).
+3. `gm_l` / `gm_g` (`designs/gemma4_moe/gm.py`'s 4 cores): each takes 3 gate | up bands of
+   each expert, one fill per expert, then 11 down bands summed over the experts. Since
+   2026-11-01 these cores sit inside each layer type's dx image on its free Tile(4..7, 2)
+   and shim columns 4-7 (`designs/gemma4_moe/dxm.py`, `MOE_DESIGN = "dxm"`), as the image's
+   second instruction stream, so a layer runs in one hardware context (R-0003). The stream
+   takes dx's six buffer arguments and reads `pool` and `act`. The two streams of an image
+   are built together, and their xclbins must agree apart from build stamps.
+4. `gemma4_combine` (host): `xres = res + post_feedforward_layernorm'(t1 +
+   post_ffw_norm_2(m))`, with the folded layer scalar. `moe_parts` > 1 sums that many
+   partials of m first (the `gm8` probe's layout).
+
+The pool holds the experts from byte 0 (467 MB a layer, 508 MB in all). The head is the
+Q6_K embedding requantised at load to `lm_head_q8`'s bf16-scale chunks. The runtime change
+is `upstream-patches/gemma4-moe-runtime.patch`. Budgets: `gm_moe` uses 8976 of 16384 B of
+program memory and ends its L1, stack included, at 47,328 of 65,536 B. `dx_q40` and
+`dxg_q40` keep 656 B and 720 B of program memory free, as the 12B's do, and end their L1 at
+59,680 and 56,320 B.
+
+**Result (measured in Phlegm, 2026-10-31, development runs):** Strix Halo, NPU firmware
+1.1.2.65, Linux 7.2.11, the runtime clone `target/npu-dev/gemma4-moe-runtime` (binary
+sha256 `972329ff...`, manifest `f849ee19...`), Google's QAT Q4_0 GGUF (sha256
+`3eca3b8f...`). The reference is the 12B's numpy forward over the dequantised GGUF,
+extended with this block and a Q6_K reader (fp32 GEMMs, fp64 RoPE and softmax). The
+control is the same forward with bf16 GEMM inputs and K/V rows. llama.cpp is build 12015
+on the CPU. Positions past the prompt are teacher-forced on llama.cpp's tokens.
+
+- 26-token prompt: the 32 greedy tokens equal llama.cpp's and the reference's. Decode
+  logit cosine is at least 0.99835, median 0.99999. Prompt KL median 6.8e-4 against the
+  control's 7.7e-4; decode 6.1e-8 against 7.8e-8. Neither has an argmax flip.
+- 1450-token prompt: the 32 greedy tokens equal llama.cpp's and the reference's. Decode
+  cosine is at least 0.99916.
+- Prompt KL over the 1450 tokens, NPU against the control:
+
+| | NPU | control |
+|---|---|---|
+| KL median | 9.8e-3 | 1.26e-2 |
+| KL mean | 6.1e-2 | 6.5e-2 |
+| positions above KL 0.1 | 228 | 230 |
+| argmax flips | 133 | 136 |
+
+  Log-KL correlation is 0.86. Both grow with position, from about 5e-4 over the first 26
+  tokens to 1-2e-2 past 100. This model amplifies BF16 rounding about 80 times more than
+  the 12B, whose control reached 1.6e-4. The amplification is inferred to come from top-8
+  routing on near ties. The NPU adds nothing measurable beyond the rounding.
+- Window: over positions 1024-1449, the NPU is closer by KL to the 1024-row reference than
+  to the no-window one at 387 of 426 positions; the control is at 390. The NPU's median KL
+  to the windowed reference is 1.6e-2; the two references differ by 0.23.
+- Timing (load average 8-29 from other sessions; NPU runs serialised by `dibs`): resident
+  after 12 s. Sequential prefill took 249 s for 1450 tokens (172 ms a token) and 4.4 s for 26.
+  Decode runs at 170 ms a token after the short prompt and 179 ms after the long one. A
+  step is about 80 ms of `dx` (30 dispatches), 45 ms of `gm_moe`, 10-13 ms of host route and
+  combine, and 23 ms of head.
+- `phlegm run` and `phlegm serve`: the bridge built against the clone answers both. `serve`
+  answered one plain, one streamed and one two-turn request. The two-turn request recalled
+  the name given in its first turn. HTTP wall time was 11.8 s for 24 + 64 tokens, 15.2 s
+  streamed, and 15.8 s for 44 + 32.
+
+Phlegm renders the template with `enable_thinking=true`; the `<|channel>thought` block goes to
+`reasoning_content` and `run`'s stderr (SERVER-REASONING in `specs/server/spec.md`; checked live
+2026-11-01, `target/npu-dev/reasoning-split/gemma4-26b`).
+
+**Result (measured in Phlegm, 2026-11-01, development runs): decode on one context a layer
+type.** The stack and GGUF are unchanged. The runtime is `gemma4-moe-decode-runtime.patch`
+over the 10-31 patch (binary sha256 `7ac77f9b...`). The kernel set is
+`target/npu-dev/kernels/gemma4-26b-dxm` (manifest sha256 `495772bb...`). Evidence is in
+`target/npu-dev/gemma4-26b-perf/` and `gemma4-26b-run/dxm1/`.
+
+- Profile first, at load average 1-3: a step took 113-119 ms, not the 170 ms of the loaded
+  10-31 runs. `dx` took 58 ms, `gm_moe` 33 ms and the head 15.5 ms (the `lm` dispatch is
+  14.5 ms for 749 MB, 50 GB/s). Host work took 5.5-9 ms. Of that, 7-9 ms was the router's
+  matvec, one serial double-precision add chain per expert. The combine took 0.4 ms and
+  the syncs under 0.1 ms. The serial residue (wall time minus the parts) was 0.14 ms, and
+  submit-ahead gained nothing. Pipelining the layer close alone would save under 1 ms.
+- Context changes were the real cost. Alone in its context, `dx_local` takes 1.08-1.32 ms.
+  In the walk, with the experts on their own context, it takes 1.89-1.92 ms. The 8-core
+  `gm8` probe (one routed slot a core; 7760 B of program memory, L1 end 48,608 B) took
+  0.73-0.90 ms alone but 1.17 ms in the walk: an 8-program image costs more to enter. With
+  the experts inside dx's image, `dx_local` takes 0.88 ms and the experts 0.74 ms. A step's
+  dispatches fell from 106.8 to 77.8 ms. What remains is ~1.3 ms at each of the 10
+  local / global boundaries a token, plus the head's two contexts.
+- The router now runs over the host threads, with eight partial sums a logit: 7-9 ms down
+  to 1.0 ms a token.
+- Budgets of the merged images: dx's cores are unchanged (15,728 / 15,664 B of program
+  memory; the attention core's L1 ends at 59,680 B). The expert cores' L1 ends at 47,328 B.
+  `dx_q40` uses all 16 MM2S channels; `dxg_q40` keeps 2 free. insts.bin is 24,616 / 24,288 B
+  (dx) and 13,300 B (gm).
+- Gate: all 1,540 logit dumps of the short and long gate runs are byte-identical to the 10-31
+  run's, so every result above holds unchanged. Greedy is 32 / 32 equal to llama.cpp on both
+  prompts. The 1450-token prompt's KL median is 9.8e-3 against the control's 1.26e-2, with
+  133 argmax flips against 136. The window result is unchanged.
+- Timing: 6 alternating paired rounds against the 10-31 build, on the 26-token prompt with
+  48 greedy tokens, at load average 8-20 from other sessions. The per-round median step
+  ratio, new over old, is 0.796. The step median went from 131.7 to 106.0 ms (276 steps
+  each). Decode summaries were 127-138 ms a token before and 99-116 after; sequential
+  prefill 116-125 and 87-99 ms a token. Tokens were identical in all 12 runs. Single runs on
+  a quieter machine: 119 ms a token before (load 3), 82 after (gate run, load 9). The
+  1450-token prefill took 127 s (88 ms a token).
+- The head was measured and left alone. It streams at the highest rate seen on this array in
+  these runs, so only fewer bytes would help: a Q6_K-native head would save ~3 ms, and a
+  Q4_0 head ~7 ms, but Q4_0 is lossy.
+
+**Open:** block prefill (sequential only, 88 ms a token), the ten local / global context
+changes a token, a smaller head, contexts past 4096 tokens and a clean benchmark. The host
+close stays on the host: it is 0.4 ms a token.
+### OPEN-FAMILY-GEMMA4: Gemma 4 (text) on the dense recipe -- the 12B (family gemma4) and the E2B / E4B (family gemma4e)
+**Applies to:** openflowlm-next (`open_kernels/recipes/gemma4.py` (the 12B), `gemma4e.py` (the E-series), `dense.py`, `spec.py`, `catalogue.py`, `designs/dense/dx.py` (the 12B), `gx.py` and `dxkit.py` (the E-series), `designs/ln/ple_ln.cc`, `designs/attn/attn.h`, `designs/attn/attn_step*.cc`, `src/open_qwen36/`, `src/common/AutoModel/modeling_gemma4e.cpp`, `src/common/AutoModel/modeling_gemma4_12b.cpp`, `utilities/oflm-add`)
+**Verification:** test (the 12B's derivation and two geometries: `tests/test_gemma4.py`; the E-series' derivation, KV-sharing layout, tensor names, kind geometry and manifest: `tests/test_gemma4e.py`, `tests/test_one_context.py`, `tests/test_gemma4_block_prefill.py`; the manifest reader: `src/open_qwen36/manifest_test.cpp`, its fixture kept current by `tests/test_manifest_fixture.py`; the install's token ids and family routing: `utilities/oflm-add/tests/test_gguf_installer.py`) and manual (the hardware passes below)
+
+**The 12B** (family `gemma4`, transformers' `gemma4_unified`; Google's `gemma-4-12b-it-qat-q4_0.gguf`) runs on
+`designs/dense/dx.py`, one build per layer type: the 40 sliding layers have Gemma 3 12B's shape, the 8 global
+layers head dim 512 and one kv head, duplicated so the attention element carries two, with K = V (the k
+projection packed into the v slot), the attention switches `ATTN_VNORM`, `ATTN_SCALE` (1.0), `ATTN_ROPE_PAIR`
+and `ATTN_QLOCAL`, the layer output scalar folded into the post norms, and the soft cap on the host
+(`layout.final_logit_softcapping`). Its acceptance criteria are `tests/test_gemma4.py`'s.
+
+**The E2B / E4B** (family `gemma4e`): Google's Gemma 4 E-series GGUFs (`gemma-4-E4B_q4_0-it.gguf`, `gemma-4-E2B_q4_0-it.gguf`, QAT Q4_0) shall
+run as text on the open kernels through the dense recipe, the model loaded straight from the GGUF and
+served by `oflm serve` from an `oflm-add` install. Four layer kinds --
+sliding or global, each with its own KV cache or sharing one -- are four `dx` builds:
+
+- **Global heads are 512 wide** and rotate only pairs `(i, i + 256)` for `i < 64`, at
+  `theta^(-2i/512)` (transformers' `proportional` RoPE; llama.cpp writes it as `rope_freqs`, 64 ones
+  then 1e30). attn.h's `ATTN_ROPE_PAIR` puts a pair's partner HD/2 away; the position table carries
+  64 frequencies. Sliding heads are 256 wide and rotate fully at theta 1e4.
+- **Scores are unscaled** (`ATTN_SCALE` 1.0, the 12B's switch), and each v head is RMS-normalised with no weight
+  before it is cached (`ATTN_VNORM`). q and k keep their norms with weights, used as stored (the
+  GGUF holds `w`, not `1 + w`).
+- **KV sharing:** the last `shared_kv_layers` layers have no k / v projection. Each attends over
+  the cache of the last layer of its own kind before the first shared one (`kv_source`; E4B: 22
+  for sliding, 23 for global), the current position's row included, read back from that cache;
+  the engine aliases the source layer's KV buffer.
+- **Per-layer inputs:** before the layers, on the host, `ple = (rms(model_proj(e) / sqrt(hidden))
+  * model_norm + per_layer_token_embd[id] * 16) / sqrt(2)`; after each layer's dispatch,
+  `h += rms(proj(gelu_tanh(gate(h)) * ple_l)) * post_norm`, then `h *= layer_output_scale`. On the
+  one-context image (the default) the per-layer part runs at the end of `gx.py`'s layer program: the
+  gate GEMV on main cores 0-3, `gelu_tanh(g) * ple_l` and `(y + r) * scalar` on the norm helper
+  (`designs/ln/ple_ln.cc`), the projection GEMV over every main core, `post_norm` through `ln_nr32`.
+  The pool gains `inp_gate` and `proj` (`std_perm_gguf`, Q4_0 as shipped), consts gain `post_norm` and
+  the scalar as f32 (`put_f32`), and each layer type names `ple_in`, the act offset the host writes
+  that layer's `ple` to before the walk; the engine then runs nothing between layers and keeps
+  submit-ahead on. `per_layer_model_proj` is F16, which no NPU kernel reads, so `ple` stays on the
+  host, once per token, multithreaded. **Rollback:** `OPEN_G4_PLE_NPU=0` at export (in the build key)
+  keeps the per-layer part on the host between dispatches, its two GEMVs
+  threaded over output rows in the serial summation order (bit-exact against one thread).
+- **The logits are soft-capped** at 30 on the host after the tied head (token_embd, Q6_K
+  re-quantized to q4_1), through the 12B's `layout.final_logit_softcapping`.
+- The four kinds are four parts of `gx.py`, one image in one hardware context. `gx.py` builds them from
+  `dxkit.py`: `dx.py`'s attention cores, norm helper and host sequence as they stood when the E-series
+  was validated, kept apart so `dx.py` (the 12B and every other dense family) is unchanged. attn.h's
+  E-series switches (`ATTN_KVH` 1, `ATTN_KV_SHARED`, `ATTN_PTAB_CS_OFF`, `ATTN_NORM_SHARED`) are off for
+  every other build.
+- The pools are GGUF-direct with bf16 scales (OPEN-GGUF-BF16-POOL); no f32-scale twin is built.
+- Text only: the adapter refuses images and audio on the open engine as a request error. The server
+  answers 400 "Invalid request" (not "Max length reached!"; its error policy keeps exception text off
+  the wire), its log and `oflm run` give the reason, naming the curated `gemma4-it` tags, whose
+  `.q4nx` containers run them on the closed engine, and the server keeps serving.
+  `OFLM_GEMMA4_ENGINE=closed` is no way round it: an install holding only `model.gguf` has nothing
+  the closed engine can read.
+- The kernel set lives under the official model's name (`Gemma4-E4B-IT-NPU2`), where the official
+  `.q4nx` container finds it too. Its one view packs GGUF-direct, which no `.q4nx` can feed, so the
+  engine declines it for a model directory without a `model.gguf` (or with a `model.q4nx` beside it),
+  and the official container stays on the closed engine.
+**Acceptance criteria (unit):**
+- The GGUF metadata and transformers' config derive the same ModelSpec (same hash): E4B is 42
+  layers, hidden 2560, 8 heads over 2 kv, head dims 256 / 512, global rotation 128, ff 10240,
+  per-layer input 256, softcap 30, layers 24-41 KV-shared, sources 22 / 23.
+- E2B: its GGUF (which lists one FFN width per layer) and transformers' config derive the same spec,
+  `recipes/specs/gemma4-e2b.json`: 35 layers, hidden 1536, 8 heads over ONE kv head, ff 6144, and
+  12288 in its 20 KV-shared layers, sources 13 / 14. Every kind takes one chunk per weight element:
+  the 12288-wide activation table leaves room for no more, and the generated kernel TUs are shared by
+  every kind of an export. The sliding kinds split over 4 cores (their kv projection is 256 rows),
+  the global kinds over 8. At one kv head the attention element is the whole cache row
+  (OPEN-ATTN-ONE-KV-HEAD), cos / sin stay at record offset 512 (read across the sliding kinds' two
+  record elements), and a KV-shared kind takes this position's row back as one element
+  (`ATTN_KV_SHARED`).
+- Every tensor the plan and the host stages name is in the real E4B and E2B files' tables, at the
+  widths the plan packs; the shared kinds name no `attn_k` / `attn_v` / `attn_k_norm`, and the files
+  have none for layers 24-41 (E4B) and 15-34 (E2B).
+- The four kinds' geometry: head dim, rotation, pair distance, cos / sin offset (1024 on the sliding
+  kinds, whose 1024-byte fifo element cannot hold 512 + 1024 bytes), record elements, no k / v pool
+  on a shared kind. Every other family keeps the attention defaults, so its build line does not
+  change.
+- The MoE block and bidirectional attention over text (`use_bidirectional_attention: "all"`) are
+  refused by name; `"vision"` (image tokens only) is accepted for text decode.
+- The E4B manifest reads GGUF-only (`Manifest::reads_gguf_only`, `manifest_test`); none of the other
+  fixtures' manifests does.
+- Per-layer inputs in the layer program (`tests/test_gemma4.py`): every region the
+  stages use fits after the kind's own layout without overlap, `ple_in` sits right after the gate's
+  output, the pack ops name the four tensors at their file widths (the scalar as `put_f32`), and
+  with `OPEN_G4_PLE_NPU=0` no layer type has `ple_in` or the extra ops. The manifest
+  reader (`manifest_test`) refuses `ple_in` on some layer types only or past the act buffer.
+
+**Verification (manual):**
+1. Replica against transformers: `python open_kernels/model/gemma4_transformers_check.py <model.gguf>`
+   builds a four-layer Gemma4ForCausalLM (real layers 0, 5, 24, 29: both kinds, own and shared caches;
+   E2B: `--layers 0,4,15,19`, which also covers the double-wide FFN) with the GGUF's dequantized weights
+   and compares every layer, the final norm and the soft-capped logits with `replica_gemma4.py` in fp64.
+   Pass: worst relative difference under 1e-4.
+2. Probe: `export_qwen36_kernels.py --spec recipes/specs/gemma4-e4b.json --only dx_local,dx_global`
+   (and the two `_shared` sets) links, and `utilities/core_sizes.py`
+   reports every core within its 16384 B of program memory.
+3. Slice: `open_qwen36_cli --model <dir with model.gguf> --kernels <set> --layers 6 --ids <prompt>
+   --dump-logits` against `replica_gemma4.py --logits-at 6,...` on the same ids (the head re-quantized
+   as the engine does: `head(..., as_npu=True)`), then a slice through both shared kinds (E4B 30
+   layers, E2B 20) and the full model. Pass: corr >= 0.999 and the same argmax.
+4. `oflm-add google/gemma-4-E4B-it-qat-q4_0-gguf` (or a local directory holding the GGUF beside
+   Google's tokenizer files and generation_config.json; on a shared box add `--config`, `--models-root`
+   and `--xclbin-dir` pointing at a scratch root), `oflm serve`, `oflm-test --llm --model <tag>`,
+   `oflm-test --tools --model <tag>`. An answer whose working is garbled ("$64 - $6") most likely
+   comes from the sampler's default frequency and presence penalties: replay the request with both at
+   0 before suspecting the engine. An image request to the install comes back as 400 "Invalid request", the
+   server log names the `gemma4-it` tags, and a text request after it still answers.
+5. The official container keeps the closed engine: `oflm serve` on a model directory holding a
+   `model.q4nx` with the Gemma 4 set reachable (`OFLM_OPEN_KERNELS_DIR` or under its name) prints
+   "not using ... it packs GGUF-direct" and does not start the open engine.
+Steps 3 and 4 are also the regression checks for two load fixes with no unit test (the GGUF config
+derivation and the adapter sit in XRT-linked code): on E2B, step 3 stops at load unless `derive_config`
+takes the FFN width from layer 0's tensor (its GGUF lists one width per layer); in step 4 the server
+crashes on the first token unless the adapter lifts `text_config` (the sampler gets vocabulary 0).
+
+**Result 2026-10-16 (replica):** the four-layer slice (layers 0, 5, 24, 29; 13 tokens) agrees with
+fp32 transformers to 8.8e-7 relative at worst (every layer, the final norm, the soft-capped logits),
+same argmax. E2B (layers 0, 4, 15, 19: one kv head, the 12288-wide FFN in the shared pair): 1.2e-6 at
+worst, same argmax.
+
+**Result 2026-10-16 (probe, E4B):** all four kinds link inside program memory and L1. With compiler-rt's
+soft float the own-cache kinds were over by 288 B (global, head dim 512) and 368 B (sliding: the split
+record and the full rotation); with `ATTN_INTFP` (bit-identical integer routines) and one shared RMS helper
+for the q / k / v norms, the fullest attention core is 14,496 B (global) and 14,576 B (sliding) of 16,384.
+The shared kinds have no k / v work and sit near 13.2 KB. MLIR of every shipped dense spec's dx / dx_attn
+build is unchanged and every (kernel source, flags) pair preprocesses identically (re-proven after the
+merge below, with the tools that survived it).
+
+**Result 2026-10-16 (NPU, E4B, `open_qwen36_cli`, one 21-token chat prompt):** against the replica with
+its head read through the engine's q4_1 re-quantization of the Q6_K `token_embd`: logits corr 0.999998
+after 6 layers, 0.999995 after 30 (both shared kinds), 0.999996 for all 42, same top 5 in order each time;
+the greedy answer is "The capital of France is Paris." then `<turn|>`. Against the exact Q6_K head the
+6-layer corr is 0.997: that gap is the head's re-quantization (the weights rule's Q6_K -> q4_1), not the
+layers.
+
+**Result 2026-10-16 (`oflm serve`, E4B, a local-directory `oflm-add` install, tag `gemma4-it-open:e4b`
+given with `--tag`):** the server loads the GGUF on the open kernels and answers "What is the capital of
+France?" with "The capital of France is Paris." (finish_reason stop). `oflm-test --llm --gen-lim 256`:
+5 of 5 pass, the context retention check included. `oflm-test --tools --gen-lim 256`, run as two
+15-minute halves because the prefill is one token at a time. Non-stream: 7 of 8 checks pass (a basic and
+an inferred call, restraint, two parallel calls, the loop's lookup, the tool result's tail reproduced, a
+nullable schema). Stream: the 7 checks it reached pass, the time limit cutting it during the last level
+(the nullable schema); its loop level passed only because the checker found "54" in "$54.48", an answer
+with garbled working that ran to the token limit. The miss: the non-stream loop's final answer at
+temperature 0.3 stopped after "$60.0 - $6."; greedily it reaches "$54.00" through "$64 - $6".
+
+The miss traces to the server's Gemma 4 sampler defaults rather than the kernels: frequency and presence
+penalty 1.0 each over the last 64 sampled tokens (`modeling_gemma4e.cpp`, the closed engine's too) push
+down every digit the answer has already written. On the same engine, the same request with both
+penalties at 0 answers "$60.00 - $6.00 = $54.00" greedily, and "$54.00" with clean working in two samples
+at 0.3, finish_reason stop each time (three tries of that one request, not a rerun of the category). Over that loop's prompt (346 tokens as transformers renders it) the 42 layers match the
+replica with the engine's q4_1 head to corr 0.999986, same top 5 in order; against the file's exact Q6_K
+head the logits differ more (corr 0.9988, top 5 reordered), the cost of the weights rule's head
+re-quantization.
+
+**Result 2026-10-16 (NPU, E2B, `open_qwen36_cli`, the same 21-token prompt):** against the replica with
+the engine's q4_1 head: logits corr 0.999998 after 6 layers, 0.999991 after 20 (both KV-shared kinds at
+one kv head, the 12288-wide FFN), 0.999988 for all 35, same top 5 in order each time; the greedy answer
+is "The capital of France is Paris." then `<turn|>`. Against the exact Q6_K head the 6-layer corr is
+0.9974 (logits up to 4.1 apart, top 5 reordered): the head's re-quantization costs E2B the same as E4B.
+Program memory: the fullest core is 14,512 B (global) and 14,352 B (sliding) of 16,384.
+
+**Result 2026-10-16 (`oflm serve`, E2B, a local-directory `oflm-add` install, tag `gemma4-it-open:e2b`
+given with `--tag`):** the server loads the GGUF on the open kernels and answers "The capital of France
+is Paris." (finish_reason stop); `oflm-test --llm --gen-lim 256`: 5 of 5 pass, the context retention
+check included.
+
+**Result 2026-10-16 (the hub install, E2B):** `oflm-add google/gemma-4-E2B-it-qat-q4_0-gguf` into a
+scratch root (its system kernel root a scratch copy holding the E2B set under `Gemma4-E2B-IT-NPU2`)
+downloads the GGUF, takes tokenizer, config and chat template from the first base its README names
+(`google/gemma-4-E2B-it-qat-q4_0-unquantized`), merges bos 2 / eos [1, 106, 50] into
+tokenizer_config.json, registers `gemma-e:2b` text only, links the official xclbins and finds the open
+set by its spec hash; `oflm serve gemma-e:2b` runs it on the open kernels and answers "The capital of
+France is Paris." (finish_reason stop).
+
+**Result 2026-10-17 (`oflm serve` after the review's rebuild):** E4B (`gemma4-it-open:e4b`) and the E2B hub
+install (`gemma-e:2b`) answer "The capital of France is Paris."; an image sent to E4B comes back as the
+400 "Invalid request" body with the reason in the server log, and the next text request answers the
+same. Before the refusal was a `request_error` the client got "Max length reached!".
+
+**Result 2026-10-16 (the official container keeps the closed engine):** `oflm serve` on a stand-in
+directory holding the E4B kernel set, a `model.gguf` and a `model.q4nx` prints "not using ...
+open_kernels: it packs GGUF-direct and ... has no model.gguf (or also a model.q4nx)" and goes to the
+closed engine (which then refuses the stand-in `.q4nx`); the open engine never starts.
+
+**Result 2026-10-16 (after merging OPEN-ATTN-ONE-KV-HEAD and adding E2B's recipe):** every shipped spec's
+attention flags are unchanged; the MLIR of the 73 kernel sets the four dense designs (dx, dx_attn, ln,
+lm_head_q4) build for the 15 shipped specs matches the base commit's, and E4B's 6 match the pre-merge
+tree's. E4B re-exported from the merged tree with `--check` against the set that passed on the NPU: all 12
+kernel files match (instruction streams byte-identical, xclbins apart from build stamps).
+
+**Result 2026-10-17 (rerun with the hardened tools):** every attention translation unit preprocesses
+identically at every spec's own flags, 176 against the base and 196 (with E4B's two kinds) against the
+pre-merge tree, with none failing to preprocess, and every base and pre-merge flag line is unchanged
+(`ALL_SPECS=1 utilities/attn_pp_identical.sh`, `utilities/attn_flags.py`). `utilities/mlir_equiv.py
+--designs all` generates 129 of the 500 sets the 15 shipped specs build, in both trees, and all 129 are
+identical (every dense-recipe set and the Qwen3.5 sets). The other 371 are the attention-block prefill
+sets (their design imports a module from another directory, which the tool cannot load) and the 35B's
+sets after `ux.py`, which exits the tool; they come from design files this branch does not touch, and
+every spec's `builds()` (design, build dir and environment of all 500) is identical to the base's.
+
+**Procedure (manual, the per-layer inputs in the layer program):** export the default set and an
+`OPEN_G4_PLE_NPU=0` set; the step-3 CLI and prompt on both, `--prefill-logits` at the step-3 slices and
+the full model with `--max-tokens 24`: bf16 against fp64, so not bit-exact -- pass at the same greedy
+tokens, the same argmax at every position except near ties, and corr >= 0.999 (step 3's standard);
+then `oflm-test --llm` 5 of 5 through `oflm serve`, and `--bench-step` against the host route.
+
+**Result 2026-10-19 (the per-layer inputs).** The threaded host step is bit-exact against the
+single-threaded one (E2B and E4B, 25 of 25 dumps of a 24-token full-depth run, max |diff| 0.0).
+The NPU route, against it (built natively on Windows, mlir-aie 1.4.2): full model, the same 24
+greedy tokens and argmax 25 of 25 on both models; corr through the answer >= 0.99988 (E2B) and
+>= 0.99991 (E4B), lowest 0.99972 (E2B) at a position past end-of-turn. Slices: argmax 22 of 22 at 6
+layers; at 20 (E2B) / 30 (E4B) layers 21 of 22, the one flip a near tie in each (top-2 margin
+0.0035 and 0.008 on soft-capped logits), min corr 0.99995 / 0.99989. Program memory: the main cores
+that run a gate band 11,136 B, the others 10,208 B, the norm helper 11,200 B (E2B). Decode,
+`--bench-step 15`, two alternated rounds against the four-context set on the bring-up's engine,
+median wall ms/token (busy box, not `--measure`):
+
+| | E2B pos 1 | E2B pos 512 | E4B pos 1 | E4B pos 512 |
+|---|---|---|---|---|
+| four contexts, host per-layer step | 119.4 / 114.7 | 136.0 / 131.1 | 203.0 / 194.9 | 213.2 / 214.3 |
+| one context, per-layer input on the NPU | 57.9 / 61.7 | 69.6 / 69.7 | 90.4 / 96.6 | 113.3 / 115.6 |
+
+About 1.9-2.1x. What the step spends on the host outside the dispatches drops from 27-31 ms (E2B)
+and 57-61 ms (E4B) to 0.5-0.8 ms, and submit-ahead is worth about 10 ms a token again. `oflm serve`
+(this branch's `oflm.exe`, the set chosen by `OFLM_OPEN_KERNELS_DIR`): both answer "The capital of
+France is Paris." and pass `oflm-test --llm` 5 of 5. On these results the route became the default.
+
+### OPEN-GGUF-BF16-POOL: a GGUF packs into the bf16-scale pool
+**Applies to:** openflowlm-next (`src/open_qwen36/pools.cpp`)
+**Verification:** test (`src/open_qwen36/gguf_pack_test.cpp`, GGUF-PACK)
+
+`std_perm_gguf` into a 5120-byte pool chunk (the q4nx layout) shall write the GGUF block's fp16
+scale and min narrowed to bf16 by round-to-nearest-even -- the bits the f32-scale kernel's own
+narrowing produces -- and the codes byte for byte as the 6144-byte chunk holds them; a Q4_0 block's
+min is `-8 d`. A block re-quantized from Q8_0 / Q4_K / Q6_K takes `requant_q4_1_chunks`' law (min
+toward -inf, scale toward +inf). So a new GGUF family needs no `*_f32` kernel twin, and keeps f32
+out of device memory.
+
+**Acceptance criteria:** for a Q4_1 and a Q4_0 tensor, the 5120-byte pool's code planes equal the
+6144-byte pool's byte for byte and every bf16 scale and min is the RNE narrowing of the f32 one. For a
+Q8_0 tensor re-quantized into the 5120-byte pool, every block's bf16 min is its lowest value rounded
+toward -inf, its bf16 scale the smallest bf16 at or above (highest - min) / 15, and every code decodes
+to within half a scale step of its value.
 
 ### OPEN-FAMILY-HUNYUAN: HunYuan dense on the dense recipe
 **Applies to:** openflowlm-next (`open_kernels/recipes/dense.py`, `spec.py`, `designs/attn/attn.h`, `designs/dense/dx.py`, `utilities/q4nx-build`)
@@ -1400,7 +3352,7 @@ silu FFN, untied q4_1 head) shall run on the open kernels from its
 design changes for it, because `ATTN_HD` / `ATTN_NH` are compile-time macros
 and `attn.h` already carries HD 64's `kScale = 0.125f`.
 
-Granite is Llama plus four scalar multipliers — `attention_multiplier`
+Granite is Llama plus four scalar multipliers â€” `attention_multiplier`
 (replacing the implicit `hd**-0.5`), `embedding_multiplier`,
 `residual_multiplier`, `logits_scaling`. `ModelSpec` expresses none of them and
 `attn.h` hard-codes `1/sqrt(HD)`, so the recipe **requires a container whose
@@ -1409,30 +3361,30 @@ multipliers have been folded into the weights** by q4nx-build
 residual_multiplier`, `embed_tokens *= embedding_multiplier`,
 `lm_head /= logits_scaling`). For 4.2-3B the only non-unit factor is
 `attention_multiplier = 0.015625` at hd 64, so the fold is `q_proj *= 0.125`
-and the folded config reads `attention_multiplier = 0.125 = 64**-0.5` exactly —
+and the folded config reads `attention_multiplier = 0.125 = 64**-0.5` exactly â€”
 a power of two, so the fold is exact in bf16. The container records the
 originals under `q4nx_folded_multipliers`.
 
 **Acceptance criteria (unit):**
 - HF and GGUF derivations agree; the RoPE table is the plain unscaled `1e7^(-2i/64)`; `rope_scaling` and tied embeddings are refused by name.
-- An unfolded `attention_multiplier`, or any of the other three unequal to 1.0, is refused by name and names q4nx-build as the fix — from HF `config.json` and from GGUF metadata alike.
+- An unfolded `attention_multiplier`, or any of the other three unequal to 1.0, in a q4nx container's `config.json` is refused by name and names q4nx-build as the fix. An unfolded GGUF is folded at load instead (OPEN-GGUF-GRANITE-FOLD).
 - `hf_config_check` carries `attention_multiplier`, so the **engine** refuses an unfolded container at load, not only the recipe at generation.
 - The 3B layout: `PER_CALL 2`, `TAB_BYTES 18432` (the K = 8192 table), `ELN 5120`, `E_A 1024`, `KV_ROW 2048`, `PTAB_ROW 1024`, `LMHEAD_BANDS 1568`; one `dx` step per layer plus the `dxh` tail in `dx`'s context (OPEN-DECODE-ONE-CONTEXT-DENSE; the GGUF-direct section keeps `ln` + `lm`).
 
-**Procedure (manual):** as OPEN-FAMILY-QWEN3 with `Granite-4.2-3B-NPU2`, `out_gr`, prompt id 100264 (`<|start_of_role|>` — *not* `config.json`'s `bos_token_id` 100283, which is `</documents>` and disagrees with `tokenizer_config.json`'s own bos). Three catalogue points entered with it: `attn.head_dim 64`, `attn.num_heads 40`, `gemv_q4.K 8192`.
+**Procedure (manual):** as OPEN-FAMILY-QWEN3 with `Granite-4.2-3B-NPU2`, `out_gr`, prompt id 100264 (`<|start_of_role|>` â€” *not* `config.json`'s `bos_token_id` 100283, which is `</documents>` and disagrees with `tokenizer_config.json`'s own bos). Three catalogue points entered with it: `attn.head_dim 64`, `attn.num_heads 40`, `gemv_q4.K 8192`.
 
 **Prior evidence (2026-09-02, a different design):** these shapes have been run
 and compared on this hardware before, by hand-written Granite kernels in
-`vegah/OpenFlowLM@feat/kernels` — all eight projection shapes cosine
-1.00000000 under a one-hot activation, GQA attention 0.9993–0.9998, and a whole
-layer in **four** dispatches at 1744.7 µs (13.6 tok/s device time). That is the
+`vegah/OpenFlowLM@feat/kernels` â€” all eight projection shapes cosine
+1.00000000 under a one-hot activation, GQA attention 0.9993â€“0.9998, and a whole
+layer in **four** dispatches at 1744.7 Âµs (13.6 tok/s device time). That is the
 baseline the one-dispatch `dx` program should beat, and the reason head_dim 64
 at hidden 2560 was expected to work at all. It is prior evidence for the
 catalogue points, not a substitute for validating them on `dx`.
 
 **Result 2026-09-06 (Granite-4.2-3B):** slice logits corr 0.999998 / 0.999990,
 same argmax (38457) and an **identical top-5** at both positions, residual corr
-0.999990–0.999999 in every layer; a coherent two-sentence answer through
+0.999990â€“0.999999 in every layer; a coherent two-sentence answer through
 `chat.py`, ending on `<|end_of_text|>` at token 52. Built on mlir-aie
 1.4.2.dev16+g7e00b57 / Peano 21.0.0.2026080301, natively on Windows.
 
@@ -1457,12 +3409,417 @@ renders `<think></think>` and the reply starts with the answer. Before, the flag
 first.
 
 **At zero context `dx` beats the hand-written kernels**: `part0` 60.0 ms over
-40 layers is **1500 µs/layer**, against those kernels' 1744.7 µs at four
-dispatches — 1.16×, the direction one dispatch per layer was expected to give.
+40 layers is **1500 Âµs/layer**, against those kernels' 1744.7 Âµs at four
+dispatches â€” 1.16Ã—, the direction one dispatch per layer was expected to give.
 
 Everything above that is the context term, and it is **not** Granite's: see
 OPEN-ATTN-CONTEXT below. Decode measured 5.92 tok/s over 63 tokens because the
 context grew underneath it, not because the family is slow.
+
+#### Production bar (AGENTS.md, OFLM #240)
+
+Audited 2026-11-19 on the in-tree engine (`src/open_qwen36`, the phlegm runtime, with OFLM #209's Granite work ported).
+Source: IBM's `ibm-granite/granite-4.2-3b-GGUF` `granite-4.2-3b-Q4_1.gguf` (revision `c40945d`), run directly as
+`model.gguf` beside IBM's `config.json` and `tokenizer.json`, with no q4nx step (OPEN-GGUF-GRANITE-FOLD,
+OPEN-GGUF-BASE-VIEW). Kernel set: `export_qwen36_kernels.py --max-ctx 131072` (`g131072`, 47 `attn_fa` streams).
+Machine: HX PRO 370, NPU performance mode, mlir-aie 1.4.2, Windows. Timings are from one `dibs run --measure` unit
+(CLEAN before and after; control pp512 2236 / 2267 ms) unless marked otherwise.
+
+| Bar item | State | Evidence |
+|---|---|---|
+| Block prefill | Done. Both GEMM routes support the 131,072-token capacity with `attn_fa`. The default uses host attention at windows of 512 or fewer for the measured crossover. | OPEN-PREFILL-ATTN-FA, long windows |
+| Near optimal | Done. Decode measured 1.08x, 1.21x and 1.25x the transfer and dispatch floor at synthetic positions 8,192, 32,768 and 129,024, with 391.45 ms median real-cache decode near capacity. NPU attention accounted for 83% of the profiled 32k prefill. The isolated attention kernel improved 3.3% with byte-identical output. The remaining costs are quantified below. | Scoped decode comparison, isolated and integrated prefill profiles, full-capacity profile and "What is left" |
+| Real context | Done. The selected bundle processed exactly 131,072 real tokens in one resident engine, completed eight near-limit decode steps, and rejected capacity plus one. Prior needle answers matched llama.cpp to 64k at every tested depth. | Full-capacity run and needle table |
+| All on the NPU | Done with named host stages. Decode: all on the NPU. Prefill: the host stages in the table below | host stages |
+| Drafter | Done. Prompt lookup ships (OPEN-SPEC-LOOKUP); SPEC IDENTICAL at 2k / 8k / 32k. Uno rejected for the default (OPEN-FAMILY-GRANITE-UNO) | drafter table |
+| Run and serve | Done. Tagged and development Phlegm generated through CLI and loopback HTTP with the selected bundle, IBM GGUF and explicit block prefill. | Final Phlegm serving tests |
+| Quantized | Done. IBM's own Q4_1 GGUF (no Unsloth GGUF exists, checked 2026-11-18); the Q6_K head is requantized to q4_1 at load | OPEN-GGUF-BASE-VIEW |
+| Benchmarks | Done. Tagged Phlegm v0.1.0 reports validated on both the shipped and eight-way attention bundles over 512–4,096 input tokens. | 2026-11-30 Phlegm runs |
+| Features | Done in Phlegm. The text model returned reasoning in a separate field with thinking enabled and completed a structured tool call and tool-result round trip. | Final Phlegm serving tests |
+
+**Explicit block prefill (2026-11-30, Windows NPU).** `phlegm run --prefill-route block` reaches the
+single-block engine entry point. A fused GLU block uses the existing staged schedule with only its real
+tokens. The Phlegm bridge returned all 100,352 logits bit-identically to the automatic layer-major route
+for 37 tokens, a full 256-token block, and a 44-token continuation that reached a 300-token test capacity.
+Evidence in `.plans/granite/check-block-prefill.log` (SHA-256
+`7960870a772aad1ce7cf9bdf0290c0d36cec93aac588de84e3d7a86a44bd4a6f`).
+
+**Attention at the context boundary (2026-11-30, Windows NPU).** The staged route chooses the
+compiled window from the last real token in each block. For an 8,192-token capacity, a prefix of
+8,063 followed by a 129-token continuation now uses the 8,192-row attention stream. The previous
+padding rule requested a larger window and fell back to host attention. In diagnostic runs, the
+tail took 22.59 s before the change and 1.82 s after it. Host time was 22.11 s and 0.23 s respectively.
+The prefix logits matched bit for bit, both tails chose token `10206`, and the bridge rejected
+capacity plus one. The tail logits changed with the switch from host to NPU attention. Evidence in
+`.plans/granite/context-tail-8192.jsonl` and `.plans/granite/context-tail-8192-real-window.jsonl`
+(SHA-256 prefixes `67bbec4c25aa` and `757bcda8a916`).
+
+CPU llama.cpp `883286076` evaluated all 8,192 of the same token IDs and also selected `10206`.
+The NPU and CPU shared nine of their top ten tokens. Across the CPU's top ten, the NPU log
+probabilities differed by 0.308 nats RMS and 0.661 nats at most. The CPU sample is in
+`.plans/granite/context-oracle-8192.json` (SHA-256 prefix `5492d00047cf`).
+
+The rebuilt eight-way attention bundle matched both the 8,063-token prefix and the 129-token
+continuation logits byte for byte with the fixed reference bridge. All 40 layers used NPU
+attention on both requests, and the bridge rejected capacity plus one. The profile is in
+`.plans/granite/context-tail-8192-u8-fixed-bridge.jsonl` (SHA-256 prefix `dacbdded430e`).
+The final continuation took 1,170 ms, including 742 ms of NPU attention and 128 ms in
+recorded host stages. The host attention callback took 31.3 ms for Q packing, RoPE and KV
+writes on the unaligned continuation. The fused device prep needs a 4 KiB-aligned sub-buffer
+with enough space for the padded rows. The other host costs included 35.5 ms for the residual
+and norm tail, 35.9 ms for GEMM tiling, 11.4 ms for GEMM transposes and 12.4 ms for buffer
+synchronization.
+
+**Phlegm development run (2026-11-30).** The IBM Q4_1 GGUF returned `KESTREL-42` for the 37-token vault
+prompt through explicit block prefill in `phlegm run` and `phlegm serve`. The HTTP response is in
+`.plans/granite/serve.response.json` (SHA-256
+`14e064984384bdd9121c90af7a65b3411f25a9810167c46b0538c5b2366bffdd`). The 31-token arithmetic smoke
+returned `61` for 19 plus 23. CPU llama.cpp `883286076` with the same IBM GGUF and rendered prompts gave
+the same answers in both cases, including the arithmetic error.
+`phlegm bench --development` used the automatic layer-major route at a 131,072-token capacity, with
+one warmup and three measured trials of 128 generated tokens per length. Phlegm 0.1.0 `70daae8b1b7d-dirty`,
+Ryzen AI 9 HX PRO 370, Windows Balanced, NPU driver `32.0.20102.3930`, kernel bundle `g131072_v4`.
+
+| Input tokens | 512 | 1024 | 2048 | 4096 |
+|---|---:|---:|---:|---:|
+| Prefill tok/s | 505.82 | 538.01 | 516.59 | 312.22 |
+| Decode tok/s | 18.06 | 18.12 | 17.16 | 10.48 |
+
+`phlegm bench validate` accepted `.plans/granite/phlegm-bench-development.json` (SHA-256
+`37705e35a0a33012544cd2730fd7495ba4f1ebb0aa2ead84cb5364aa58332053`).
+
+The clean tagged Phlegm `v0.1.0` CLI passed the release provenance check, then failed while opening
+`af1024/insts.bin`. It canonicalizes its kernel root to an extended Windows path. Joining a
+forward-slash manifest path produced a mixed-separator path that Windows refused. A standalone
+MSVC check reproduced this for both an instruction stream and a context image and loaded both
+after `std::filesystem::path::make_preferred()`. The engine now normalizes both joined paths.
+
+**Tagged Phlegm baseline (2026-11-30).** The fixed reference bridge completed the isolated
+benchmark using the exact clean `v0.1.0` CLI at `886c0f6cbb86` and the shipped `g131072_v4`
+kernel bundle. The report identifies the local reference engine worktree by source tree SHA-256
+`94befc790e98c7334d34f116dfcd3a6f0c9d10a4bdd570fbc19c2a533c2e7315` and the kernel set
+by SHA-256 `8b9c37b1f9ff7b990ee2e64a5dc0005d1c92c2adc746725e52e9610b11ab5aa7`.
+Ryzen AI 9 HX PRO 370, Windows Balanced, NPU Performance mode, driver `32.0.20102.3930`.
+The automatic fast route used layer-major prefill and NPU decode. Each case used one warmup
+and three trials of 128 generated tokens with capacity 131,072.
+
+| Input tokens | 512 | 1024 | 2048 | 4096 |
+|---:|---:|---:|---:|---:|
+| Prefill tok/s | 596.58 | 751.39 | 704.33 | 579.66 |
+| Decode tok/s | 21.82 | 21.10 | 19.97 | 17.91 |
+| First token ms | 858.23 | 1362.81 | 2907.71 | 7066.25 |
+
+`phlegm bench validate` accepted `.plans/granite/phlegm-bench-v0.1.0-baseline.json`
+(SHA-256 `b45dabb972688ee53c2d078dbb0d1cd339e42ab0dbf11978ac17fb5acbd21ddb`).
+
+**Tagged Phlegm with eight-way attention (2026-11-30).** The same CLI, reference engine and
+benchmark configuration ran the parity-verified `g131072-u8` bundle in a separate isolated
+reservation. Kernel SHA-256 `3c3d42034703601850cc540db4337fa6247e2db53d0a049a46cfc82aa6f161c3`.
+
+| Input tokens | 512 | 1024 | 2048 | 4096 |
+|---:|---:|---:|---:|---:|
+| Prefill tok/s | 541.45 | 740.13 | 730.50 | 612.79 |
+| Decode tok/s | 22.37 | 21.48 | 20.65 | 18.61 |
+| First token ms | 945.61 | 1383.53 | 2803.57 | 6684.16 |
+
+`phlegm bench validate` accepted `.plans/granite/phlegm-bench-v0.1.0-u8.json`
+(SHA-256 `7b1666ad0d331694e6bbed3f4be3c6c2ea1523f381a7fad7bac954ee1c2219e4`).
+Recomputing the report's kernel digest over its manifest and runtime files matched the
+current export for all 74 hashed files. Both serving bridge sidecars matched the current
+`core.cpp` and `core.hpp` bytes.
+
+**Final Phlegm serving tests (2026-11-30).** Both clean `v0.1.0` with its protocol-1 bridge and
+the development CLI with its matching protocol-2 bridge ran the selected kernel bundle at
+131,072 capacity. Both used explicit block prefill. The development run selected prompt lookup.
+The CLI and HTTP text requests returned `KESTREL-42` with thinking disabled. A thinking-enabled
+request returned `cedar` with separate reasoning. HTTP returned a structured `lookup_station_code`
+call for Aster Station and produced `KESTREL-42` after receiving that mock result.
+Logs in `.plans/granite/final-serving-release` and `.plans/granite/final-serving-dev`. In that
+order, thinking response SHA-256 prefixes `8cf42dc60f41` and `18ab7b8f356c`, tool-call response
+prefixes `f8948f94e3da` and `db1b9920f6ff`, and tool-result prefixes `3dd46afd13eb` and
+`fd800b9b5b21`. The protocol-2 bridge binary has SHA-256 prefix `6714c892acc4`.
+
+**Decode scorer probe (2026-11-30).** On the same Windows NPU, an alternated `--bench-step 16`
+sweep at 32,768 used the IBM GGUF with the shipped `g131072_v4` and the `g131072_mm2` probe.
+The 2k control median moved from 50.3 to 49.1 ms. The shipped and probe medians were 160.8 and
+129.0 ms in the first round, then 168.0 and 160.5 ms in the second. The probe's minima were
+122.3 and 123.9 ms against 131.7 and 129.5 ms. Logs in `.plans/granite/decode-paired-32k-20261130-141450`.
+Probe log SHA-256 prefixes `e28753b2112e` and `24d267fc290a` in round order.
+
+Applying the GEMV register-allocation flags to all decode attention functions crashed the Peano
+frontend while compiling `attn_fin_ng.cc` for each of the five Granite decode streams. The probe
+produced no candidate for performance testing. The retry applies those flags only to the scoring
+function `attn_stepw` and retains the existing finalizer flags. All five streams built after
+retrying `dxh` serially. The manifest and shared context images passed the artifact checks.
+In the hot score function, the three-head decode core went from 741 to 732 static instruction
+bundles and from 313 to 329 direct stack references. The eight-head verifier core went from
+798 to 808 bundles and from 139 to 211 direct stack references. Static counts are in
+`.plans/granite/decode-stepw-assembly.json`
+(SHA-256 prefix `7e63ef4c6189`).
+
+**Scoped decode scheduling comparison (2026-11-30).** Two forward/reverse rounds on the
+Windows NPU used `--bench-step 16` at synthetic starting positions with the IBM Q4_1 GGUF.
+The 2,048-position control moved from 49.7 to 49.5 ms, a 0.4% drift. Each cell gives the two
+independent round medians in ms. The null probe retains the streams for the transfer and
+dispatch floor and omits attention arithmetic.
+
+| Start position | Shipped | Null probe | Scorer scheduling candidate |
+|---:|---:|---:|---:|
+| 8,192 | 66.2 / 66.5 | 60.5 / 62.0 | 64.4 / 64.8 |
+| 32,768 | 129.7 / 131.3 | 107.4 / 108.7 | 127.9 / 128.5 |
+| 129,024 | 384.8 / 383.7 | 311.2 / 305.9 | 384.3 / 382.3 |
+
+The shipped step is about 1.08x, 1.21x and 1.25x the empirical floor at these positions. The
+candidate saved roughly 2.6%, 1.8% and 0.2% respectively. At 8,192 real prompt tokens, both
+exports passed all 16 verifier rows bit for bit and produced the same 64 greedy tokens with
+and without prompt lookup. Both produced 3.05 tokens a cycle over 21 cycles and achieved
+1.72x plain decode. The production choice is the shipped decode image given the small step
+improvement, increased verifier stack traffic and equal prompt-lookup speedup. Raw timing in
+`.plans/granite/decode-stepw-floor-20261130-160439`; baseline and candidate lookup log SHA-256
+prefixes `d4939aa66af3` and `b79f07a089f9`.
+
+On an 8,192-token real-text prompt, both bundles passed all 16 verifier rows bit-for-bit against their
+own sequential decode, and each produced `SPEC IDENTICAL` over 32 tokens. The two bundles' greedy
+continuations diverged at token 26. Outside the quiet timing unit, the verifier averaged 134 ms on
+the shipped bundle and 169 ms on the probe. The matrix scorer stays opt-in while its verifier cost and
+independent model-quality gates are open. Input `.plans/granite/granite-8192.ids` (SHA-256 prefix
+`3a8405d7f301`) and probe logs `.plans/granite/gate-g131072_mm2-rows-check.log` and
+`.plans/granite/gate-g131072_mm2-spec.log` (SHA-256 prefixes `f3da5d2f1a1a` and `6ba0b034f3d4`).
+
+**Staged prefill profile (2026-11-30).** `OFLM_OPEN_PROFILE` now records all 40 layers of this route.
+The default `g131072_v4` Windows NPU path ran prefixes of the same prompt through the reference bridge.
+The profiler records host-observed stage intervals. Some counters overlap and cannot be summed.
+
+| Input tokens | Wall time (s) | Attention (s) | Residual and norm tail (s) | GEMM tiling (s) |
+|---:|---:|---:|---:|---:|
+| 512 | 1.060 | 0.280 | 0.171 | 0.104 |
+| 2048 | 3.258 | 0.885 | 0.551 | 0.378 |
+| 8192 | 28.712 | 15.051 | 4.327 | 3.642 |
+
+Evidence in `.plans/granite/prefill-staged.jsonl` (SHA-256
+`54a47855dc89e81107d2b3965a7bb463287ea1747077466d4bb657f7679e263f`).
+
+The 32,768-token run measured 232.06 s wall time, with 192.75 s in NPU attention.
+The host counters recorded 19.92 s, including 10.32 s in the residual and norm tail,
+6.95 s in GEMM tiling and 2.18 s in buffer synchronization. The host attention
+callback spent zero time on this run. The device prep stream handled Q packing,
+RoPE and KV writes. The two 2,048-token controls took 4.37 and 3.08 s, so use this
+run for attribution only. Evidence in
+`.plans/granite/prefill-staged-2048-32768-2048.jsonl` (SHA-256 prefix `4069d44d9603`).
+
+The isolated 32,768-row `attn_fa` harness rebuilt the shipped four-way QK unroll and tested two-way
+and eight-way variants. All three results matched the shipped image byte for byte. Against FP64
+the relative Frobenius error was `1.271e-3`, with worst row cosine `0.999996` and zero NaNs.
+Core (0, 2) used 11,504, 11,696 and 12,320 bytes of program text for the two-, four- and eight-way
+variants respectively. The timing controls moved from 65.05 to 86.53 ms. The harness results establish
+numerical parity, and that timing comparison was discarded. Evidence in
+`.plans/granite/attention-probes/fixture-32768/timings.json` (SHA-256 prefix `e6235d79314e`).
+
+The isolated one-process rerun alternated four- and eight-way unrolling on the same 32,768-row
+fixture. All six rounds passed their controls, with at most 0.41% control drift. The median
+per-round latency ratio was 0.9670 (3.3% lower), and the outputs matched byte for byte. The hi/lo Q
+path now uses eight-way unrolling. All 48 streams, including `afp`, were rebuilt. They share the
+updated context image and their instructions match stock byte for byte. The largest core uses
+12,320 of 16,384 bytes of program memory. Candidate `g131072-u8` manifest SHA-256 prefix
+`3e1343805dc9`, toolchain inventory SHA-256 prefix `1f678b83eab5`.
+The compiler comparison found identical data-address layouts on all 32 workers. The direct
+stack frames are 192 bytes for `af_qk` and 3,520 bytes for `af_sm` in both builds, with
+8,192 bytes reserved per worker. The matching instruction streams preserve the DMA and BD
+sequences. Worker comparison `.plans/granite/prefill-u8-worker-layout.json` (SHA-256 prefix
+`cd32b9b14ea1`).
+Evidence in `.plans/granite/attention-probes/fixture-32768/paired-isolated.json` (SHA-256 prefix
+`053fa1e47787`).
+
+The integrated comparison with the verified Windows bridge matched all logits at 2,048 and
+32,768 tokens. The 32,768-token output SHA-256 prefix was `98a46a26e11c` on both bundles.
+The shipped and candidate runs took 204.64 s and 197.27 s. The 2k controls moved from
+2.95 to 3.33 s (12.8%), which invalidated the comparative timing. The parity receipt
+`.plans/granite/prefill-u8-parity.json` records the manifest, inventory and logit digests.
+
+The warmed repeat matched 32k logits again. The shipped and eight-way runs measured
+206.20 s and 203.23 s wall time, including 171.30 s and 169.04 s in attention.
+The 2k controls drifted 3.0% on the shipped run and 15.3% on the candidate run, so
+use the profiles for attribution. The logs and controls are recorded in
+`.plans/granite/prefill-steady-summary.json`. A fixed-depth decode control repeat and a direct
+32k CPU comparison are follow-up measurements. The existing audit uses the isolated kernel
+timing for the improvement claim and the integrated profiles for stage attribution.
+
+During the resident 131,072-capacity validation, the Windows reference process reported a
+17.57 GiB working set and a 17.62 GiB peak working set at 16:32 local. These are Windows
+process counters. The KV pool is 10 GiB from the model's 40 layers and 2,048 bytes per
+layer per token. Memory sample `.plans/granite/capacity-worker-memory.json` (SHA-256 prefix
+`7fa9bb5a7c05`).
+
+**Full-capacity run (2026-11-30).** The selected eight-way prefill and shipped decode images
+processed the recorded 131,072-token fixture (SHA-256 prefix `5a5f4a9489e8`). A resident Windows
+bridge used 31 requests of 4,096 tokens, a 3,967-token extension, and the final 129-token
+continuation. All 33 requests returned finite logits and used NPU attention in all 40 layers.
+At 32,768 the accumulated prefill produced the same logits as the one-request parity run.
+Before the last continuation, eight forced decode steps starting at position 130,943 took
+390.0–394.6 ms each, with a median of 391.45 ms. The bridge then rewound to the start of
+the continuation, accepted it, and rejected token 131,073. The final greedy ID was 220.
+This held the NPU for correctness and stage attribution. Two requests had timing outliers
+(300.10 s and 1,285.11 s), so the total elapsed time is diagnostic.
+
+| Context after request | Request tokens | Wall ms | NPU attention ms | Recorded host ms |
+|---:|---:|---:|---:|---:|
+| 32,768 | 4,096 | 42,413 | 38,337 | 1,969 |
+| 65,536 | 4,096 | 82,461 | 78,318 | 1,939 |
+| 98,304 | 4,096 | 123,189 | 118,336 | 2,608 |
+| 126,976 | 4,096 | 162,253 | 157,266 | 2,691 |
+| 131,072 | 129 | 10,814 | 10,146 | 294 |
+
+The final unaligned request spent 100 ms in host Q packing, RoPE and KV preparation.
+Evidence summary `.plans/granite/full-context-summary.json` (SHA-256 prefix `b437c9c10c93`),
+raw profile `context-tail-131072-u8.jsonl` (prefix `edaaa0db28d0`), and final logits
+`context-tail-131072-u8.f32` (prefix `170c0ade5a33`).
+
+Windows native checks passed for GGUF packing, prompt lookup (18 cases), block-host
+fixtures, manifest validation and pools. The focused Python suite reported 69 passed.
+Six independent GGUF checks require the patched tensor-dump packer, and five native
+host checks require the Linux x86-64 test environment.
+
+**Speed after the 2026-11-19 work (kernel set `g131072_v4`; one `dibs run --measure` unit, CLEAN before and after,
+control pp512 on the old set 2216 / 2225 ms; prefill at 512 and 2048 the median of 3 alternating runs).** The default
+route is OPEN-PREFILL-BFP16-QKV's (bfp16 with a three-term qkv), `attn_fa` with exp2c (OPEN-PREFILL-ATTN-FA), decode
+attention with bf16 q and p (OPEN-ATTN-HI-ONLY). Floors are computed: 2.13 GB of weights and 80 KiB of KV a position
+at about 52 GB/s (R-0012), and the `ATTN_NULL` build's measured window stream (107.7 ms at 32768).
+
+| | 512 | 2048 | 8192 | 32768 |
+|---|---|---|---|---|
+| Prefill, tok/s: old default (bf16 route) | 226 | 248 | 194 | 103 |
+| Prefill, tok/s: this default | 666 | 727 | 428 | 162 |
+| Prefill, tok/s: llama.cpp Vulkan | 747 | 680 | 457 | 157 |
+| Decode step at depth 0 / 2048 / 8192 / 32768, ms: old | 41.8 | ~50 | 73.2 | 167.1 |
+| Decode step, ms: this default (`--bench-step 20` min) | 41.7 | 47.2 | 63.3 | 128.2 |
+| Decode step, ms: DDR floor | ~41 | ~45 | ~54 | ~93 (stream measured 107.7) |
+| Decode, tok/s: llama.cpp Vulkan (depth 0 / 2048 / 8192 / 32768) | 33.5 | 30.7 | 26.0 | 11.2 |
+
+The six needle prompts below give this default the old route's margins (64k, 10 %: -0.80; 64k, 50 %: -0.25; 64k,
+90 %: -0.10; 32k: -0.06 / -0.13 / -0.001), all six answers '7319-KESTREL-42'. Outside `--measure` 64,000 tokens
+prefill in 704 s (was 995) and 32,000 in 194 s (was 307). Prompt lookup on this set is SPEC IDENTICAL: quote 2.30x at
+2000 and 1.80x at 8000, summarize 1.05x and 0.95x. Logits against llama.cpp's top 10 over 32 teacher-forced decode
+steps after 2048 and 8192 tokens: RMS deviation 0.265 / 0.251 (the old kernels 0.260 / 0.298), greedy identical.
+
+**Speed against llama.cpp Vulkan before that work (same machine, same GGUF, `llama-bench -fa 1 -r 2`, build
+2459f68b5), tok/s:**
+
+| | 512 | 2048 | 8192 | 32768 |
+|---|---|---|---|---|
+| Prefill, bf16 route (default `fast`) | 226 | 248 | 194 | 103 |
+| Prefill, bfp16 route (`--prefill-mode bfp16`) | 715 | 730 | 396 | not run |
+| Prefill, Vulkan | 747 | 680 | 457 | 157 |
+| Decode at that depth, NPU | 22.6 | 19.9 | 13.5 | 5.94 |
+| Decode at that depth, Vulkan | not run | 30.7 | 26.0 | 11.2 (+-4.0) |
+
+Decode at depth 0: NPU 23.6, Vulkan 33.5 tok/s. Outside `--measure`, the default route took 995 s to prefill 64,000 tokens
+and decoded at 3.45 tok/s there; the bfp16 route took 3482 s at 120,000 (1.95 tok/s) and 3414 s at 130,000 (1.83 tok/s).
+KV is bf16, 80 KiB a token: 10 GiB at 131,072 (computed, under R-0005's ~26 GiB).
+
+**Long-context quality (needle: a vault code planted in repo text, greedy; log-probability of the answer's first token
+'73').** llama.cpp Vulkan (f16 KV) is the reference.
+
+| Prompt, depth | NPU bf16 route | NPU bfp16 route | llama.cpp | llama.cpp, bf16 KV |
+|---|---|---|---|---|
+| 32k, 10 % | -0.11 | -0.18 | -0.16 | |
+| 32k, 50 % | -0.13 | -0.13 | -0.21 | |
+| 32k, 90 % | -0.001 | -0.001 | -0.002 | |
+| 64k, 10 % | -0.80 | **-1.87, wrong answer** | -0.24 | -0.52 |
+| 64k, 50 % | -0.23 | -0.24 | -0.27 | |
+| 64k, 90 % | -0.10 | -0.12 | -0.40 | |
+
+At 32k with the needle at 30 % depth the reference itself is a near tie ('73' -1.45, '000' -1.57); both NPU routes pick
+'000'. At 120k llama.cpp answers "N/A" and both NPU runs say there is no code: the model's own limit. The bf16 KV cache
+costs llama.cpp 0.28 nats at 64k / 10 %; the bfp16 route loses 1.1 nats more there. Use the default route past 32k.
+
+**Prompt lookup at depth** (`--spec 128`, adaptive, bf16 route; every run SPEC IDENTICAL; outside `--measure`):
+
+| Prompt | 2000 | 8000 | 32000 |
+|---|---|---|---|
+| Quote the last section verbatim | 2.28x | 2.00x | 1.52x |
+| Summarize in five sentences | 1.06x | 0.95x | 1.00x |
+| Verify pass / decode step | 1.5x | 1.8x | 2.1x |
+
+**Host stages, bf16 route** (ms of the prompt; the GEMM and `attn_fa` waits are NPU time):
+
+| Stage | 2048 tokens (8263 total) | 32768 tokens (318890 total) |
+|---|---|---|
+| `attn_fa` dispatches (NPU) | 1274 | 212544 |
+| Tail (residual, norms) | 686 | 10731 |
+| GEMM transposes | 640 | 10128 |
+| GEMM tile | 426 | 6834 |
+| Sync | 237 | 3765 |
+| Q pack + sync | 152 | 2190 |
+| Prenorm | 79 | 1109 |
+| RoPE + KV write | 63 | 874 |
+| Other | 154 | 2538 |
+| Host total | 2294 (28 %) | 35762 (11 %) |
+
+On the bfp16 route at 2048 the host has 817 ms of 2804: tail 493, GEMM tile 231, sync 80, other 91; the prep (RoPE,
+Q pack, KV write) runs on the NPU, 245 ms. Decode at depth 80: 42.3 ms a step, 37.3 ms of it the 40 layers and 3.3 ms the
+head; the host's part (embedding) is 0.4 ms.
+
+**What is left, and what bounds it (2026-11-19, after the speed work):**
+1. Decode attention past 8k: 128.1 ms at 32k against the 107.7 ms window stream. The stream runs at ~41 GB/s on
+   its 4 shim channels, near their limit (one channel ~12 GB/s, F-0199); no more channels are free (5 columns have
+   one, so the 8 kv heads share them in pairs). About 20 ms of the step is arithmetic. In the 3-head core's block kernel (about 760 bundles for 8 rows) 257 vmov, 144 stores (244
+   stack accesses) and 128 shuffles are the score trees and spills, against 48 MACs. The `mmul` scorer
+   (OPEN-ATTN-HI-ONLY, `ATTN_G5_MMUL`) takes `dx` to 120.9 ms at 32k, but `dxl`'s 8-head cores mix two kv heads and
+   need four times its matrix work: its verify pass went 113 -> 132-151 ms at 8000 (rolled or unrolled by 2;
+   unrolled by 4 it overflows program memory), so copy-heavy replies with prompt lookup are served slower (23.9-19.6
+   against 28.1 tok/s at 8k). A `dxl` whose cores follow kv heads would remove that.
+2. `attn_fa` in long prefill (about 85 % of a 32k prefill): 16.5 ms a dispatch at L 8192; QK 9.4 (57 %), the softmax
+   3.3, PV 3.3 (`AF_ABL` builds, CLEAN). QK runs at ~69 % of the vector MAC rate with hi / lo Q, which the 64k needle
+   needs (single Q: 14.5 ms, needle lost). Native bf16 `mmul` has about the same MAC rate (R-0009) and would need an
+   on-core K transpose, so it buys at most ~1.3x on QK.
+3. Context switches: the switch into `af` (with the prep) and back to `gemmbfp` cost ~2.7 ms each a layer, about
+   200 ms a prompt. To 512 tokens the host attention now runs instead (OPEN-PREFILL-ATTN-FA, short windows: 256
+   tokens 494 -> 350 ms); from 768 the switches stay, 7-20 % of a 768-2048-token prompt. One context for both is not
+   possible: the two per-core programs do not fit 16 KB.
+4. Prefill host stages are mostly hidden: at 2048 the GEMM phases take 1670 ms against ~1.6 s of NPU GEMM work at
+   the bfp16 rate; the host's last post of each phase (~100 ms a prompt) is what shows.
+
+### OPEN-GGUF-GRANITE-FOLD: an unfolded Granite GGUF is folded at load
+**Applies to:** open-kernels (`open_kernels/recipes/{spec,load}.py`, `src/open_qwen36/gguf_file.{hpp,cpp}`, `pools.cpp`, `core.cpp`); ported from OFLM `fix/granite-gguf-multipliers` (1ef63a0d), not merged there
+**Verification:** test (`tests/test_granite.py`, `src/open_qwen36/gguf_pack_test.cpp`); the model is manual, below
+
+llama.cpp's Granite GGUFs are unfolded: `granite.attention.scale` (0.015625 for 4.2-3B) replaces the 1/sqrt(head_dim)
+that `attn.h` hard-codes, and `embedding_scale`, `residual_scale` and `logit_scale` apply at run time. The engine shall fold
+them into the weights as it reads the GGUF, the rule q4nx-build applies at conversion: `attn_q` x attention_scale *
+sqrt(head_dim), `attn_output` and `ffn_down` x residual_scale, `token_embd` x embedding_scale, `output` x 1/logit_scale.
+Each factor must be a power of two, so scaling the pool scales and the embedding rows is exact; anything else is refused.
+A GGUF model directory carries the publisher's unfolded `config.json`; `recipes/load.py` derives the folded spec from it
+(`granite_gguf_config`), so the GGUF finds the folded container's kernel set. llama.cpp also stores a Granite GGUF's q / k
+rows paired for its interleaved rotation; `pools.cpp` `llama_qk_rows` reads them back in HF order for arch `granite` as it
+does for `llama`.
+
+**Acceptance criteria:**
+- granite-4.2-3B's metadata gives one fold, `attn_q.weight` x 0.125, in `recipes/spec.py` `granite_gguf_folds` and in the
+  engine's `granite_folds`; the raw GGUF metadata and the unfolded `config.json` of a GGUF model directory derive the
+  folded spec's hash.
+- A missing attention scale, or a factor that is not a power of two (0.02 attention, 0.3 residual, 3.0 logit, -1
+  embedding), is refused. Without `model.gguf`, the unfolded `config.json` is still refused (UNFOLDED).
+- Packed with a fold of 0.125, a Q4_1 tensor's pool scales are the unfolded pool's times 0.125 bit for bit with the codes
+  unchanged; an embedding row with a fold of 0.5 is the unfolded row times 0.5 bit for bit.
+
+**Verification (manual):** run `ibm-granite/granite-4.2-3b-GGUF` `granite-4.2-3b-Q4_1.gguf` (revision `c40945d`, sha256
+`2fe0f96e...abfb7e`) as `model.gguf` beside IBM's `config.json` and `tokenizer.json`. The load log names the fold, and the
+greedy answers are coherent. Result: OPEN-FAMILY-GRANITE's production bar section.
+
+### OPEN-GGUF-BASE-VIEW: a Granite GGUF runs the q4nx manifest itself
+**Applies to:** open-kernels (`open_kernels/recipes/dense.py` `gguf_base_view`, `_gguf_base_section`)
+**Verification:** test (`tests/test_gguf_twin.py`)
+
+For a family in `GGUF_BASE_VIEW_FAMILIES` (Granite) whose spec is pure q4_1, the manifest's `gguf` section shall be the
+manifest itself, with every `std_perm` pack op read through `std_perm_gguf` (the q4_1 law's 5120-byte chunks, scales
+rounded to bf16 as the cores narrow them) and the Uno `lora_*` keys dropped from `rows`. The GGUF model so runs the same
+kernels and programs as the converted container: the one-context `dxh` tail, both block prefill routes with `attn_fa`,
+and the L-row pass that prompt lookup needs. The head is the GGUF's own `output.weight` (Q6_K for IBM's Q4_1 file)
+requantized to q4_1 at load. `DENSE_GGUF_BASE_VIEW=0` at export keeps the f32-twin section. A pack op that reads only a
+q4nx container (`std_fuse`, `q8_perm`, `bf16_gemm`) is refused at export.
+
+**Acceptance criteria:** the Granite section equals the manifest with `std_perm` renamed and the `lora_*` keys dropped,
+and contains no `std_perm`.
 
 ### OPEN-FAMILY-K2: K2-Horizon on the dense recipe
 **Applies to:** openflowlm-next (`open_kernels/recipes/spec.py`, `dense.py`, `designs/ln`, `designs/lin_layer/ln_nr.cc`, `src/open_qwen36/`, `utilities/q4nx-build`)
@@ -1848,10 +4205,14 @@ Random histories (a small alphabet, so matches are common) agree with the rule r
 **Applies to:** openflowlm-next (`open_kernels/recipes/dense.py` `ROWS_FAMILIES`, `src/common/AutoModel/modeling_granite.cpp`, `utilities/q4nx-build` `--uno-adapter`)
 **Verification:** manual (the procedure below compares every token with greedy decode)
 
+**Not the shipped drafter (2026-11-18).** Uno stays opt-in. Its adapter ships only as a q4nx sidecar, and q4nx is
+deprecated. Adaptive with Uno beat prompt lookup alone by at most 0.03x geomean (results below). The GGUF set drops the
+`lora_*` keys (OPEN-GGUF-BASE-VIEW); prompt lookup is the drafter (OPEN-FAMILY-GRANITE's production bar).
+
 Granite 4.2 3B with its Uno adapter (`Cyronius/granite-4.2-3b-uno`: r 128, alpha 8192, all seven projections of
 the 40 layers, noise ids `[1, 100256)`) shall run the cycle of OPEN-UNO-DECODE, identical to greedy decode:
 - The kernel set ships `dxl`, `dxl_lora` and `lmhl` at hidden 2560 (OPEN-DECODE-ROWS).
-- `uno.q4nx` carries s·B with q's fold of 0.125 (OPEN-UNO-LORA) and `uno_noise_high` 100256.
+- `uno.q4nx` carries sÂ·B with q's fold of 0.125 (OPEN-UNO-LORA) and `uno_noise_high` 100256.
 - Granite's AutoModel opts in as K2's does. Its sampling defaults are unchanged, so speculation serves only requests
   that ask for greedy (top_k 1, no penalty), and since 2026-10-15 by OPEN-SPEC-LOOKUP's per-cycle choice, of which this
   cycle is one method (the results below).
@@ -2041,7 +4402,7 @@ decode 20.59 / 20.66 / 20.44 / 20.48 / 20.52 / 20.58 -> 20.73 / 20.58 / 20.76 / 
 
 **Result 2026-10-15, the overnight tracks on one kernel set (`perf/granite-overnight`: OPEN-DECODE-STREAM and
 OPEN-DECODE-ONE-CONTEXT-DENSE's `dx` ring and `dxh` head, OPEN-ATTN-KVSLICE's windows and 16 attention cores, OPEN-SPEC-LOOKUP,
-OPEN-PREFILL-BFP16-FFN, OPEN-PREFILL-ATTN-FA; one `export_qwen36_kernels.py` run, 34 sets, manifest_version 7; one CLI):**
+OPEN-PREFILL-BFP16-FFN, OPEN-PREFILL-ATTN-FA; one `export_qwen36_kernels.py` run, 34 sets, manifest_version 5; one CLI):**
 
 Gates on the union set, all passed:
 - decode against the decode-depth kernels (`utilities/decode-gates/decode_gates.py logits`, one token at a time): the logit
@@ -2172,7 +4533,7 @@ layout `glue_ab` reads. Images are refused as on the other VLM families.
 - The 9B layout: `PER_CALL 1` (a 12288-wide activation table leaves no room for two 10 KB weight elements beside the streams), `DN_ROWS 10 / DN_SLICES 13 / DN_PAD 130`, `S_ROWS 130`, `ELN 8192` (so the split `ln_y` / `ln_xn` norm entries), `E_A 2048` with 2 f32 heads per attention element and 4 og heads, `KV_ROW 4096`, `PTAB_ROW 2048`; the pool holds q4-sized `up | gate | down` first, at the same offsets for both layer types.
 - No `moe` block, no `rout_idx_off`, no router or shared-expert tensor anywhere in the manifest; each layer type's program is one `run`, with `attnpos` on the full-attention kernel only.
 - The manifest fixture parses in `manifest_test.cpp` (a linear-attention layer type with a one-step program and no `moe`); `ssm_out_proj` is a plain `std_perm` with no source-format field, and the two `transpose` ops carry the sizes `pools::apply` needs.
-- **One record per value head.** The glue core emits `(NT - VALUE_TILE0) * HEADS_PER_TILE` records and the host drains one per value head; the two are equal only at 32 value heads (4 value conv tiles), so a 16-head model has 2 value tiles against its 4 key tiles. Current kernels use `h % lin_key_heads`; legacy grouped exports use `h / (lin_value_heads / lin_key_heads)`. The block route declares which mapping matches its kernels through `key_head_mapping`.
+- **One record per value head.** The glue core emits `(NT - VALUE_TILE0) * HEADS_PER_TILE` records and the host drains one per value head; the two are equal only at 32 value heads (4 value conv tiles), so a 16-head model has 2 value tiles against its 4 key tiles. Local grouped exports map value head `h` to `h / (lin_value_heads / lin_key_heads)`. Tiled exports map it to `h % lin_key_heads` and declare `key_head_mapping` in the block route.
 - **The alpha / beta projection is padded to the accumulator's 32 lanes**, not narrowed: a W element stays 64 rows x 32 bf16 = 4 KB, `AB_ELEMS` is `hidden / 64` whatever the head count, and a 16-head model's `transpose` op carries `dst_rows` so columns 16..31 are zero. `dt_bias` sits at `lin_value_heads` floats inside `small`, not at a fixed 32.
 - **The projection is walked in 4 KB halves.** The glue core holds ONE element of the layer-entry norm output, so the alpha and beta projections are re-streamed per half with the accumulator reset passed in (`glue_ab_e.cc`); a half carries `min(2048, hidden - h*2048)` rows, one 4 KB weight tile per 64 of them, which is 32 and 8 tiles at HID 2560. Walked accumulator-outer, the side channel's fills are `2 + 4 * halves`; a width whose count would exceed `LIMITS["shim_fills"]` (three halves: 14) walks half-outer instead -- each half carried once, then both accumulators' tiles for it -- for `2 + 3 * halves` (11 at the 27B's 5120). The recipe refuses a width whose count still exceeds the budget (four halves: 14), naming the number. Every published size keeps its accumulator-outer walk.
 - **More than 32 value heads widen the alpha / beta accumulator** to the next multiple of 32 lanes rather than narrowing anything: at 48 heads the projection is packed `[hidden, 64]` (`transpose` with `dst_rows 64`, columns 48..63 zero), a 4 KB tile is 32 rows of it, and `glue_ab_w.cc` carries two 32-lane halves. 48 value heads over 16 key heads is 3 value heads per key head (`h / 3`), 6 value conv tiles against 4 key tiles, and one record per value head.
@@ -2261,7 +4622,7 @@ an export that cannot build (OPEN-QUANT-Q8). The other three sizes keep their co
 role. The q4_1 path is unaffected and still passes: the shipped
 kernel set (its manifest regenerated with `OPEN_KERNELS_FORCE_Q4_1=1`) answered the chat prompt
 over all 32 layers at 124 ms/token (8.06 tok/s) after the native-q8 merge.
-`.claude/plans/q8-hw-results.md` §2.
+`.claude/plans/q8-hw-results.md` Â§2.
 
 **Result 2026-09-06 (Qwen3.8-Distilled-9B-NPU2, HID 4096): NOT RUN -- the `lx` build does not
 fit.** `ax`, `ln` (ELN 8192, the split norm entries) and `lm_head_q8` at K 4096 all build; `lx`
@@ -2413,6 +4774,523 @@ byte-identical at all 300. Over all 64 layers with `--max-tokens 8` the 8 greedy
 the same, and the last prompt position and every decode step have equal argmax and top-5
 (corr >= 0.999971). Not run for the 27B: `oflm-test --llm` through `oflm serve`, which cannot
 load it -- the 27B is not in `src/model_list.json`.
+
+### OPEN-FAMILY-SALUKI: Underdog Saluki 27B, an i-quant Qwen3.8-27B GGUF, at q8 on the NPU
+**Applies to:** `open_kernels/recipes/qwen35.py` (`gguf_view`, `finalize_gguf_manifest`,
+`quant_for_gguf`), `recipes/load.py` (`quant_for`), `recipes/catalogue.py` (`gemv_q8` K),
+`upstream-patches/saluki-runtime.patch` (`gguf_iq.hpp`, `pools.cpp` q35 ops, `block_host.cpp`,
+`manifest.cpp`, `core.cpp`), `model/saluki_gguf_check.py`, `model/saluki_gguf_reference.py`,
+`phlegm-core/config/model_list.json` (`underdog-saluki:27b`)
+**Test category:** unit (`specs/open-engine/tests/test_saluki_gguf.py`) + manual (NPU and model)
+
+ConwayResearch/Underdog-Saluki-27B-1.0 is Qwen3.8-27B published only as a llama.cpp `qwen35` GGUF
+(`Underdog-Saluki-27B-1.0-IQ2-mix.gguf`, 7.9 GB, ISTA DASLab GSQ-RCO with an imatrix). Its geometry
+is exactly OPEN-FAMILY-QWEN35's 27B. Its projections mix eleven types tensor by tensor (IQ1_S,
+IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q2_K, Q4_K; alpha / beta Q8_0; the head
+IQ3_S and the embedding IQ1_M), so no kernel streams its codes and one layer type sees several
+types. It shall run on the NPU from the unmodified file:
+- **The weight law is q8.** A model directory whose `model.gguf` has a projection type outside
+  Q4_0 / Q4_1 / Q4_K derives every Qwen3.5 role at q8 (`quant_for_gguf`), so the all-q8 lx / ax
+  two-context set (not the merged image) streams 16-row q8 half-tiles. A 32-value block with one
+  scale and integer codes |c| <= 127 keeps those codes and rounds only the scale to bf16 (RNE):
+  IQ2_XXS (+-8, 25, 43), IQ3_XXS (<= 62), IQ3_S (odd <= 15), IQ1_S (8 g +- 1), IQ4_XS (the
+  non-linear table), Q8_0, Q4_0, and IQ2_XS / IQ2_S / IQ1_M blocks whose two half scales still fit.
+  Every other block is requantized to int8 (amax / 127, scale bf16_ceil). The q4_1 law cannot hold
+  the 2-bit grids: requantized to it, these tensors measure 3.8-8.6e-2 relative L2, against 3-7e-3
+  for a plain int8 requantization and 1.6-1.7e-3 for the kept codes.
+- The decoders follow `ggml-quants.c`'s `dequantize_row_*` value for value (`gguf_iq.hpp`; the
+  grids are generated from llama.cpp's `ggml-common.h`). The embedding row and the head read the
+  same decoders; the head is `lm_head_q8` with the IQ3_S codes kept.
+- The view is the all-q8 manifest itself with every op translated: `q8_perm` -> `q35_q8`, the
+  block route's split `std_perm` halves -> `q35_mat` `split` hi / lo (the exact q4_1 split of the
+  same q8 values), the alpha / beta `transpose` -> `q35_t`, and the qwen35moe view's maps for the
+  per-head `[q | gate]` interleave and the tiled value heads. q4_1 and mixed Qwen3.5 specs keep the
+  manifests they ship.
+- **The dense block route keeps the 27B's decode state ABI.** The layout says `attn_kv_dtype`
+  `bfloat16_pair` and `linear_conv_dtype` `float32`; the route's host attention writes and reads KV
+  rows as [K hi, K lo, V hi, V lo] (lo = bf16(x - hi)) and the DeltaNet keeps an f32 conv history.
+  The NPU block-attention products read plain rows, so a paired set's block attention runs on the
+  host. Without this the route's own prefill logits were right (488/491 against llama.cpp) and every
+  decode step after it was wrong (logit correlation 0.73-0.93 against the sequential path).
+
+**Acceptance criteria (unit):** the all-q8 27B view has only `put` / `q35_*` ops at the base
+manifest's offsets, every `q8_perm` becomes a `q35_q8` with the same `nch` / `in_dim`, and every route
+weight is a `pack` of `q35_mat` hi / lo; the q_proj maps are (512, 256, 0) and (512, 256, 256), qkv's
+untile (16, 3, 128, 4096), ssm_out's on axis 1, alpha / beta 48 rows into 64 lanes; a q4_1 27B spec
+gains no q35 op; `quant_for_gguf` gives all-q8 for an IQ2_XXS projection and nothing for a Q4_0 /
+Q4_K one.
+
+**Result 2026-11-06 (Underdog-Saluki-27B-1.0 @ `442e28ec`, sha256 `4a673518...5d9efb`; kernel set
+spec `sha256:2a09fbd5b07f`, mlir-aie 1.4.2, Peano 21.0.0.2026080301): PASS.**
+- Build: lx fullest core 14 736 / 16 384 B, ax 13 760; the five route GEMMs (the q4_1 27B's N doubled
+  by the split) 4 784 B. POOL_BYTES 465 567 744 a layer; host memory about 33 GB of decode weights
+  plus 29 GB of route weights (`OFLM_OPEN_GEMM_BLOCK=0` skips the latter at load).
+- Pack check (`q35_pack_dump` layers 0, 3, 6, 7 and the head, `model/saluki_gguf_check.py` against
+  gguf-py's dequantization): ALL OK. Kept-code tensors 1.62-1.70e-3 relative L2 (the bf16 scale
+  only), requantized ones IQ1_M 2.4-2.5e-3, Q2_K 5.2e-3, Q4_K 5.6e-3, IQ2_S 6.5-6.6e-3; small
+  tensors bit-equal; every route weight's hi + lo equals the decode pool's q8 values bit for bit.
+- 8-layer slice, 32 positions, against the fp64 reference over the GGUF's own values
+  (`model/saluki_gguf_reference.py`, gguf-py dequantization, replica_qwen35's math): logits corr
+  >= 0.999990 (sequential) / 0.999988 (block route), argmax 32/32, KL median 1.7e-5. This entered
+  `gemv_q8` K 5120 / 6144 / 8192 / 9216 into the catalogue.
+- Whole model, short prompt (32 tokens), three-way: NPU vs fp64 reference argmax 32/32, full-vocabulary
+  KL median 7.4e-6 (max 4.2e-4); llama.cpp CPU vs fp64 reference 32/32, top-20 partial KL median
+  4.2e-4; NPU vs llama.cpp CPU 32/32, 4.8e-4. The NPU is closer to the exact arithmetic than
+  llama.cpp's CPU path (q8_K activations) is.
+- Against llama.cpp build 12015 CPU on the same file (top-20 partial KL; 491-token prompt crossing
+  the 256-row block):
+
+| run | argmax | KL median / mean / p95 | 64 / 48 greedy tokens |
+| --- | --- | --- | --- |
+| short, sequential | prompt 1/1, decode TF 64/64 | 6.9e-6 / 2.5e-4 / 9.7e-4 | 64/64 |
+| short, block route | 64/64 | 7.2e-6 / 2.5e-4 / 1.2e-3 | 64/64 |
+| long, sequential | 488/491 | 3.3e-4 / 1.2e-3 / 9.9e-3 | 48/48 |
+| long, block route | 487/491 | 4.1e-4 / 1.5e-3 / 1.1e-2 | 48/48 |
+
+  Positions 0-255 / 256-490 / 240-271 on the block route: 253/256, 234/235, 32/32.
+  A llama.cpp CPU-vs-Vulkan control was not available (the GPU was leased by another session).
+  Pack checked further on layers 9, 15, 17 and 35 (IQ2_XS 6.6-6.7e-3, IQ3_XXS 1.65-1.68e-3): ALL OK.
+- `phlegm run` (worktree build, `bridges/saluki`, block route): a short reasoning, then "The capital
+  of France is Paris." (127 s wall including the load). `phlegm serve`: `/health` ok, `/v1/models`
+  lists the model; non-streamed "red, blue, yellow" with the thinking in `reasoning_content` (stop,
+  39 tokens, 52 s); streamed with `enable_thinking` false: `sum(i**2 for i in range(1, 11))` in a
+  code fence, then `[DONE]` (34 s).
+- Over the prompt plus llama.cpp's 64 greedy tokens (95 positions) against the fp64 reference: NPU
+  argmax 95/95, full-vocabulary KL median 3.0e-7 (max 4.2e-4), logit corr >= 0.99974; llama.cpp CPU
+  on the 65 decode positions: 65/65, top-20 partial KL median 6.4e-6.
+- **The gap is speed.** Development timing (`.plans/saluki.md`; three rounds, block route, 491-token
+  prompt, 128 decoded tokens, NPU otherwise idle, an fp64 reference job on the CPU): prefill 27.1 /
+  29.0 / 32.0 s (55-65 ms a token, attention on the host), decode 906 / 907 / 924 ms a token (1.1
+  tok/s: q8 streams about 30 GB a token on two contexts). Sequential prefill: 459 s. llama.cpp CPU
+  (16 threads) on the same file, at an earlier hour of the same session: 9.1 s prefill, 246 ms a
+  token. Keeping the i-quant codes on the NPU would need GEMV / GEMM kernels that decode the grids;
+  the q4_1 view would halve the bytes at 20-50x the weight error.
+
+### OPEN-FAMILY-NANBEIGE: Nanbeige4.3-33B, a dense Llama, from its own pure Q4_0 GGUF
+**Applies to:** `open_kernels/recipes/dense.py` (`wide_attention`, `norm_quarter`, `gguf_q41_view`,
+`finalize_gguf_manifest`, `_ffn_split`), `recipes/qwen36moe.py` (`down_split` `partial`),
+`designs/dense/dx.py`, `designs/dense/dx_attn.py`, `designs/ln/ln.py`, `designs/ln/ln_nrq.cc`,
+`ln_split.py` (`quarter_*`), `designs/lm_head_q8/lm_head_q8.py`, `recipes/specs/nanbeige43-33b.json`,
+`upstream-patches/nanbeige-runtime.patch` (`pools.cpp` `lmhead_q8`, `gguf_pack_dump.cpp`),
+`model/nanbeige_gguf_check.py`, `model/nanbeige_gguf_reference.py`,
+`phlegm-core/config/model_list.json` (`nanbeige4.3:33b`)
+**Test category:** unit (`specs/open-engine/tests/test_nanbeige.py`) + manual (NPU and model)
+
+Nanbeige/Nanbeige4.3-33B (@ `df919e1e`) is `LlamaForCausalLM`: hidden 7168, 52 layers, FF 22016,
+56 query heads over 8 kv heads (a GQA group of 7) at head dim 128, rope theta 1.2e8 unscaled, eps
+1e-5, an untied 166912-row head over 166107 tokenizer ids (SentencePiece, `legacy` false), ChatML
+with a `<think>` block on by default (`enable_thinking`). It runs from a GGUF we build ourselves:
+llama.cpp build 12015's `convert_hf_to_gguf.py` to BF16, then `llama quantize --pure
+--output-tensor-type q8_0 ... Q4_0` (no imatrix), so every projection is Q4_0 whose scale (block
+max / -8 of a BF16 value) is a bf16 value, and the head is Q8_0. The model shall run on the dense
+recipe with four rules it did not have, each applied only where the old rule fails, so every other
+checked-in spec's manifest is unchanged:
+- **Wide attention split.** The default (`attn_cores`: the largest head divisor up to six) gives 4
+  cores of 14 heads, not whole 8-head og elements. `wide_attention` takes the smallest core count
+  past six that gives whole og and q elements (7 x 8), on Gemma 4's AWIDE placement (attention cores
+  on row 4, og joined in memtiles) with ATTN_QLOCAL (8 heads of q, 4 KB of L1 instead of 28 KB) and
+  4 rows a call. `dx_attn.py` (the block route's per-token attention) takes the same split, one
+  column a core.
+- **Quarter norm helper.** At 7168 the split helper's 14 KB elements (four inputs, one output, a 6 KB
+  stack) overflow the norm core. `norm_quarter` streams HID-byte elements: the residual adds a
+  quarter at a time (`ln_add2` / `ln_add3` compiled at LN_N / 2), the norm as `ln_nrq` (four f32
+  quarters and one bf16 weight half in, one xn half out; the same sum-of-squares walk as `ln_nr`), at
+  most five inputs held; the norm's fills go through a 3-deep pipeline so shim (0, 0) stays inside its
+  16 BDs. The final-norm design `ln.py` has the same form.
+- **Partial down piece.** FF 22016 is 21.5 f32 elements of h. The dense down split's last piece may
+  end inside an element (`down_split(partial=True)`: 10240 + 11776); dx.py fills it by whole elements
+  and the prep stops at the piece. The MoE / Qwen3.5 tails keep the refusal.
+- **q4_1-law GGUF view.** A split-FF dense model has no f32-scale twin, so `GGUF.section` emits no
+  `gguf` section. `gguf_q41_view` (llama3) makes the section the q4_1 program itself with its
+  projections packed by `std_perm_gguf` (codes kept, the fp16 scale pair rounded to bf16; Q4_0's
+  m = -8 d is exact; the runtime un-permutes llama.cpp's Q / K rows) and the Q8_0 head kept as codes
+  on `lm_head_q8` with bf16 scales, which takes one chunk a weight element at K 7168.
+- The runtime is `reference-runtime-next` (478dbea + `linux-runtime-pr209.patch`), the lineage with the
+  Llama Q / K un-permute, plus `nanbeige-runtime.patch`: `lmhead_q8`'s raw-GGUF Q8_0 path widened fp16
+  scales by hand and turned every subnormal one into inf / NaN / 1e38; a pure Q8_0 head from BF16 has
+  them wherever a block's amax is under 127 x 2^-14 (227 461 of this head's 37.4 M blocks).
+
+**Acceptance criteria (unit):** the derivation and the checked-in spec agree (hash
+`sha256:96b4cde5...`); 8 main cores, bands (14, 2, 14, 43, 14), down pieces (10240, 11776), PER_CALL 1;
+the attention split is 7 x 8 with AWIDE and QLOCAL, and every split that works by default is left alone;
+the quarter helper applies at 7168 and not at 5120; the shared `down_split` still refuses 22016; the
+quarter body consumes [w0 x0..x3 w1] as two calls and the adds a quarter at a time; the `gguf`
+section is the base program with every pool op `std_perm_gguf` at the same offsets and an `lmhead_q8`
+head on `lm_head_q8_gguf`; `lm_head_q8.py` keeps two chunks a call at K 2048 / 4096 / 5120 and takes one at
+7168. `gguf_pack_test` covers a Q8_0 head with subnormal scales (4096 of 4096 wrong before the fix).
+
+**Procedure (manual):** model folder `/home/cyrus/models/Nanbeige4.3-33B-Q4pure-NPU2` (model.gguf, the
+Hub's config / tokenizer files, `open_kernels/`); runtime `target/npu-dev/nanbeige-runtime`, bridge
+`bridges/nanbeige`; scripts in `target/npu-dev/nanbeige/scripts/`: `npu-0-ln.sh` (the 7168 quarter norm
+against fp64), `npu-1-slice.sh` (8 layers, sequential and block route, against
+`nanbeige_gguf_reference.py --layers 8`), `npu-2-gate.sh` and `cmp.sh` (the whole model, short and
+545-token prompts, against llama.cpp CPU and the fp64 reference), `serve-test.sh` (`phlegm run` /
+`serve`), `timing.sh`.
+
+**Result 2026-11-07 (offline; Nanbeige4.3-33B @ `df919e1e`, GGUF sha256 `455b6d44...6cdb91`, 19 234 228 992
+B; kernel set `kernels/nanbeige43-33b`, mlir-aie 1.4.2, Peano 21.0.0.2026080301). Offline checks
+first, then the NPU gates (same day, below): PASS.**
+- Build: main cores 9 664 / 16 384 B program and 64 384 / 65 536 B data (x fifo 4 deep at XN_ELEMS 4);
+  attention cores 13 040 / 44 832; norm core 6 528 / 56 320; final `ln` 4 400 / 56 320; `dx_attn` 13 056 /
+  46 880; q8 head 2 304 / 52 992; GEMM n7168_k22016 4 784 / 61 448. POOL_BYTES 370 147 328 a layer
+  (19.2 GB for 52 layers; the block route's weight copies about as much again), head 1.27 GB.
+- Pack check (`gguf_pack_dump` layers 0, 1, 9, 25, 51 and the head, `model/nanbeige_gguf_check.py`
+  against gguf-py with the Q / K permutation undone in NumPy): ALL OK. Every Q4_0 projection rel L2 0
+  (bit-exact), norms exact, the Q8_0 head 1.68e-3 (its fp16 scales rounded to bf16).
+- Tokenizer: tokenizer.json equals the slow SentencePiece tokenizer on chat prompts (English, Chinese,
+  545 tokens, thinking on and off), and phlegm's own template + tokenizer reproduce transformers' text
+  and ids exactly.
+- References on the same GGUF (llama.cpp build 12015; top-20 partial KL):
+
+| comparison | positions | argmax | KL median / mean / p95 |
+| --- | --- | --- | --- |
+| llama.cpp CPU vs Vulkan (control), 545-token prompt | 545 | 528/545 | 4.8e-4 / 1.9e-3 / 1.1e-2 |
+| llama.cpp CPU vs Vulkan, short prompt + 64 greedy | 119 | 117/119 | 8.7e-6 / 6.0e-4 / 4.4e-3 |
+| fp64 reference vs llama.cpp CPU, short prompt | 55 | 53/55 | 2.7e-4 / 1.5e-3 / 8.9e-3 |
+| fp64 reference vs llama.cpp Vulkan, short prompt | 55 | 54/55 | 1.0e-4 / 5.1e-4 / 4.8e-3 |
+| fp64 reference vs llama.cpp CPU, 545-token prompt | 545 | 528/545 | 7.3e-4 / 2.0e-3 / 1.0e-2 |
+| fp64 reference vs llama.cpp Vulkan, 545-token prompt | 545 | 533/545 | 2.7e-4 / 1.3e-3 / 7.8e-3 |
+
+  CPU and Vulkan greedy agree 64/64 (short) and 48/48 (long); the short prompt's fp64 / CPU flips are
+  near ties (0.001 and 0.06 nats). The fp64 forward (`model/nanbeige_gguf_reference.py`, 52 layers,
+  753 s for 545 tokens) sits closer to Vulkan than to the CPU path (q8 activations). Development timing, loaded host: CPU 16 threads 22.5 tok/s prefill, 1.79 s a
+  token; Vulkan 95.6 tok/s prefill, 178 ms a token.
+
+**Result 2026-11-07 (NPU, Strix Halo, XRT 2.27.0; `nanbeige-runtime` build, the kernel set above, max-ctx
+4096; host load average about 50 from other sessions' jobs; logs `target/npu-dev/nanbeige/run/`).**
+- Quarter norm (`npu-0-ln.sh`, 7168, random inputs, 2 runs): y PASS max rel 8.7e-8; xn PASS cos 0.99999999,
+  2/7168 bf16 one-ulp differences.
+- 8-layer slice (`npu-1-slice.sh`, short prompt, every position) against the fp64 8-layer reference:
+  sequential 55/55 argmax, KL median 1.9e-5 (max 4.2e-5); block route 55/55, 2.1e-5 (max 6.4e-5).
+- Whole model (`npu-2-gate.sh`, `cmp.sh`), every prompt position:
+
+| comparison | route | argmax | KL median |
+| --- | --- | --- | --- |
+| NPU vs llama.cpp CPU, short (top-20 partial) | block / seq | 53/55 / 53/55 | 4.2e-4 / 4.2e-4 |
+| NPU vs fp64 reference, short (full vocab) | block / seq | 55/55 / 55/55 | 1.8e-5 / 1.7e-5 |
+| NPU vs llama.cpp CPU, 545 tokens (top-20 partial) | block / seq | 526/545 / 526/545 | 7.1e-4 / 6.5e-4 |
+| NPU vs fp64 reference, 545 tokens (full vocab) | block / seq | 543/545 / 543/545 | 9.5e-5 / 8.3e-5 |
+
+  The bar was llama.cpp CPU vs Vulkan, 528/545 at 4.8e-4, and llama.cpp CPU vs fp64, 528/545: the NPU sits
+  closer to the fp64 forward than llama.cpp CPU does. The largest single KL is position 327 of the long
+  prompt (block 0.39, sequential 0.085, argmax agrees), the same position where llama.cpp CPU vs fp64 is
+  worst (0.18). Greedy: the 48 long-prompt tokens equal llama.cpp CPU's on both routes; the 64 short-prompt
+  tokens differ in one word ("Fibonacci number" for llama.cpp's "Fibonacci sequence"), both coherent.
+- `phlegm run` and `phlegm serve` (`serve-test.sh`, port 8404, release build of `133d624`):
+  correct answers with reasoning separated (`reasoning_content`), stop at `<|im_end|>`, streamed and
+  non-streamed, `enable_thinking: false` honoured.
+- Development timing on that loaded host (not a benchmark): decode 536-643 ms a token (part1 about 92%,
+  head 27-46 ms); the 545-token prompt 88 s on the block route, 329 s sequential. A quiet-host timing
+  (`timing.sh`) is still to run.
+- Catalogued from this pass: `ln` 7168, `gemv_q4` K 7168 / 11776, `lm_head_q8` K 7168, attention
+  (128, 56, 8, 128). The base manifest's `lm_head_q4` K 7168 never ran (the GGUF view uses the Q8_0 head),
+  so the export still needs `OPEN_KERNELS_UNVALIDATED=1` for that one point
+  (`test_only_the_q4_head_is_unvalidated`). Contexts past 4096 are untested.
+
+### OPEN-FAMILY-MINICPM5: MiniCPM5-2B, a dense Llama with 2 kv heads, from its own pure Q4_1 GGUF
+**Applies to:** `open_kernels/recipes/specs/minicpm5-2b.json`; `recipes/dense.py` (the `gemm_route` PTAB guard, `KVJOIN_MEASURED`,
+`HEAD8_MEASURED`, `STREAM_MEASURED_SHAPES`, the `DENSE_GGUF_*` views); `recipes/attnknobs.py` (`KVCORES4_MEASURED`, `EXPA2_MEASURED`,
+`G5_RB8_MEASURED` / `G5_RB8_DEFAULTS`); `designs/attn/attn.h` (`ATTN_G5`, `ATTN_G5_JT`, `ATTN_G5_JT_U`, `ATTN_KVS_BLOCK_ONLY`);
+`designs/dense/dx.py`, `dx_attn.py`; `designs/lm_head_q8`; `src/open_qwen36/pools.cpp` (the Llama Q / K un-permute, the raw-GGUF
+`lmhead_q8`), `manifest.cpp` (`kvslice` 8); `phlegm-core/config/model_list.json` (`minicpm5:2b`)
+**Test category:** unit (`tests/test_dense_kvjoin.py`, `test_dense_gguf_bfp16.py`, `test_attn_geometry.py`, the pinned spec hash in
+`test_lfm2.py`) + manual (NPU and model)
+
+`openbmb/MiniCPM5-2B` is a plain `LlamaForCausalLM`: 2048 / 42 / 6144, 16 query heads
+over **2** kv heads at head_dim 128 (GQA group 8), theta 5e6, eps 1e-6, no scaling, an untied 130560-row head. #85's spec
+said 8 kv heads, a shape the checkpoint does not have; the spec now says 2 and the attention tuple
+`(128, 16, 2, 128, False, False, False)` is new in the catalogue (the kv-8 tuple stays, #85's pass validated it).
+**Q/k row order:** llama.cpp's converter stores a Llama-arch GGUF's q and k rows paired for
+interleaved RoPE (`reshape(h, 2, hd/2).swapaxes`); the kernels rotate half-split pairs. `std_perm_gguf` undoes the
+pairing for `general.architecture == "llama"` q and k tensors, per head (`head_count` for q, `head_count_kv` for k), at
+pack time, in both GGUF row readers (`std_perm_gguf` and `bfp16_gemm`). Without it the model is fluent and wrong ("We need to be careful with our environment." for "What is the capital
+of France?", then a loop). The change is in the in-tree engine, `src/open_qwen36/pools.cpp`, recorded in
+`benchmarks/reference/engine-changes.json` (`gguf_pack_test` case: row-for-row against the permutation). Other archs are untouched; Granite's GGUF is not changed.
+
+**Result 2026-11-10 (MiniCPM5-2B, bartowski Q4_1, Strix Point, Windows, mlir-aie 1.4.2):** `dx` program memory 14192 of
+16384 B; spec hash `sha256:cb630a529a48`. Stock GGUF, one request: `<think>` block, then "The capital of France is Paris."
+and `<|im_end|>`, identical to llama.cpp (`-ngl 0 --temp 0`) for the whole 221-character answer; decode 19-21 tok/s (47-52 ms
+a token, development machine). A second prompt (a Fibonacci function) is coherent on both but diverges at the first token
+("The user asks" against "We need to respond"), a tie not investigated. **Not run:** the fp64 replica slice
+(`make_decode.py` reads only a q4nx container) and `flm-test`; the new attention tuple is in the catalogue on the strength of the
+two-request llama.cpp match and the unit test, not the OPEN-FAMILY-QWEN3 slice procedure. `chat.py` does not know MiniCPM's
+`<|im_start|>` template; the runs above pass token ids to `open_qwen36_cli`.
+
+**Result 2026-11-15, decode attention (O7; Strix Halo, Linux, in-tree engine, compact GGUF set, development runs under the
+npu lease, host load ~15 from other sessions):** the 4-core head split broadcast both kv heads to every core and gave each core
+4 heads. `KVSLICE` alone (4 cores, one kv head each) and then `KVCORES` 4 (8 cores of 2 heads, OPEN-ATTN-KVSLICE) were measured
+in two alternating rounds of 31 decode tokens after 993-, 8191- and 16320-token prompts (`open_qwen36_cli --gemm-block`, OMP 16):
+
+| context | shipped (4 cores, broadcast) | `KVSLICE` | `KVCORES` 4 |
+|---|---|---|---|
+| 1k | 70 / 65 ms | 53 / 64 ms | 48 / 45 ms |
+| 8k | 160 / 170 ms | 137 / 134 ms | 95 / 92 ms |
+| 16k | 278 / 288 ms | 231 / 231 ms | 157 / 146 ms |
+
+The context slope goes from about 14 to 6.8 us a cached position; at 16k the 42 layers take 139 ms against 277 (the head
+7-9 ms in both). Greedy tokens are identical to the shipped kernel in all twelve runs, and the logits of 256 forced decode
+steps after 4352- and 16320-token prefixes are byte-identical to it (fp32 torch reference, same for both: median cos
+0.999871 / 0.999850, argmax 250 / 244 of 256, loss ratio 0.9997 / 1.0004); forced decode 99.5 -> 65.8 ms at 4352 and
+284 -> 152 ms at 16320. `dx` program memory 13616 of 16384 B. The shape joined `KVCORES4_MEASURED` on this evidence.
+
+The published GGUFs mix K-quants (bartowski's "Q4_1" has Q6_K `attn_q` in 17 layers), which the per-role format rule refuses. So
+the model runs from a GGUF we build: openbmb's F16 GGUF through `llama-quantize --pure --output-tensor-type q6_K ... Q4_1`
+(llama.cpp build 11393). That gives 295 Q4_1 tensors, 85 F32 and a Q6_K head, carried as Q8 codes on `lm_head_q8`. The shipped
+kernel set is the compact GGUF view (`DENSE_GGUF_GEMM=1 DENSE_GGUF_HEAD_Q8=1 DENSE_GGUF_COMPACT=1 DENSE_GGUF_BFP16=1`). Prefill
+mode `fast`, the default, runs on bfp16 GEMMs and `accurate` runs on the q4 route, both layer-major.
+
+**Acceptance criteria.** This is the bar that OPEN-FAMILY-NANBEIGE and OPEN-FAMILY-CLOVER set for a model run from its own GGUF:
+- Unit: the derivation and the checked-in spec agree (`sha256:cb630a529a48`), and the layouts and knob defaults match the tests above.
+- Pack check: ALL OK from `model/dense_gguf_check.py` with the patched `gguf_pack_test`. Every Q4_1 projection must be bit-exact
+  after the Q / K un-permute, the norms exact, and the head within its bf16 scale rounding.
+- Tokenizer: phlegm's template and tokenizer reproduce transformers' text and ids on chat prompts, with thinking on and off.
+- References on the same GGUF: llama.cpp CPU against Vulkan (the control), and an independent fp32 or fp64 forward against llama.cpp
+  CPU. Measure top-20 partial KL and argmax on a short prompt and on a prompt of about 500 tokens.
+- Whole model, every prompt position, on both prefill modes: for each prompt, compare Vulkan and the independent
+  FP32 or FP64 forward to the same llama.cpp CPU replay. Set the minimum argmax agreement to the lower of the
+  two reference counts and the maximum median top-20 partial KL to the higher of their two medians. Report
+  both NPU modes against these parity targets and against the independent forward. For the recommended
+  installed MiniCPM5-2B o7d6 configuration, the owner accepts the measured teacher-forced gap below to
+  preserve throughput. Parity remains a comparison target for this model, and the recorded exception
+  applies to this checkpoint and kernel set. The remaining acceptance checks still apply.
+- Long context: the NPU against the independent forward on the last 256 positions past the 4096 window and at capacity minus 64
+  (`decgate.py`: prefill P - 255, then 255 forced decode steps).
+- Greedy: equal to llama.cpp CPU's tokens, apart from near ties.
+- `phlegm run` and `phlegm serve` on the installed set: correct answers, streamed and not, the reasoning in `reasoning_content`, a stop
+  at `<|im_end|>`, and `enable_thinking: false` honoured.
+- A decode-attention change that is not bit-identical carries its `decgate.py` result at 4352 and 16320 tokens against the previous
+  default.
+
+**Procedure (manual):** model folder `/home/cyrus/models/MiniCPM5-2B-NPU2` (model.gguf, the Hub's config and tokenizer files,
+`open_kernels/`). Scripts and fp32 references are in phlegm's `target/npu-dev/minicpm5/`:
+- `cpu_llama.py` (`utilities/gguf-prefill/`) writes the fp32 torch forward over the GGUF: `cpu300.bin` and `cpulast{1024,4352,16320}.bin`.
+- `bridge_dump.py` and `cmp.py` run the 300-token gates. `cmp_long*.py`, `longgate.py` and `decgate.py` run the long-context gates.
+- `greedy.py` compares greedy tokens with llama.cpp.
+- `d0.sh`, `meas.sh` and `summ.sh` time decode in alternating rounds. These are development timings, not benchmark results.
+
+Plan and handoff: `.plans/minicpm5-2b.md`.
+
+**Result 2026-11-11 (fp32 reference and llama.cpp greedy; Strix Halo, Linux, own Q4_1 GGUF):** 300-token passage
+(`tests/fixtures/issue212/llama-quality-source.txt`), every position, against the fp32 forward:
+
+| route | median cos | argmax | next-token loss (fp32 2.7461) | partial KL median |
+| --- | --- | --- | --- | --- |
+| sequential | 0.999897 | 297/300 | 2.7455 | 1.6e-5 |
+| block, accurate | 0.999895 | 298/300 | 2.7473 | 5.3e-5 |
+| block, fast | -- | 294/300 | 2.7495 | 6.5e-4 |
+
+- Block against sequential directly: median cos 0.999974, 297/300.
+- Fast against accurate: NLL +0.16% at 300 tokens and -0.29% at 1024; top-1 within 3 points.
+- Greedy against llama.cpp CPU (raw ids, 48 tokens): 2 of 3 prompts identical. The third departs at token 19 on a near tie
+  (fp32 logits 20.495 against 20.480).
+- `phlegm run`: the chat answer is right, and a 5013-token needle (across the 4096 window) is retrieved.
+
+**Result 2026-11-16..18 (decode, O7; Strix Halo, in-tree engine; alternating rounds of 31 decode tokens, d0.sh):**
+- Every step below kept greedy tokens identical to the previous default at each depth it was timed at. Steps marked
+  bit-identical also kept `decgate.py` logits byte-identical (at 4352, and at 16320 for `KVJOIN`).
+- Decode at 1k (and 8k), with the previous default as control in each pair:
+
+| step (commit) | 1k tok/s | 8k tok/s | arithmetic |
+| --- | --- | --- | --- |
+| 8 main cores, k / v banded as one run (`KVJOIN`, dba3f23), quiet host | 22.5 -> 24.3 | 11.0 -> 11.3 | bit-identical |
+| memtile weight ring on `dx` (`STREAM_MEASURED_SHAPES`, d635d28) | 24.3 -> 25.8 | 11.4 -> 11.7 | bit-identical |
+| Q8 head on 8 cores (`HEAD8_MEASURED`, f990da7) | 25.8 -> 26.2 | -- | bit-identical |
+| fused exponential (`EXPA2_MEASURED`, 9397f4c) | 26.2 -> 26.5 | 11.8 -> 12.4 | not bit-identical |
+| 8-row blocks, joint-tree scorer, block-only walk (`G5_RB8_DEFAULTS`, 57dd125) | 26.5 -> 28.2 | 12.4 -> 15.9 | not bit-identical |
+
+- `decgate.py` against the fp32 forward. Columns are cos / argmax of 256 / loss against fp32 / KL median:
+
+| set | P = 4352 (fp32 loss 3.7178) | P = 16320 (fp32 loss 4.1540) |
+| --- | --- | --- |
+| before the fused exponential | 0.999871 / 250 / 3.7166 / 9.4e-5 | 0.999850 / 244 / 4.1558 / 5.5e-4 |
+| fused exponential | 0.999870 / 250 / 3.7166 / 8.2e-5 | 0.999841 / 243 / 4.1545 / 6.0e-4 |
+| RB 8 + joint tree + block-only (installed) | 0.999873 / 251 / 3.7174 / 5.2e-5 | 0.999848 / 243 / 4.1552 / 6.9e-4 |
+
+- The joint-tree scorer and its unrolls are byte-identical to the 4-row scorer. The block-only walk masks the tail and the new row
+  inside a block, and that is the source of the difference.
+- **llvm-aie** (Peano 21.0.0.2026080301) miscompiles a dot-product chain started as `mac` into `aie::zeros` in a rolled row loop.
+  `attn_score2m` starts each chain with `mul` instead. The broken build still produced the same 32 greedy tokens at 1k while
+  `decgate` cosine was 0.37, so token agreement at short context is not a gate for attention changes.
+- Decode is stream-bound outside attention. A null-arithmetic layer costs the same as the real one, so arithmetic is not the limit
+  there. The head reads about 48 GB/s. Attention arithmetic is the context-growth term, about 0.091 us a cached position a layer
+  after RB 8.
+- The decode ceiling at the NPU's ~57 GB/s port is about 36 tok/s [estimate].
+- llama.cpp b11393 Vulkan on the same GGUF, measured on the same host: decode about 128 tok/s. Prefill with flash attention is
+  4406 / 3512 / 2810 / 1965 tok/s at 1k / 4k / 8k / 16k, against about 610 tok/s for the NPU at 1k.
+
+**2026-11-21 precision isolation (measured).** On the same 508-token fixture, the FP32 median partial KL
+against uncached llama.cpp CPU was 0.000564 with source GGUF projections and head, 0.000921 after projection
+scale/norm rounding, 0.000453 with only the simulated Q8/BF16 head, and 0.000969 with both. Installed
+accurate mode agrees with the rounded-projection/repacked-head FP32 diagnostic at 505/508 positions
+(median partial KL 2.73e-7). The 6144-byte f32-scale NPU view produced identical prefill logits to the
+installed accurate view at every position of both prompts. In the GEMM producer, `gqd_scale` narrows the
+f32 planes to BF16 before dequantization, so changing carriage alone does not correct the arithmetic.
+A scratch producer used an FP32 offset and two BF16 scale limbs before rounding the dequantized
+operand to BF16. All four NPU projection shapes passed the independent operator gate (at most 8.44e-7
+relative Frobenius error against the BF16 operand product). On 508 tokens the candidate scored 498/508
+and median partial KL 0.000589 against uncached CPU, and 506/508 and 0.000021 against FP32. The uncached
+Vulkan control still has the lower median against CPU (0.000381). Gate 3 remains failed. The local
+handoff records the reproduction and artifact hashes. The installed set is unchanged.
+
+**2026-11-21 fused-attention operator (measured, experimental).** A scratch 128-wide flash producer
+keeps Q/P high and low limbs and online softmax/PV on the NPU. On 16 query heads and 2 KV heads,
+256-query operator comparisons to independent FP64 passed at 512, 4096 and 8192 keys. A contiguous
+per-head KV stream preserved the 8192-row output byte-for-byte and passed at 131072 keys with relative
+Frobenius error 2.12e-5. The three core-image CDO payloads match across both stream layouts. This is a
+synthetic operator result. A scratch dense runtime integration retained the existing BF16 decode cache,
+staged head planes once per layer, and used the same 32736-token populated fixture. It recovered the
+exact key, matched all 8 Vulkan continuation tokens, and returned finite logits after position 32767.
+Measured development prefill was 129.95 tok/s versus 48.35 tok/s in the prior unpaired installed run.
+Fused attention with source-scale projections reached 499/508 and median partial KL 0.000511
+against uncached CPU, still above the Vulkan control median. Production integration, installed 128K
+quality and matched timing remain open. The installed set is unchanged.
+
+**2026-11-21 populated 128K scratch runtime (measured).** The fused fast route completed a
+131040-token prompt at capacity 131072. It retrieved the exact key and matched all eight
+Vulkan continuation tokens through `<|im_end|>` (ID 130073). First-position partial KL against
+Vulkan was 0.001170. The 33 captured logits rows were finite and matched the CLI argmax trace.
+The diagnostic continued through all 32 consumed decode positions, ending at 131071.
+Development NPU prefill and decode were 34.12 tok/s and 1.81 tok/s under Arbiter.
+The earlier unpaired Vulkan reference prefilled at 378.25 tok/s.
+
+**2026-11-21 KV storage isolation (measured).** Rounding the independent forward's rotated K and
+V to FP16 or BF16, with FP32 attention arithmetic and source GGUF weights, gave 498/508 against
+uncached CPU in both cases. Median top-20 partial KL was 0.000565 and 0.000547 respectively,
+compared with 0.000564 for FP32 storage and 0.000381 for the Vulkan control. Adding simulated
+Q8_1 projection and Q8_K head activation quantization with FP16/BF16 storage gave 494/508 and
+496/508 (median partial KL 0.000830 and 0.000834). All cases agreed at 18/18 on the short prompt.
+Cache storage precision alone does not explain the reference gap in this diagnostic.
+
+**2026-11-21 CPU reference audit (measured).** The earlier b11393 replay used `-ngl 0`.
+With that setting, the server logged CPU KV storage, Vulkan-host model storage and a Vulkan
+compute buffer. On eight sampled prefixes of the 508-token fixture, adding `--device none`
+changed the top token at positions 440 and 460 with flash attention set to auto. Explicitly enabling
+flash attention reproduced the CPU-only auto results. Disabling it restored the prior top token
+at 460, with different probabilities. Repeating the original device selection reproduced the
+prior probabilities at both positions. The completed strict CPU replay used `--device none`,
+`--cache-ram 0` and disabled per-request prefix reuse.
+
+The strict CPU-only 18-token replay completed. Vulkan, installed NPU fast and accurate, and
+the independent FP32 forward each agreed at 18/18. Their median top-20 partial KL values
+against strict CPU were 0.000783, 0.000482, 0.001083 and 0.000791 respectively. Installed fast
+meets both short-prompt comparisons. Installed accurate exceeds the Vulkan KL. On 508 tokens,
+Vulkan agreed at 497/508 (median partial KL 0.000463), installed fast at 493/508 (0.001523),
+installed accurate at 491/508 (0.000948) and independent FP32 at 496/508 (0.000511).
+At position 420, the recorded Vulkan top 256 omitted two of CPU's top 20. Their probabilities
+are bounded above by the last recorded log probability, giving a partial KL lower bound of
+1.525 at that position. Substituting either that bound or positive infinity gives the same
+508-row median. All 508 argmax comparisons use observed tokens. The fused source-scale probe
+scored 495/508 (0.000647) and the fused fast probe scored 499/508 (0.001486).
+
+The native parser and model check from open-kernels `977e546` accepted the installed manifest
+with the model's config in a CPU-only check. Both the base and raw GGUF `dx` entries parsed
+as `kvslice=8`, `rb=1`, with the `attnpos` patch. CLI and HTTP generation have separate gates.
+
+**2026-11-22 matched final-tail ablation (measured, experimental).** Captured the pre-tail
+residual at every position and replayed final RMSNorm and the original GGUF Q6_K head in
+FP32 on the same residual. On 508 tokens against strict CPU, installed fast moved from
+493/508 and median partial KL 0.001523 to 494/508 and 0.001452. Installed accurate moved from
+491/508 and 0.000948 to 491/508 and 0.000822. The source-scale projection probe moved from
+496/508 and 0.000680 to 497/508 and 0.000568. All short-prompt runs were 18/18. Accurate
+with the FP32 tail still exceeded the short Vulkan KL (0.000893 vs 0.000783). A higher
+precision tail helps the source-scale candidate, with residual differences remaining before it.
+
+**2026-11-22 rebuilt f32-scale producer (measured).** The 6144-byte Q4_1 projection
+producer uses the original FP32 offset and two BF16 scale limbs before rounding the
+dequantized operand to BF16. All four rebuilt MiniCPM5 projection streams share the
+ELF, init and enable CDO payloads. At T256, independent operator relative Frobenius
+error was 0.00162–0.00172 against the source product and at most 8.44e-7 against the
+BF16 operand product. The core program was 5984 bytes, with 61512 bytes of placed
+L1 including a 4096-byte stack. The generated DMA program used at most one live
+shim BD per channel and three per column, and at most 16 and 12 memtile BDs in the
+two 24-entry pools.
+
+Against strict CPU-only b11393, the rebuilt route scored 18/18 with median top-20 partial
+KL 0.001178 and 496/508 with 0.000680. The two installed prefill modes reproduced their
+recorded strict CPU scores. Vulkan scored 18/18 and 497/508 with KL 0.000783 and 0.000463.
+The independent FP32 forward on source weights also missed both long control metrics
+(496/508 and 0.000511). Against that independent forward, the rebuilt route scored
+506/508 and 0.000021. It matched the 48-token CPU greedy continuation on the long prompt
+and the first 37 on the short prompt.
+
+Four alternating 508-token development pairs compared the same f32-scale manifest with
+the old and new projection streams under Arbiter. Median prefill fell from 220.92 to
+186.46 tok/s (median paired change -15.18%). Decode was 18.53 and 18.80 tok/s, with the
+same decode kernels. Gate 3 remains failed.
+
+Populated boundary runs measured the last 256 logits rows against independent FP32.
+At position 4352 the old and new projection routes agreed at 250/256 and 252/256
+(median partial KL 0.000271 and 0.000148). At position 16320 they agreed at 245/256
+and 249/256 (0.000151 and 0.000345). Forced decode at these depths was 14.14 to
+14.14 tok/s and 8.17 to 8.11 tok/s respectively under shared load.
+
+In a CPU-only projection comparison, using two BF16 activation limbs with the same
+BF16 weights and same simulated repacked head changed strict CPU median partial KL
+from 0.002041 to 0.000869 on 18 tokens and from 0.000703 to 0.000659 on 508 tokens.
+Long argmax agreement moved from 496/508 to 495/508. These model simulations
+use FP32 accumulation and independent attention. Both compensated scores exceed
+the respective Vulkan KL controls. A separate CPU ablation measured the shared-exponent
+format used by the fast route. On 508 tokens, switching from BF16 to BFP16 for just
+activations, just weights, or both yielded 494/508, 495/508 and 491/508, with median
+partial KL 0.000835, 0.001108 and 0.001291. The BF16 baseline was 496/508 and 0.000703.
+The simulating forward keeps attention and the output tail fixed. The result isolates
+an effect from projection operand precision within the simulation.
+
+Repeating the activation-only comparison with the original Q6_K tail (CPU simulation)
+gave 18/18 with median partial KL 0.001838 for one activation limb and 0.001387 for two.
+On 508 tokens both scored 497/508, with medians 0.000530 and 0.000534 respectively.
+The revised KL limit is 0.000791 on the short prompt and 0.000511 on the long prompt.
+
+**2026-11-22 compensated projection and attention diagnostic (measured, scratch).**
+Using two BF16 limbs for each projection operand and adding the high product and
+both cross products passed the revised comparison in the CPU simulation with
+the original Q6_K head. With BF16 KV storage the 18/508-token scores were
+18/18 and 496/508 with median partial KL 0.000596 and 0.000510. With FP16 KV
+storage they were 18/18 and 496/508 with 0.000755 and 0.000496.
+
+All four T256 NPU projection shapes passed a synthetic check of the three
+products. Relative Frobenius error against the source product dropped from
+0.00231–0.00243 to 3.66e-6–3.95e-6. In the scratch runtime, storing the summed
+projection results in separate host buffers produced byte-identical residuals
+across two model runs at each length. The initial attempt to write the sum into
+the mapped DMA output produced nonrepeatable logits and was rejected.
+
+| Compensated NPU projections | 18-token argmax / median KL | 508-token argmax / median KL |
+| --- | --- | --- |
+| NPU attention, installed head | 18/18 / 0.000764 | 497/508 / 0.000685 |
+| NPU attention, offline source Q6_K head | 18/18 / 0.000772 | 497/508 / 0.000559 |
+| Host attention, installed head | 18/18 / 0.000810 | 496/508 / 0.000677 |
+| Host attention, offline source Q6_K head | 18/18 / 0.000723 | 496/508 / 0.000501 |
+| Revised limits | 18/18 / 0.000791 | 496/508 / 0.000511 |
+
+Host attention used BF16 KV storage. The hybrid diagnostic meets both revised
+limits on both fixtures. With NPU attention the diagnostic still misses long
+KL. The three-dispatch scratch route with NPU attention measured 31.83–32.13 tok/s
+for 508-token prefill with every-position logit dumps. End-to-end device projection,
+attention and head quality within the accepted limits remains open.
+
+**Recommended production configuration (owner decision, 2026-11-22).** Use the pure Q4_1
+projection GGUF with its original Q6_K head and the installed o7d6 fast prefill route.
+The NPU runtime repacks that head into its resident Q8/BF16-scale format. The compensated
+projection, host attention and offline source-head experiments remain diagnostic.
+
+**Status 2026-11-22: accepted for the recommended installed 16384-context configuration with the model-specific teacher-forced exception above.**
+
+| criterion | status |
+| --- | --- |
+| unit | PASS |
+| pack check | PASS (measured): 294 Q4_1 projections bit-exact to the carriage oracle after Q/K un-permute, 85 norms exact, Q6_K head bit-exact to the Q8/BF16 oracle (relative L2 0.00553 against source) |
+| tokenizer | PASS (measured): Phlegm rendered text and token IDs match Transformers 5.20.2 for English, Chinese, and long ChatML prompts with thinking on and off. Stop ID 130073 is `<\|im_end\|>`. |
+| Teacher forced vs llama.cpp CPU, both prefill modes | ACCEPTED EXCEPTION (owner decision, installed o7d6). Measured against strict CPU-only b11393 on 508 tokens, fast scores 493/508 / 0.001523 median partial KL and accurate 491/508 / 0.000948. Both miss the parity targets of 496/508 and 0.000511. Both agree at 18/18 on the short prompt. Fast KL is 0.000482 and accurate is 0.001083 against the short target of 0.000791. |
+| NPU vs independent forward, whole model and long context | Measured: on 508 tokens fast/accurate agree with FP32 at 497/508 and 499/508, median partial KL 0.000627 and 0.000131. Both agree at 18/18 on the short prompt. Installed fast matched Vulkan on populated 32K retrieval and returned finite logits at position 32767. A synthetic seek with empty KV history returned finite logits at 131071 with the installed set. The fused scratch route passed the populated 128K Vulkan comparison above. Installed populated 128K and paired timing remain unverified. |
+| greedy vs llama.cpp | Strict CPU-only b11393, installed set (measured): short fast 48/48, accurate 37/48. At token 38, CPU selected ID 350 over 35 by 0.031 logits and accurate NPU selected ID 35 over 350 by 0.053 logits. Both modes matched all 48 tokens on the long prompt. |
+| `phlegm run` | PASS on installed o7d6 (measured): the Paris answer appears on stdout with thinking on and off, with reasoning on stderr only when enabled. Both requests sampled exact stop ID 130073. |
+| `phlegm serve` | PASS on installed o7d6 (measured): the same answer streamed and nonstreamed, reasoning in `reasoning_content` only with thinking enabled, and `enable_thinking: false` honored in both modes. All four requests sampled exact stop ID 130073. The streamed reasoning carried one extra trailing newline on this fixture. |
+| decode-attention changes gated | PASS (`decgate.py` on each non-identical step) |
+
+The attention tuple `(128, 16, 2, 128, False, False, False)` entered the catalogue on the two-request llama.cpp match and the unit
+test. The teacher-forced comparison and model-specific acceptance decision are recorded above (OPEN-OP-RANGE).
+
 ### OPEN-CONVERT-QWEN35-VHEADS: a GGUF's tiled value heads come back in grouped order
 **Applies to:** openflowlm-next (`utilities/q4nx-build/q4nx/models/qwen35.py`)
 **Verification:** test
@@ -2453,10 +5331,10 @@ stopped a token late. After copying the tokenizer config, q4nx-build shall appen
 is not already listed, keeping the tokenizer's own ids first.
 
 **Acceptance criteria:**
-- tokenizer `[1]`, generation `[1, 250019]` → `[1, 250019]`.
-- tokenizer `1`, generation `7` → `[1, 7]`.
-- every generation id already listed → the file is left as it was.
-- no `generation_config.json`, or one without `eos_token_id` → unchanged.
+- tokenizer `[1]`, generation `[1, 250019]` â†’ `[1, 250019]`.
+- tokenizer `1`, generation `7` â†’ `[1, 7]`.
+- every generation id already listed â†’ the file is left as it was.
+- no `generation_config.json`, or one without `eos_token_id` â†’ unchanged.
 
 ### OPEN-CONVERT-FAMILY-TAG: a converted K2 config is tagged with its family
 **Applies to:** openflowlm-next (`utilities/q4nx-build/q4nx/model_assets.py`)
@@ -2470,8 +5348,8 @@ repository could not be linked to the K2 kernels. `oflm_family_of()` shall map `
 (case-insensitively) to `k2` and return `None` for a `model_type` it does not know.
 
 **Acceptance criteria:**
-- `{"model_type": "k2_horizon"}` → `k2`; `"K2_Horizon"` → `k2`.
-- `{"model_type": "no_such_arch"}` → `None`.
+- `{"model_type": "k2_horizon"}` â†’ `k2`; `"K2_Horizon"` â†’ `k2`.
+- `{"model_type": "no_such_arch"}` â†’ `None`.
 
 ### OPEN-FAMILY-PHI3: Phi-3 / Phi-4-mini on the dense recipe
 **Applies to:** openflowlm-next (`open_kernels/recipes/spec.py`, `dense.py`, `families.py`,
@@ -2811,9 +5689,9 @@ before it, both misread the container identically and every comparison passed.
 ### OPEN-ATTN-QKV-BIAS: a per-channel bias on the q, k and v projections
 **Applies to:** openflowlm-next (`open_kernels/designs/attn/attn.h`, `designs/dense/dx.py`,
 `recipes/dense.py`, `model/replica_dense.py`)
-**Test category:** unit (`tests/test_qwen2.py`, `tests/test_op_range.py`) for the layout and
-the refusal; manual (the procedure below, needs the NPU and a Qwen2.5 container) for the
-numbers
+**Test category:** unit (layout and catalogue refusal), manual on the NPU.
+The attention gate in `designs/attn/probe_dense.py` streams the production bias FIFO.
+Use `python utilities/build-new-spec.py` to validate a new tuple. The whole-layer procedure below remains available for model-level checks.
 
 A family whose q, k and v projections carry a per-channel bias shall have it added to
 each projection's output before the q/k norm and the rotation -- `q = q + b_q`, and the
@@ -2943,6 +5821,48 @@ because they share a dequantiser; and the apparent bf16 KV-cache sensitivity in 
 run was an artefact of the misread weights and is not real. `qwen2` reaches the fast
 attention path the way every family does, by measurement, and has not been measured yet.
 
+### OPEN-ATTN-ONE-KV-HEAD: attention with a single kv head
+**Applies to:** openflowlm-next (`open_kernels/designs/attn/attn.h`, `attn_step.cc`, `attn_stepb.cc`,
+`designs/dense/dx.py`, `recipes/dense.py`)
+**Verification:** test (`tests/test_attn_one_kv_head.py`) for the element accounting; manual (below)
+for the unchanged families and for the kernel itself
+
+The attention core's fifo element is half a KV cache row, `KVH * HD` bf16, and a q, k or v
+element carries `KVH / 2` fp32 heads. With one kv head (Gemma 3 1B, every Gemma 4 layer)
+that is half a head, which no kernel can normalise or rotate. So at `ATTN_KVH 1` the element
+shall be the whole cache row, `[K_t | V_t]` = `HD * 4` bytes: one head per q, k or v element,
+one element per cached row, and `[qn | kn]` exactly one element. The position record grows to
+two elements, and cos / sin run from the first into the second; `attn_meta` reads them 32
+floats at a time from whichever element holds them. An odd kv count above one is still
+refused, and so is the block-prefill route (`dx_attn.py` walks two elements per row).
+
+Every family with an even kv count shall compile exactly what it compiled before: the new
+code sits behind `#if ATTN_KVH == 1` and the design's row walk is the old one at two elements.
+
+**Acceptance criteria (unit):**
+- A one-kv-head spec at head dim 256 gives `E_A = KV_ROW = 1024`, `PTAB_ROW = 2048`,
+  `(PTAB_ELEMS, PTAB_CS_ELEM) == (2, 1)` and one head per q / k / v element; every fill is a
+  whole number of elements and matches what the core acquires.
+- cos / sin cross the record's element boundary only between 32-float vectors.
+- Every shipped dense family keeps `E_A = KVW * 2`, `KV_ROW = 2 * E_A`, `PTAB_ROW =
+  max(1024, E_A)` and its old `PTAB_CS_ELEM`.
+
+**Verification (manual), for the families that must not move:** generate the MLIR of every
+kernel set every `recipes/specs/*.json` builds from a `git archive` of the base commit and
+from the working tree (`utilities/mlir_equiv.py`) and diff them; preprocess every attention
+translation unit at every spec's own flags from both trees (`ALL_SPECS=1 OLD_DIR=<archive>
+utilities/attn_pp_identical.sh`). Identical MLIR plus identical preprocessed kernels is an
+identical xclbin.
+
+**Result 2026-10-16:** 73 kernel sets over the 15 shipped specs give identical MLIR, and every
+attention translation unit preprocesses identically at every shipped spec's flags (the logs
+are kept with the Gemma 3 1B bring-up, branch feat/gemma3-1b; the same check after this
+requirement met Gemma 4's attention changes is OPEN-FAMILY-GEMMA4's merge result). The
+one-kv-head kernels compile with Peano at Gemma 3 1B's flags. On hardware: Gemma 4 E2B, one kv
+head in every layer, matches its fp64 reference at logits corr 0.999998 / 0.999991 / 0.999988
+after 6 / 20 / 35 layers (OPEN-FAMILY-GEMMA4); Gemma 3 1B's NPU result is OPEN-FAMILY-GEMMA3's,
+recorded on feat/gemma3-1b.
+
 ### OPEN-ROPE-YARN: YaRN inverse frequencies and its attention factor
 **Applies to:** openflowlm-next (`open_kernels/recipes/spec.py`)
 **Test category:** unit (`tests/test_gptoss.py`)
@@ -2972,9 +5892,13 @@ than ignored.
 - The branch is keyed on `rope_type`, so linear, longrope, Llama 3 and unscaled families
   derive exactly what they derived before.
 
-### OPEN-FAMILY-GPTOSS: GPT-OSS derives a spec and has no recipe yet
-**Applies to:** openflowlm-next (`open_kernels/recipes/spec.py`, `families.py`)
-**Test category:** unit (`tests/test_gptoss.py`)
+### OPEN-FAMILY-GPTOSS: GPT-OSS derives a spec and runs on its own recipe from the GGUF
+**Applies to:** openflowlm-next (`open_kernels/recipes/spec.py`, `families.py`, `gptoss.py`,
+`gptoss_pack.py`, `designs/gptoss/`, `designs/gemv_q4/gemv_mx4.h`, `mx4_codes.h`; runtime
+`src/open_qwen36/{core,manifest,pools,gguf_file,engine}.cpp`, from the companion patches
+`upstream-patches/gptoss-runtime.patch`, `gptoss-prefill-runtime.patch`)
+**Test category:** unit (`tests/test_gptoss.py`, `tests/test_gptoss_pack.py`); manual (the
+recipe's procedure below, which needs the NPU and the GGUF)
 
 A config whose `model_type` is `gpt_oss` shall derive a `ModelSpec` with `family` `gptoss`:
 GQA attention with no q/k norm and no gate, a sliding window on the layers HF marks
@@ -2997,11 +5921,10 @@ alternation and has nothing to do with this family.
 The sink, the biases and the activation's constants are family properties for the same
 reason Qwen2's bias is: every GPT-OSS has them and `spec_hash()` covers every field.
 
-`recipes.families.family_module("gptoss")` shall raise `NotImplementedError` naming what is
-missing, and `gptoss` shall stay out of `FAMILIES` and `DENSE_FAMILIES`. Routing it to the
-dense or the MoE recipe would emit kernels that drop the sink and compute the wrong FFN, and
-then report parity against a reference carrying the same gaps -- which is exactly how
-OPEN-PACK-Q4-0 went unnoticed.
+`recipes.families.family_module("gptoss")` shall return `recipes/gptoss.py`, and `gptoss`
+shall stay out of `DENSE_FAMILIES`: routing it to the dense or the MoE recipe would emit
+kernels that drop the sink and compute the wrong FFN, and then report parity against a
+reference carrying the same gaps -- which is exactly how OPEN-PACK-Q4-0 went unnoticed.
 
 **Acceptance criteria:**
 - gpt-oss-20b's fields derive `family == "gptoss"`, `(num_heads, num_kv_heads, head_dim) ==
@@ -3017,9 +5940,8 @@ OPEN-PACK-Q4-0 went unnoticed.
 - The older `rope_theta` + `rope_scaling` pair and transformers 5's single `rope_parameters`
   object give the same `spec_hash()`. A missing `hidden_size`, `num_hidden_layers`,
   `num_local_experts`, `num_experts_per_tok`, `vocab_size` or `rope_theta` is named.
-- `family_module("gptoss")` raises `NotImplementedError` whose message names the sink, the
-  clamped SwiGLU and the extra biases; `"gptoss"` is in neither `FAMILIES` nor
-  `DENSE_FAMILIES`.
+- `family_module("gptoss")` is `recipes.gptoss`; `"gptoss"` is in `FAMILIES` and not in
+  `DENSE_FAMILIES`, and `dense._check` refuses a GPT-OSS spec.
 - **The adapter selects the open engine (manual).** `GPT_OSS::load_model` calls
   `_shared_select_open_engine("OFLM_GPTOSS_ENGINE", "GPT-OSS")` like its twelve siblings,
   and `checkpoint()` / `restore()` go through the `causal_lm` base pointer. Until this
@@ -3074,13 +5996,527 @@ order is settled by OPEN-PACK-EXPERT-ORDER; what the experts still have no pack 
 the destination, which waits on the MoE block's layout (OPEN-MOE-WIDE-FF). `.claude/plans/gptoss-bringup.md` has the decoded layouts and the
 ordered work.
 
-**What a recipe would still need** (not requirements yet; each earns its own when it is
-built): the padded widths above, the sink in the attention core (OPEN-ATTN-SINK), a
-clamped-SwiGLU expert kernel and room for the three expert biases and the router's, a bias on
-`o_proj` -- which OPEN-ATTN-QKV-BIAS explicitly excludes -- an MoE FFN on sliding-window
-layers, which no recipe composes today, and YaRN position tables in the engine. The
-arithmetic for all of it is settled and tested (OPEN-GPTOSS-FFN-REF); what is left is
-kernels. `.claude/plans/gptoss-moe-and-biases.md` has the element and stream accounting.
+**The recipe (2026-10-31), from the GGUF.** The source is ggml-org's `gpt-oss-20b-MXFP4.gguf`
+(Q8_0 attention / embedding / head, MXFP4 experts, every norm, bias, sink and router weight
+F32 and bf16-exact); the q4nx container is not read.
+
+Why this GGUF and not Unsloth's (the production bar prefers Unsloth): the experts, about 90% of
+the weights, are MXFP4 in every published source, OpenAI's release included, so the
+experts' quantization is the model's own and the same everywhere. Unsloth's files differ
+only in the attention, embedding and head tensors, which they store as Q5_0 / Q4_K / Q6_K
+mixes; `gx` reads Q8_0 there (`gemv_q8.h`) and has no Q5_0 / K-quant path, and
+requantizing them would be a lossy step against a file that already ships at the
+model's native precision. ggml-org's MXFP4 file is also llama.cpp's reference for the
+comparisons below. A layer is two dispatches with the router on the host between them:
+
+- `gx_att` (`designs/gptoss/gx.py`, `GX_PART=att`; `attnpos`): the entry norm, q | k | v,
+  YaRN RoPE, attention with the learned sink over 4 cores of 16 heads (`ATTN_SINK`, `RB` 4:
+  Peano crashes on `attn_row_impl` at 16 heads a core under `ATTN_VEXP` at `RB` 1), o, then
+  `res = x + o` and `xm = post_attention_norm(res)`. Both layer types take the YaRN table:
+  the sliding layers share the full layers' rotation (`rope_inv_freq(local=True)` is
+  Gemma's unscaled local table, and using it moved the attention output by 4%).
+- `gptoss_route` (runtime `Core::gptoss_route`): the router over the bf16 xm, the top four,
+  softmax over those four; the weights go beside xm in the x element gx_moe's cores take,
+  the weighted down biases to `bsum`, the experts into gx_moe's fills (`moeroute2`).
+- `gx_moe` (`GX_PART=moe`; `moeroute2`): per expert, up | gate, the clamped SwiGLU scaled by
+  the routing weight; down sums the four experts in each core's accumulator
+  (`gemv_q8_pool_group_acc`); `xres = res + down + bsum` (`ln_add3`).
+- the tail: `ln` (`LN_DIV` 2880) and `lm_head_q8` with f32 scales.
+
+The attention streams `gemv_q8.h`'s half-tiles: Q8_0 only narrows its fp16 scale to bf16, as
+the GGUF q4 path's f32 planes do in the kernel. The experts stream `gemv_mx4.h`'s mx4
+half-tiles, the GGUF's own MXFP4 (GX_MX4=0 at export keeps the q8 half-tiles the route
+first shipped): the q8 half-tile's 16 rows x 256 K and band law in 2368 B instead of 5120, the
+e2m1 nibbles re-signed by the pack so that the core decodes them with straight lines
+(`mx4_codes.h`: t = v + max(v - 4, 0) - max(-4 - v, 0), code = t + max(t - 8, 0), six vector
+ops for 64 weights; -12 sits on int4's spare -8) into exactly the integer codes, in [-12, 12],
+the q8 tile held, under the same exact bf16 scale 2^(e-128). So the products are the q8
+route's to the bit. A q/k/v/o/gate/up bias is f32[16] in each k-tile-0 half-tile's pad
+(`GEMV_Q8_PAD_BIAS`), where the accumulator starts. Hidden and the expert width pad to 3072
+with zero weights, and the residual's padding stays exactly zero; the norms take their mean
+over 2880 (`LN_DIV`). The layer pool is 534 MiB (1114 at q8), 12.5 GiB for 24 layers. A prompt
+prefills on the family's own block route, OPEN-PREFILL-GPTOSS.
+
+**Acceptance (manual):** with the kernel set exported (`export_qwen36_kernels.py
+--model-dir <gguf dir>`), (1) `designs/gptoss/check_layer.py` runs layer 0 through both
+dispatches at the compiled position against `model/gptoss_gguf_reference.py`; (2)
+`open_qwen36_cli --prefill-logits --dump-logits` over a harmony chat prompt agrees with
+llama.cpp's greedy tokens and with the reference's logits; (3) a prompt past the 128-row
+window compares every prefill position against the reference and against its `--npu-like`
+rounding control; (4) `phlegm run` and `phlegm serve` answer through the bridge.
+
+**Result 2026-10-31 (Strix Halo, XRT 2.27.0, development runs, not a clean benchmark):**
+(1) layer 0, position 1: K 2.0e-3, og 3.8e-3, res 4.4e-4, xm 2.1e-3 rel L2; the reference's
+experts [9, 7, 16, 19]; h_e against the reference fed the NPU's xm 1e-5; layer output 7.4e-4
+(cos 0.9999997) against the fp32 reference. (2) the 79-token chat prompt's 32 greedy tokens
+equal llama.cpp's; KL(reference || NPU) median 4.1e-7, max 1.4e-3 over those positions, where
+llama.cpp's own partial KL from the reference is median 8.4e-7, max 1.2e-2. (3) a 663-token
+prompt: 624/663 argmax agree, KL median 1.0e-3, mean 3.6e-2, max 9.3 at position 599; the
+rounding control alone gives 632/663, median 6.1e-4, mean 2.5e-2, max 4.45 at the same
+position, and the two log-KLs correlate at 0.77; no change across the window crossings. (4)
+`phlegm run` and `serve` answer coherently (harmony analysis apart from the answer).
+Sequential prefill 141 ms a token, decode 140-146 ms a token (6.8-7.1 tok/s).
+
+**Result 2026-10-31, the experts at MXFP4 (`gemv_mx4.h`; Strix Halo, loaded machine):** (1)
+layer 0 at the compiled position: `act` and `xres` after both dispatches byte-identical to the
+q8 run's; `gx_moe` alone (run_kernel, 30 runs, the same machine minutes apart) 4.06 ms median
+at q8, 2.59 ms with the first mx4 decode (seven ops), 2.49 ms with the six-op one: 65.5 MB a
+dispatch at 26 GB/s against q8's 141.6 MB at 35 GB/s, so the decode is core-bound, ~86.5
+bundles a 32-K block against q8's 57 (Peano; the per-block epilogue is most of the rest). (2)
+the 79-token chat prompt: every one of its 79 prefill positions' logits byte-identical to the
+q8 run's, the 32 greedy tokens equal. In the full model `gx_moe` went 79.5 to ~64 ms a token
+while the unchanged attention dispatch rose 43 to ~51 under other sessions' load, so the
+decode rate did not move measurably (140 ms a token); a clean paired measurement is open.
+
+Not established: the Safeguard variant, contexts past 4096 rows, the q4nx container, a clean
+paired decode benchmark, and a faster mx4 epilogue (`gx_moe`'s 2.49 ms against a ~1.9 ms
+stream floor).
+
+### OPEN-PREFILL-GPTOSS: GPT-OSS's block prefill, the experts' GEMMs reading MXFP4 natively
+**Applies to:** openflowlm-next (`open_kernels/recipes/gptoss.py` `prefill_route`,
+`designs/gemm_bfp16/{gemm_bfp16.py,mx4_b.cc,pack.py}`, `designs/gemv_q4/mx4_codes.h`; runtime
+`src/open_qwen36/core.cpp` (from `upstream-patches/gptoss-prefill-runtime.patch`): `Core::step_gptoss_prompt`, the `gp_*` pack ops,
+the `gxexpert` patch, the manifest's `gptoss_prefill`)
+**Test category:** unit (`tests/test_gptoss.py`, `tests/test_gptoss_pack.py`); manual (the
+procedure below, which needs the NPU and the GGUF)
+
+A GPT-OSS kernel set carries a block prefill route (`gptoss_prefill`, unless GX_PREFILL=0 at
+export) that runs the whole prompt through each layer before the next, behind the engine's
+`step_gemm_prompt` / `layer_major_ok` (so `phlegm run` / `serve` and `open_qwen36_cli
+--gemm-block` take it). The four projections run as whole-array `gemm_bfp16` dispatches of
+256 rows:
+
+- q | k | v (N 10240, K 2880) and o (N 6144, K 4096) on `gemm_bfp16`'s context, their Q8_0
+  weights packed at load as a stacked [bfp16(W) ; bfp16(W - bfp16(W))] (`gp_bfp16`, split hi /
+  lo; GX_PREFILL_HILO=0 drops the lo half), the host summing column c with column c + N / 2.
+- each routed expert's gate | up (N 6144: the gate's rows at 0, the up's at 3072; K 2880) and
+  down (N 3072, K 2880) on `gemm_bfp16`'s MXFP4 variant (GB_B=mx4): the weights stay MXFP4 in
+  DDR, 4352 B a 128 x 64 tile against bfp16's 9216, and each core turns its tile into the
+  bfp16 one in L1 (`mx4_b.cc`, the decode of `mx4_codes.h`, q = code and x = e + 5: exact)
+  before the unchanged multiply. One dispatch per (expert, chunk of its tokens), the stream
+  compiled for expert 0 and re-pointed at the expert by the `gxexpert` patch (every buffer-0
+  fill's offset + e x the expert's bytes; two copies of the stream alternate, so the next
+  run's expert is patched in while the last one runs). A chunk that fills half of 128 rows or
+  less runs on a second build of the same GEMM at 32-row tiles (`t_small`, its own context;
+  every small chunk first, so one change of context a layer).
+- everything else on the host in fp32, as `model/gptoss_gguf_reference.py` computes it: the
+  norms, the half-split rotation at YaRN's frequencies with cos / sin times its attention
+  factor, attention with the learned sink over the cache rows (the sliding window on its
+  layers; one task per kv head and query, its eight heads register-blocked together), the
+  router (dot products in double), the clamped SwiGLU with the gate / up biases, and each
+  expert's output added into the residual with its routing weight and down bias. K / V land in
+  the cache as bf16 rows, as the decode kernels keep them, so decode continues from the end
+  of the prompt.
+
+Every GEMM activation goes in as [hi ; lo] rows (OFLM_OPEN_GPTOSS_HILO, on by default; the
+experts alone follow OFLM_OPEN_GPTOSS_HILO_EXPERTS): the row, and what bfp16 rounds away from
+it, so a dispatch takes 128 tokens and the host sums row r with row r + 128. bfp16 keeps eight bits a block of eight, and both roundings measured
+large: alone against the fp32 reference (663-token prompt, KL median), the attention weights
+3.3e-3, q | k | v's input 2.2e-3, o's 1.1e-3, down's 1.1e-3, gate | up's 0.83e-3, all of them
+5.5e-3 -- against the sequential route's rounding control's 6.1e-4.
+
+The host overlaps the NPU: q | k | v of block b runs, then o of block b - 1, with block b's
+rotation, cache rows and attention (its queries read only rows up to their own) in q | k | v
+b's post; the experts run gate | up of chunk i, then down of chunk i - 1, so the SwiGLU into
+down's operand runs while the NPU computes. Each job's buffers are its own twin of a pair.
+The engine takes the route from the set's own `min_prompt` (12 tokens), where a 16-token
+prompt measured 1.0 s on it against ~2.0 s one token a step; OFLM_OPEN_GEMM_BLOCK_MIN
+overrides it, OFLM_OPEN_GPTOSS_PREFILL=0 turns the route off.
+
+**Acceptance criteria:**
+- Unit: the emission (four GEMMs, the stacked hi / lo weights at row0 and row0 + N / 2, the
+  expert variants on their contexts with the `gxexpert` patch, the globals' sizes,
+  GX_PREFILL=0 and GX_PREFILL_HILO=0 removing what they name); the mx4 decode's straight lines
+  against its table over every int4 value; the mx4 half-tile equal to the q8 one and its byte
+  law; the GEMM's MXFP4 B equal to the MXFP4 values in `pack_b`'s tile order.
+- Kernel: `make_test.py make --mx4` at 256 x 2880 x 6144 matches the product of the decoded
+  operands (rel_fro <= 1e-4).
+- Model: every prefill position of a prompt past the window within the sequential route's
+  distance from the fp32 reference (argmax and KL median), and the greedy continuation of the
+  79-token chat prompt equal to llama.cpp's.
+
+**Procedure:** `designs/gemm_bfp16/make_test.py make --mx4` / `run_kernel` / `compare`;
+`open_qwen36_cli --gemm-block --prefill-logits --dump-logits` over `long.ids` (663 tokens) and a
+2000-token prompt, compared position by position with `gptoss_gguf_reference.py` (and its
+`--bfp16-like` control); `--gemm-block --max-tokens 32` over the chat prompt.
+
+**Result 2026-10-31 (Strix Halo, XRT 2.27.0; development runs on a machine other sessions
+kept at load average 30-55, not a clean benchmark):**
+- Kernel: the MXFP4 GEMM at 256 x 2880 x 6144 matches the decoded product to rel_fro 1.2e-7
+  (fp32 sum order), 1.15 ms against plain bfp16's 0.84 (the decode is 27 %, the weight bytes
+  less than half); at 128 rows (32-row tiles) 0.79 ms.
+- Accuracy against the fp32 reference: 663 tokens, argmax 636/663, KL median 6.8e-4, mean
+  1.4e-2, max 1.25 (the sequential route: 624/663, 1.0e-3, 3.6e-2, 9.3); without the hi / lo
+  activations 621/663, 3.0e-3; with neither hi / lo half 610/663, 4.6e-3; with the experts'
+  activations plain bfp16 (OFLM_OPEN_GPTOSS_HILO_EXPERTS=0, the attention's still hi / lo)
+  631/663, 1.1e-3, mean 1.7e-2 -- the sequential route's level, at half the experts' GEMM rows;
+  its speed was not separable from the machine's load (68) when first measured; alternated
+  later at load 32-37 (8 threads, the route NPU-bound: the NPU ~92 % busy, the experts' GEMMs
+  ~2.5 of its ~3.5 s) it was 3.36 / 3.52 s against 4.26 / 4.03 s with hi / lo (763 expert
+  dispatches of each kind instead of 943). The default stays hi / lo. 2000 tokens (56
+  positions, every 37th and the last): 56/56, KL median 4.3e-4, max 2.6e-2. The chat prompt's
+  32 greedy tokens equal llama.cpp's. Every host restructuring after the hi / lo change was
+  checked byte for byte against the run before it.
+- Speed, prefill only (`open_qwen36_cli`, OMP threads as given): 663 tokens 2.9 s at 16
+  threads, 3.3 s at 4 (sequential 94 s); 2000 tokens 9.4 s at 8, 10.3 s at 4; 16 / 32 / 64
+  tokens 1.0 / 1.1 / 1.16 s. Through the bridge (the `phlegm serve` path) 663 tokens 2.8-3.0
+  s; `phlegm` spawns its bridge with `--threads` (default 4), which matters: the route's host
+  stages were 6.6 s at 4 threads before they were vectorised and fused.
+- Load: 17-21 s (10 s without the route's ~11.4 GiB of weights: the experts' GEMM tiles 10.8
+  GiB, the stacked attention weights 1.4 GiB).
+
+**Result 2026-11-13 (Strix Point, Ryzen AI 9 HX PRO 370, Windows 11, MSVC build of OFLM #237,
+kernels exported natively with mlir-aie 1.4.2 / Peano 21.0.0.2026080301; `open_qwen36_cli
+--gemm-block`, 8 OMP threads, median of 3):**
+- The 77-token harmony chat prompt (`reasoning_effort` low): 32 greedy tokens equal llama.cpp's
+  (Vulkan build, the same GGUF).
+- Prefill on the block route: 16 tokens 0.82 s, 128 tokens 1.53 s, 663 tokens 3.76 s, 2000
+  tokens 10.2 s (176 and 195 tok/s at the two long ones). One token a step, 128 tokens took
+  15.0 s (117 ms a token).
+- Decode after that prompt (64 tokens): 127 ms a token at 16 rows of context, 129 at 128, 133
+  at 663, 144 at 2000 (7.9 to 6.9 tok/s).
+- The third repeat overlapped another process starting; its 2000-token prefill
+  was 12.1 s against 10.1 / 10.2. The medians above include it.
+
+**Result 2026-11-18 (the same machine, the in-tree engine with both companion patches applied,
+the 2026-11-13 kernel set, whose manifest this tree regenerates byte for byte):** the chat
+prompt's 32 greedy tokens equal llama.cpp's. Paired against the 2026-11-13 OFLM build on the
+663-token prompt, alternated twice: decode 148 / 148 ms a token against 152 / 152; prefill
+5.1 / 7.5 s against 6.9 / 5.4 s. Both arms ran slower than on 2026-11-13, so the machine, not
+the port, moved; the prefill spread is too wide to rank the two.
+
+**Result 2026-11-19 (the same machine and kernel set, the in-tree engine, `dibs run --measure`
+CLEAN, one sitting, context capacity 16384 and 131072):**
+- Prefill and decode against prompt length through phlegm's bridge (random token ids; decode is
+  the mean of 16 steps after the prompt): 512 tokens 2.23 s (229 tok/s), 129.7 ms; 1024 3.73 s
+  (274), 129.9 ms; 2048 7.04 s (291), 145.8 ms; 4096 15.09 s (272), 163.1 ms; 8192 43.2 s (190),
+  198.3 ms. The prefill rate falls at 8192 because the host's attention grows with the square of
+  the prompt.
+- The decode step against depth (`--bench-step --at-position P`: the window is P rows of zeroed
+  KV, so it times the dispatches and checks no values). A step's dispatches: 124.9 ms at 1024
+  rows, 191.6 at 8193, 271.2 at 16384, 425.9 at 32768, 717.4 at 65536, 1311.5 at 131072. Every
+  dispatch completes at a 131072-row window; nothing below that capacity stops it. Correctness
+  at depth is not checked.
+- Where a step goes at 8193 rows: `gx_att` 7.8 ms x 12 full layers = 93.7 ms; `gx_att_local`
+  1.80 ms x 12 = 21.6; `gx_moe` 2.26 ms x 24 = 54.2; the head `lm` 15.1 ms (663 MB at 43 GB/s,
+  near the stream floor); norm 0.24. Only `gx_att` grows: 2.5 ms a call at 1024 rows, 13.9 at
+  16384, 26.1 at 32768, 50.3 at 65536, 98.8 at 131072, a slope of 0.74 us a row a layer. That
+  is 2.9 GB/s of KV at 131072 rows (2 KB a row), against 43 GB/s for the head: the kernel is
+  bound by its arithmetic, not by memory. At 131072 rows the 12 full layers cost 1.19 s of the
+  1.31 s step; their KV (3.1 GB) would stream in about 60 ms at 52 GB/s.
+- `phlegm serve` on this engine (`reasoning_effort`, tools): effort low gave 19 tokens and the
+  reasoning "Compute 17*23 = 391."; effort high gave 79 tokens with a worked check; both
+  answered 391. A `tools` request returned `finish_reason` tool_calls with `get_weather` and
+  `{"city":"Paris"}`; a tool message then produced the final answer.
+
+- Decode at depth against the block prefill (random token ids, context capacity 9000): the
+  block route and the sequential route (one decode step a token, 531 s and 1245 s for 4096 and
+  8192 tokens) gave the same argmax at the prompt end and for 16 greedy steps after it (17 of 17
+  argmaxes and 16 of 16 tokens at both lengths); the prompt-end KL was 1.4e-5 at 4096 and 2.5e-5
+  at 8192 (median over the 17 rows 2.1e-5 and 3.1e-5, worst 1.2e-3). This shows the block KV
+  rows and the decode path agree at depth; it is not a check against llama.cpp or the fp32
+  reference.
+- Experiment, not shipped (branch `gptoss-att8`, `gx.py` with 8 attention cores of 8 heads, the
+  og drains joined in two memory tiles; a memory tile takes at most 6 input channels, so one
+  8-way join fails to place): 600- and 2048-token prefill plus 16 decode steps are byte
+  identical to the 4-core kernels. `gx_att` a call: 98.9 -> 65.9 ms at 131071 rows, 26.1 ->
+  18.1 at 32768, 7.8 -> 6.1 at 8192; a step 1314 -> 917 ms at 131071. At 16 rows it is 1.70 ->
+  2.03 ms a call (+4 ms a step), equal at 1024 rows. 8 cores gives 1.5x, not 2x: the one
+  broadcast KV stream (2 KB a row, about 4 GB/s) is now the limit.
+- Experiment, not shipped (the same branch, plus per-core KV windows, OPEN-ATTN-KVSLICE: four
+  window streams of two kv heads, each read by two cores, on the free shim channels; manifest
+  `kvslice` 4; `gx_att` 148 KB, 11 KB of 16 KB program memory in the fullest core): the same
+  600- and 2048-token prefill and 16 decode steps are byte identical to the 4-core kernels.
+  `gx_att` a call: 5.0 ms at 8192 rows, 13.8 at 32768, 48.6 at 131071 (4 cores: 7.8, 26.1,
+  98.9); a step at 131071 rows is 702 ms (4 cores 1314). The growth is 0.36 us a row a layer
+  (4 cores 0.74, Granite's kvslice got 0.134). At 16 rows a call costs 2.10 ms against 1.70, so
+  a short-context step is about 5 ms slower; equal at 1024 rows.
+- Experiment, not shipped (`GX_ACORES=16`: 16 cores of 4 heads, two a kv head, on rows 4 and 5,
+  four og joins, the same four window streams, each read by four cores): byte identical to the
+  4-core kernels on the same 600- and 2048-token checks. `gx_att` a call: 4.6 ms at 8192 rows,
+  10.3 at 32768, 33.2 at 131071; growth 0.23 us a row a layer. Step time (`--bench-step`,
+  ms; zeroed KV; the dispatch sum of one step), 4 cores / 8 cores / 8 cores + windows / 16 cores
+  + windows:
+
+  | rows | 4 cores | 8 | 8 + windows | 16 + windows |
+  |---|---|---|---|---|
+  | 16 | 117.1 | 120.4 | 142.2 | 141.6 |
+  | 1024 | 125.9 | 133.2 | 128.5 | 141.9 |
+  | 8192 | 199.2 | 173.9 | 161.3 | 165.2 |
+  | 32768 | 422.8 | 332.6 | 284.2 | 233.1 |
+  | 131071 | 1313.7 | 917.1 | 701.9 | 534.4 |
+
+  Byte identity at depth (real KV from the block prefill, 4096 and 8192 random-id tokens plus
+  16 decode steps, 17 rows each): the 8 + windows and 16 + windows kernels equal the 4-core
+  kernels built the same day, row for row. (They differ from the 2026-11-13 kernel set by KL
+  1.9e-5 median at 4096 and 5.3e-6 at 8192, the same 16 tokens: a rebuild effect, not this
+  change.) The 16-core kernel with no windows costs the same at short context (a call 2.6 ms),
+  so the extra cores, not the windows, cost the 0.9 ms a call.
+
+  8 cores + windows against 4 cores, three alternating rounds, `--bench-step` wall minimum,
+  ms (4 cores; 8 + windows): 16 rows 114.3 / 114.6 / 114.5 against 122.3 / 125.5 / 128.4;
+  1024 rows 126.1 / 131.1 / 128.2 against 130.1 / 128.3 / 126.9; 4096 rows 154.4 / 152.6 /
+  162.9 against 142.7 / 142.4 / 145.8; 8192 rows 189.5 / 208.7 / 195.4 against 159.7 / 173.0 /
+  166.8. That is about +9% at 16 rows, equal at 1024, -8% at 4096, -15% at 8192, -47% at 131071.
+  8 cores + windows is the recipe default in branch `gptoss-att8` (the recipe tests pass: 82
+  passed, 3 skipped). `phlegm run` (greedy, 200 tokens, a 100-token prompt) gave the same 506
+  bytes on both kernel sets, in 48.6 s and 48.6 s.
+
+  Null probes of the 8 + windows `gx_att` (`GX_NULL=1` skips the GEMV arithmetic, `ATTN_NULL=1`
+  skips the attention arithmetic; three alternating rounds, minimum time of a call, ms; the
+  probes' results are meaningless, only their time counts): at 16 rows `gx_att` 2.07-2.09 with
+  both on, 2.07-2.12 with the GEMV off, 2.08-2.11 with the attention off, 2.04-2.10 with both
+  off; `gx_att_local` the same, 2.07-2.12; at 2048 rows `gx_att` 2.83-2.86, 2.81-2.85,
+  2.18-2.21, 2.16-2.18. So a short-context call spends none of its 2.1 ms on arithmetic: it
+  streams 33.9 MB (16 GB/s; the head streams at 43 GB/s, a 0.8 ms floor for these bytes) and
+  waits on the chain norm -> q|k|v -> prep -> attention -> o -> norm, each link a trip through
+  DDR and a DMA task wait. About 1.3 ms a call is that fixed chain, 31 ms a token over the 24
+  calls (plus about 10 ms from the extra cores). The attention arithmetic starts to show at
+  2048 rows (0.65 ms). `gx_moe` (62.6 MB, 2.26 ms, 28 GB/s) was not probed; mx4 tiles are
+  core-bound (xdna2-notes F-0313).
+
+  The cost is the context switch (xdna2-notes R-0003, R-0008: a switch restarts the cores, and an
+  image with more core programs costs more to enter). `open_qwen36_cli --bench-kernel` runs one
+  kernel repeated, with no switch: `gx_att_local` 0.85 ms (0.81 with 8 cores + windows), `gx_moe`
+  1.63 ms; in the walk they take 1.7-2.1 and 2.26 ms. The walk switches between the `gx_att` and
+  `gx_moe` contexts 47 times a token, about 40 ms. That also explains the +0.08 ms a call for each
+  extra attention core. Repeated, the kernels stream at 40 GB/s and 38 GB/s, near the head's 43.
+
+  Merged image (branch `gptoss-att8`): `gx.py` builds one core image for both streams (`_image()`),
+  every core reads a per-dispatch mode (an RTP word and a barrier, as `dx.py`'s one-context head
+  does) and runs the attention body or the expert body; the two streams are two instruction streams
+  on one `xclbin`, context `gx`. The experts' half-tile is padded from 2368 to 2560 B (zero pad;
+  the kernel, `gptoss_pack.py`, `pools.cpp`) so four make the attention's 10240 B w element: +8.1%
+  expert bytes (about +2.7 ms a token at 45 GB/s). It builds first time: fullest core 12144 of
+  16384 B. First hardware run (`open_qwen36_cli`, 8 prompt ids, 24 greedy tokens, same flags):
+  the 24 tokens equal the two-context baseline's, and decode goes from 123 to 84 ms a token
+  (8.1 to 11.95 tok/s); `part0` (the attention half) 43.5 -> 20.9 ms and `part1` (the experts)
+  55 -> 40 ms. Against the same baseline after a block prefill of random ids (`--gemm-block`,
+  `--dump-logits`, 17 logit dumps a run, the new CLI with the merged set against the old CLI
+  with the baseline set): at 600 tokens 0 of 18 files differ, decode 138 -> 89 ms a token
+  (7.25 -> 11.2 tok/s); at 4096 tokens 0 of 18 differ, 175 -> 106 ms (5.7 -> 9.4 tok/s).
+
+  In the merged image the extra attention cores no longer cost short-context time (the cost was
+  the switch into a bigger image). 16 cores of 4 heads (`ATTN_CORES` 16, the recipe default in
+  branch `gptoss-att8`) against 8, two alternating rounds, `--bench-step` wall minimum, ms
+  (8 cores; 16 cores): 16 rows 82.0 / 84.0 against 84.7 / 83.2; 1024 rows 89.1 / 87.7 against
+  88.2 / 87.0; 4096 rows 102.6 / 101.5 against 97.0 / 95.8; 8192 rows 119.7 / 119.4 against
+  108.7 / 108.7; 32768 rows 230.2 / 230.4 against 178.3 / 178.3; 131071 rows 652.8 / 679.8
+  against 453.8 / 486.8. The 16-core merged set is byte identical to the baseline at 600 and
+  4096 tokens (0 of 18 logit files differ at each), and decodes the 4096-token case at 97 ms a
+  token. Against the first measurements of the day (4 cores, two contexts: 117 ms at 16 rows, 199
+  at 8192, 1314 at 131071) the step is now 82-84, 109 and 454-487 ms. The recipe tests pass
+  (106 passed, 11 skipped).
+
+  Where the 16-row step goes in the merged 16-core image (`open_qwen36_cli --bench-kernel` repeated
+  and `--bench-step`, two alternating rounds, `GX_NULL=1` switches the GEMV arithmetic off in both
+  halves): `gx_att` 0.82-0.86 ms and `gx_att_local` 0.81-0.84 ms (33.9 MB, 39.5 GB/s), unchanged
+  with the arithmetic off; `gx_moe` 1.62-1.66 ms (67.7 MB, 40 GB/s), 1.44-1.47 ms with the
+  arithmetic off (45 GB/s); the head 14.1 ms (663.5 MB, 46 GB/s). The step wall is 82.4-83.7 ms
+  and 77.3-77.7 ms with the arithmetic off. What is left, in order: the attention half's phases
+  stream at 39.5 GB/s against the 45-46 GB/s of the experts and the head (12 + 12 calls, about
+  0.1 ms each: 3 ms a token); the mx4 arithmetic, 0.2 ms a `gx_moe` call (5 ms a token); the
+  host router between the halves (about 3 ms) and the embed; the padding's extra 8% of expert
+  bytes (2.7 ms). At the rate the head and the null experts reach (45-46 GB/s) the step's 3.2 GB
+  (padding included) takes about 70 ms; the step is 82-84 ms, 19% above that. The
+  52 GB/s stream rate of xdna2-notes F-0201 is a different machine's figure and is not used here.
+
+  Depth check past 4096 tokens (2026-11-19, `open_qwen36_cli --gemm-block --max-tokens 9
+  --dump-logits`, random ids, real KV, the new CLI with the merged 16-core set against the old CLI
+  with the two-context baseline): at 16384 tokens 0 of 10 logit files differ, and at 32768 tokens
+  0 of 10 differ. Decode a token after the prefill: 137 ms merged against 308 ms baseline at
+  16384, and 188 ms against 465 ms at 32768. Block prefill: 16384 tokens in 240 s (15 ms a
+  token), 32768 tokens in 1456 s (44 ms a token); the baseline needs 258 s and 1562 s. The prefill
+  time grows faster than linear because the host runs the attention in fp32 (quadratic in length).
+  Prefill attention on the NPU stays open. Nothing past 32768 tokens was run with real KV.
+
+  Expert reuse across consecutive tokens (2026-11-19, input to a rows pass; `gptoss_route` printed each
+  layer's chosen experts under a temporary trace, not kept; 256 greedy decode tokens a prompt, merged
+  16-core set): distinct experts a layer over windows of L = 2 / 4 / 8 / 16 tokens are 6.4 / 9.7 / 13.4 /
+  17.5 for the chat prompt and 5.6 / 7.9 / 9.9 / 12.1 for the 663-token raw prompt; independent routing would
+  give 7.5 / 13.2 / 21.0 / 28.2. A pass that streams each chosen expert once, bytes-bound at 45 GB/s (1.58 GB
+  fixed, 16.9 MB an expert-layer; router and per-row arithmetic not counted), costs 1.30 / 1.72 / 2.19 / 2.71
+  decode steps (chat) and 1.21 / 1.49 / 1.75 / 2.02 (raw). Only a measured rows pass can confirm these.
+
+  Rows-pass probe (2026-11-19, branch `gptoss-att8`, `GX_ROWS=2`, not kept as a feature): `gx_moe` with each w element
+  read once and run against two rows' tables (the same four experts, so the same bytes). `--bench-kernel
+  gx_moe:50:0 --at-position 16`, minimum ms over two alternating rounds: 1.653 / 1.676 for one row, 3.157 /
+  3.176 for two rows (program memory 14976 of 16384 B). The second row costs the whole compute time again, so the
+  bandwidth bound above does not hold for repeated half-tile calls: the experts' arithmetic (about 1.6 ms a call) is
+  hidden under the stream for one row and not for two. A rows pass needs one nibble decode and one mmul for several
+  rows (the GEMV's `mmul<4, 8, 8>` leaves three of its four A rows idle).
+
+  The same probe with one decode and one mmul for both rows (`designs/gptoss/gx_rows.h`, A rows 0 and 1 the tokens,
+  the epilogue per token): minimum ms over two alternating rounds, one row 1.613 / 1.635, two rows 2.220 / 2.210. The
+  second row costs +0.58 ms a `gx_moe` call (+14 ms a token over 24 layers), against +1.5 ms for repeated calls.
+  Program memory 14528 of 16384 B. Bit identity on hardware (2026-11-19; the 77-token chat prompt and 9 greedy
+  tokens through the two-row expert half; the engine copied row 0's `xm` and routing weights into row 1 under a
+  temporary check, not kept): row 0's 10 logit files are byte-identical to the merged one-row set's, and row 1's `out2`
+  equals row 0's in all 2016 non-zero layer checks. Decode with that image is 101 ms a token against 83. Both rows
+  had the same activations; two different rows are not yet shown.
+
+  The attention GEMVs for two rows (`designs/gptoss/gx_rows_q8.h`, q | k | v and o sharing each q8 half-tile; the
+  attention cores still run one row), `--bench-kernel --at-position 16`, 50 repeats, minimum ms over two alternating
+  rounds, one row against two rows: `gx_att` 0.839 / 0.839 against 0.840 / 0.832, `gx_att_local` 0.834 / 0.836 against
+  0.844 / 0.839, `gx_moe` 1.623 / 1.626 against 2.221 / 2.218. The attention GEMVs hide the second row completely;
+  program memory 15136 of 16384 B. Their bit identity is not yet checked.
+
+  Two attention walks in one dispatch (the cores loop their attention body twice; row 1's window is read after row 0's
+  new K and V are in DDR; `attn_table` / `attn_apply` take a stream of several query rows, rows by placeholder offset
+  and by window-fill order): the patch accepts the stream and the dispatch completes. `--bench-kernel --at-position 16`,
+  minimum ms over two alternating rounds, one row against two walks: `gx_att` 0.833 / 0.875 against 0.866 / 0.862,
+  `gx_att_local` 0.837 / 0.837 against 0.874 / 0.866. The second walk costs about +0.03 ms a call at 16 rows. Depth,
+  bit identity and the norm core's second row are not yet measured.
+
+  The whole two-row image (`GX_ROWS=2`: two norm rows, two attention walks, two-row GEMVs and experts, `xres` as two
+  rows, row 1 given zero input), the 77-token chat prompt plus 9 greedy tokens: row 0's 10 logit files are byte-identical
+  to the one-row merged set. Decode with it takes 99 ms a token against 85 (one real row, one idle row, no head rows,
+  one router): 1.17 decode steps for the layer pairs of a two-row pass. The expert stream needs one task group a row
+  (the shim tile holds 16 buffer descriptors). Row 1's result is not yet checked.
+
+  The q8 head for two rows (`designs/lm_head_q8`, `gemv_q8_tile2`, `LMHEAD_ROWS=2`; the second row shares each chunk's
+  unzip and mmul): `--bench-kernel lm`, minimum ms over two rounds, one row 13.940 / 14.619, two rows 14.752 / 14.719;
+  program memory 3424 of 16384 B. With it, row 0 of the whole two-row image (norm rows, two attention walks, two-row
+  GEMVs, experts and head) is byte-identical to the one-row set (0 of 10 logit files differ) and plain decode takes 103 ms
+  a token against 82. The tail norm of row 1 and the engine path are not built.
+
+  Two rows with different routes need as many expert slots as the union: `gx_moe` with two rows, `--bench-kernel`, 50
+  repeats, minimum ms over two rounds, timing only: one row and 4 experts 1.611 / 1.644; two rows and 6 slots 3.228 /
+  3.253; two rows and 8 slots 4.301 / 4.282. Real two-token unions are 5.6-6.4 experts a layer (256 greedy tokens of two
+  prompts), so a two-row pass costs about 133 ms, 1.6 decode steps, for at most two tokens; a simulated width-2 prompt
+  lookup gains +11% to +14% at that cost on two repetitive samples and +5% at 1.8 steps. Speculative decoding by a rows pass
+  is rejected for GPT-OSS 20B on this measurement (decision 2026-11-19, see `.plans/gptoss-rows-pass.md` in open-kernels).
+
+  DFlash (2026-11-20, `z-lab/gpt-oss-20b-DFlash`, 0.8B, block 8, measured offline): the drafter in torch from its own
+  `dflash.py` (non-causal attention over the target's hidden states at layers 1 / 6 / 11 / 16 / 21 plus the block), the
+  target's hidden states from the fp32 GGUF reference over the engine's greedy sequences (RB 8 set), the target's own
+  embedding and head. Mean tokens a cycle (accepted + the target's own) on three prompts: chat (reasoning low, 93 tokens)
+  2.42, code (320) 2.91, explanation (302) 2.53; all 267 cycles 2.67, histogram of 1..8 tokens [89, 73, 40, 25, 12, 11, 4,
+  13]. The published 4.2-5.1 (H200, documented) is not reproduced here. Capped at the pass width: 1.67 tokens at 2 rows, 2.30 at
+  4, 2.67 at 8. The measured two-row pass is 1.6 decode steps, before a drafter that reads 1.6 GB of bf16 weights a cycle;
+  the bytes-bound estimates at 4 and 8 rows (1.49-1.72 and 1.75-2.19 steps, which the two-row measurement exceeded) leave at
+  most 1.05-1.35x at 4 rows once the drafter is counted. **DFlash is rejected for GPT-OSS 20B on this NPU** with that
+  measurement; it would pay only with a rows pass near its byte floor and the drafter off the NPU's decode budget. EAGLE3
+  was not tried; it would face the same verify cost. Scripts:
+  `dflash/accept.py`, `dflash/run.sh` (scratch).
+
+  Prefill attention on the NPU (2026-11-19, branch `gptoss-att8`: `designs/attn_fa_gx`, a fork of `attn_fa` at 64 heads with the
+  learned sink in record word 1 and the sliding window in word 2; the engine's `gp_layer` runs q|k|v for every block, then one
+  visit to the attention context with a 256-token block a dispatch, then o for every block). Kernel against fp64, 64 heads, 8 kv
+  heads: rel_fro 1.1e-3 without a window and 1.6e-3 with the 128-row window, at 1024 and 4096 rows. In the engine, random ids,
+  NPU against host attention, the last prefill position and 4 to 9 decode steps: 600, 2048 and 4000 tokens corr >= 0.9988 and the
+  argmax equal in 18 of 18; 16384 tokens the argmax equal in 10 of 10 and corr >= 0.9998 in 8 of 10, 0.972 and 0.986 in two decode
+  steps (logit differences 3.3 and 1.8); 32768 tokens corr >= 0.99982, argmax equal in 10 of 10. Prefill (merged one-row set, the
+  host baselines of the same day): 16384 tokens 257.9 s -> 66.3 s, 32768 tokens 1561.8 s -> 183.9 s. 68 streams (`af256` ..
+  `af131072`) share one context; a block takes the smallest stream that holds its window. Short context is unchanged (600
+  tokens: 2603 -> 2600 ms).
+
+  YaRN bounds (2026-11-20): the gap to llama.cpp grew with context (host attention, perplexity on real text: 512 tokens +1.1%,
+  2048 +4.4%, 4096 +12.3%). llama.cpp floors the lower ramp bound and ceils the upper (8.10 -> 8, 17.41 -> 18); the config's
+  `truncate: false` and the OpenAI reference do not. The engine follows the measurement (`ModelSpec` `truncate_bounds: true`,
+  `recipes/spec.py`): perplexity at 4096 tokens, eight chunks of `code_docs.txt`, the second half of each scored (16376
+  positions), llama.cpp on the MXFP4 GGUF 12.737: host attention 14.301 -> 13.354 (+4.8%), NPU attention 14.226 -> 13.493
+  (+5.9%). The 77-token chat prompt still matches llama.cpp's 32 greedy tokens.
+
+  The remaining +4.8% is one chunk (2026-11-20). Per chunk the engine and llama.cpp agree within llama.cpp's own spread except
+  chunk 5 (llama.cpp 6.16, the engine 8.19); without it the host attention is +1.3% (14.320 against 14.130). Chunk 5 is C++
+  code whose first ~500 tokens (markdown, starting mid-sentence) put the model in an unstable state: the fp32 GGUF reference
+  (`model/gptoss_gguf_reference.py`) gives 8.51 and the sequential decode route 8.87, so the engine agrees with the reference;
+  llama.cpp's own variants stay near 6 (bf16 KV 5.94, CPU 6.03) but `--yarn-orig-ctx 8192` alone moves it to 4.77. With the
+  first 500 tokens cut, the engine is the lower (6.61 against 7.08). At position 2851 ("std::mem" -> "cpy") the engine gives
+  0.98 and llama.cpp 0.22. Per-position KL(llama.cpp || engine), NPU attention, on chunks 0 / 2 / 4: 0.032 / 0.030 / 0.034
+  (top-1 agreement 89-92%); llama.cpp against itself (bf16 KV or the CPU against f16 KV on Vulkan) 0.022-0.032 (94-96%).
+  The KV type is ruled out (llama.cpp f16 / bf16 / f32 KV: 12.737 / 12.595 / 12.809), as are tokenization (identical ids)
+  and the block prefill (the sequential route is further off on chunk 5).
+
+  Real-text quality, NPU against host attention on the corrected table: +1.0% perplexity at 4096 tokens (mean KL about 0.01
+  nats, 4% argmax flips, 73% of them at a top-2 margin under 0.2; not within the Granite gate, which allows flips only under
+  0.2). Bisect: full layers only and sliding layers only each give KL 0.011; hi / lo probabilities (`AF_PSPLIT`) 0.010. At
+  16384 tokens, per-token NLL difference NPU - host by position: 0..2048 +0.049, 2048..4096 +0.065, 4096..8192 +0.030,
+  8192..16383 +0.006 (each +/- 0.003 to 0.005): the cost does not grow with depth.
+  Gate (accepted 2026-11-20): for GPT-OSS the NPU attention passes when its per-position KL and top-token change rate
+  against host attention are no worse than llama.cpp's own spread between its KV types and back-ends on the same text
+  (NPU 0.01 / 4%; llama.cpp bf16 or f32 KV, or the CPU, against f16 KV on Vulkan: 0.022-0.032 / 4.3-5.5%), in place of
+  Granite's rule that flips occur only under a 0.2 top-2 margin.
+  End to end through phlegm (2026-11-20, bridge protocol 2 built from this branch, set `exp-runrb8`): `phlegm run`
+  answers the docstring prompt (speculative off and lookup give identical text); `phlegm serve` keeps the analysis
+  channel apart, reasoning effort low / high changes the reasoning (19 / 79 tokens, both "391"), and a tools request
+  returns `get_weather {"city":"Paris"}` with finish `tool_calls`, then answers from the tool result.
+  `phlegm bench --development` (2026-11-21; phlegm 1dc18d8, a development run, not a release result; bridge protocol 2
+  from this branch at 3d5b77f; set `exp-runrb8`; AMD Ryzen AI 9 HX PRO 370, 88 GiB, Windows 11 10.0.26200, NPU driver
+  32.0.20102.3930, NPU performance mode, AC power; 1 warmup + 3 runs, 128 output tokens, greedy, context 8192; report
+  `C:\models\gpt-ossench\gptoss20b-dev-20261121T010518.json`, sha256 43d01ca5...9127):
+
+  | input tokens | prefill tok/s | decode tok/s | first token ms |
+  |---|---|---|---|
+  | 512 | 224.31 | 11.66 | 2282.53 |
+  | 1024 | 276.12 | 11.42 | 3708.51 |
+  | 2048 | 294.81 | 11.11 | 6946.76 |
+  | 4096 | 295.81 | 10.66 | 13846.89 |
+
+  Past 4096 (the CLI, the needle runs): prefill 177 s at 32768 tokens, 548 s at 65534, 1882 s at 130500; decode 188 ms a
+  token at 32768 and 314 at 65534 (RB 4), 457 at 130500 (RB 8; the RB 8 step at 32768 rows is 167 ms).
+
+#### Production bar (AGENTS.md, OFLM #240): gpt-oss:20b
+
+Audited 2026-11-21 on the in-tree engine, branch `gptoss-att8`, through phlegm (bridge protocol 2). Source: ggml-org's
+`gpt-oss-20b-MXFP4.gguf` run directly (no q4nx step). Kernel set `exp-runrb8` (merged one-image decode, 16 attention
+cores with KV windows, 8-row decode attention, 68 `attn_fa_gx` prefill streams to 131,072 rows). Machine: HX PRO 370,
+88 GiB, Windows 11, NPU performance mode, mlir-aie 1.4.2.
+
+| Bar item | State | Evidence |
+|---|---|---|
+| Block prefill | Done. `gemm_bfp16` q\|k\|v / o, experts on their MXFP4 GEMM, attention on the NPU (`attn_fa_gx`) to 131,072 rows; host fallback `OFLM_OPEN_GPTOSS_ATTN=host` | OPEN-PREFILL-GPTOSS, NPU prefill attention |
+| Near optimal | Profiled, the rest named. Decode 82-84 ms at short context against ~70 ms at the measured stream rate (attention phases, mx4 epilogue, host router, padding). At depth the decode attention walk is compute-bound: 409 ms a step at 131,071 rows against a 170 ms window-stream floor (`ATTN_NULL`). Prefill: attention is 59-84 % past 32k (quadratic) | decode probes, decode attention at depth |
+| Real context | Done. 131,072 capacity; the needle answers at 32,768, 65,534 and 130,500 prompt tokens | needle table |
+| All on the NPU | Done with named host stages. Decode: the router between the two halves (3 ms a token). Prefill: MoE prep, GEMM collect, packing, residual / norm tail, rotation: 21 % at 32k, 8 % at 130k | long-context table |
+| Drafter | Measured rejection. Prompt lookup through a rows pass (1.6 decode steps for 2 tokens; +11-14 % at best on repetitive text) and DFlash (2.67 tokens a cycle offline; at most 1.05-1.35x once the verify pass and the drafter are counted). EAGLE3 not tried | rows pass, DFlash |
+| Quantized | Done. ggml-org MXFP4 GGUF; the experts are MXFP4 in every source, Unsloth's other tensor types are not read by `gx` | quant reason |
+| Benchmarks | `phlegm bench --development` (not a release result): prefill 224 / 276 / 295 / 296 tok/s and decode 11.7 / 11.4 / 11.1 / 10.7 tok/s at 512 / 1k / 2k / 4k | bench table |
+| Features | Text-only model. Through `phlegm serve`: the analysis channel kept apart, reasoning effort low / high, a tool call and its result. No vision, audio or MTP heads exist | end-to-end check |
+| Quality | 32 of 32 greedy tokens equal llama.cpp's; perplexity at 4096 +1.3 % to llama.cpp without one unstable chunk (+4.8 % with it, where the fp32 reference sides with the engine); NPU attention within llama.cpp's own KV-type spread (the accepted gate) | YaRN, gap analysis, gate |
+
+  Long context (2026-11-20, `exp-runyt2`, `--gemm-block`, a needle "The magic number is 48213" at a quarter of the depth in
+  corpus filler, the chat template, greedy):
+
+  | prompt tokens | prefill | attention in it | decode at that depth | the needle |
+  |---|---|---|---|---|
+  | 32768 | 177.0 s (5.4 ms/token) | 105.4 s | 188 ms/token | quoted in the analysis channel |
+  | 65534 | 548.2 s (8.4 ms/token) | 404.1 s | 314 ms/token | quoted in the analysis channel |
+  | 130500 | 1866.2 s (14.3 ms/token) | 1566.5 s (84%) | 552 ms/token (559 tokens, context 131072) | quoted, then a greedy repetition loop over the code around it |
+
+  The first 130500 run fell back to host attention in every full layer: the cache held `max_ctx` rows and the last block
+  needs the 131072-row stream. The cache is now padded to the smallest compiled window past the capacity. Named costs at
+  depth: the full layers' prefill attention (quadratic in the window) and the decode attention walk, which grows about 4
+  ms/token per 1000 rows (12 full layers x 2 KB a row; about 6.5 GB/s of KV read).
+
+  Decode attention at depth (2026-11-20, `--bench-decode 3 --bench-step 3 --at-position`, `dibs run --measure`): at 131071
+  rows the attention arithmetic is 288 of the 479 ms step. An `ATTN_NULL=1` build (the window streamed, nothing computed)
+  takes a full-layer `gx_att` call from 31.4 to 7.4 ms, so the window streams at 35-40 GB/s and the walk is compute-bound.
+  8-row blocks (recipe `GX_RB`, now 8; KVSLICE 8) cut the step at 131071 rows from 473.9 to 408.8 ms (-14%), at 32768 from
+  173.6 to 167.0, and leave 16 rows unchanged (79.2 / 78.6). Accuracy: against the fp32 GGUF reference over 300
+  teacher-forced positions KL 0.00029 (RB 4: 0.00046), argmax 296 / 300 (298); on 2047 positions at 2048-4095 rows of a
+  real-text chunk KL(RB 4 || RB 8) 0.017 and perplexity +0.5%; the chat prompt's 32 greedy tokens equal llama.cpp's on both
+  routes. The 130500-token needle on the RB 8 set: the analysis channel finds 48213, the final channel answers "48213";
+  decode 457 ms a token at that depth (RB 4: 552). Rejected at this shape: `ATTN_G5` (the step 340 ms at 131071, but logits
+  differ from position 0, argmax 246 / 300 teacher-forced) and `ATTN_TREE` (does not compile at head dim 64).
+
+  Against llama.cpp (the 2026-11-13 run on the same GGUF, Vulkan, `llama-ref.json`: the 77-token
+  harmony chat prompt, `reasoning_effort` low, 32 greedy tokens): the merged 16-core set gives
+  all 32 equal on the block prefill and on the sequential one (`open_qwen36_cli --ids-file
+  chat.ids`), and decodes at 84 and 82 ms a token (11.9 and 12.2 tok/s). llama.cpp's own
+  timing in that file is 60.9 ms a token (16.4 tok/s) on the iGPU; it was not rerun today.
+
+  The 16-core kernel costs about 24 ms a step at short context (both layer types run the one
+  stream; a sliding layer's window is 128 rows, so it only pays) and wins from about 3k rows.
+  The two layer types cannot take separate kernels cheaply: each xclbin is a hardware context,
+  and the layers alternate with `gx_moe`. The 8 + windows row at 16 rows came from the first
+  run of a sitting and is likely noisy (its 1024-row step is lower).
+
+Not established: the correctness of decode past 2000 rows, attention products on the NPU
+(the host's attention is 2.3 s of the 2000-token prefill at 4 threads), one shared copy of
+the experts for decode and prefill (the GEMM reads its own 10.8 GiB of tiles), and an
+expert GEMM that fills its rows across experts (a chunk still pads to 128 or 256 rows).
 
 ### OPEN-GPTOSS-FFN-REF: the fp64 reference for GPT-OSS's experts, router and sink attention
 **Applies to:** openflowlm-next (`open_kernels/model/replica_gptoss.py`)
@@ -3135,6 +6571,1119 @@ explicitly excludes.
   of the answer, so the tolerance discriminates. Giving `GptOssRMSNorm` an fp64 variance --
   it computes in fp32 whatever the parameter dtype -- closes the gap to 1e-12, which is what
   says the 1e-5 is transformers' rounding and not a missing piece.
+
+### OPEN-FAMILY-FLINT: Recursive Flint derives its own spec and runs on its own recipe from the GGUF
+**Applies to:** openflowlm-next (`open_kernels/recipes/spec.py` `_flint_hf`, `families.py`, `flint.py`,
+`flint_pack.py`, `designs/flint/{fl.py,gen_kernels.py,check_layer.py}`, `model/flint_gguf_reference.py`;
+runtime `upstream-patches/flint-runtime.patch`; block prefill `designs/lfm2moe_batch/mbl.py`, `designs/gemm_q4_prefill/`,
+`upstream-patches/flint-block-runtime.patch`)
+**Test category:** unit (`tests/test_flint.py`, `tests/test_flint_block.py`); manual (the procedure below, which needs the NPU and the GGUF)
+
+A config whose `model_type` is `flint` shall derive a `ModelSpec` with `family` `flint`. The architecture,
+read from transformers' `modular_flint.py` and llama.cpp's `src/models/flint.cpp` (build 12015), which agree:
+
+- attention: 32 q / 4 kv heads at head dim 128, no bias, Qwen3's per-head RMSNorm on q and k (weights
+  [128]) before the rotation, scale 1/sqrt(128), and GPT-OSS's learned per-head sink (`softmax_type`
+  "learnable": one extra softmax logit per head with no value behind it, F32 in HF);
+- position: default RoPE (half split, theta 1e4, all 128 dims) on the `sliding_attention` layers only;
+  the `full_attention` layers have NO positional encoding (`no_rope_layer_indices` = exactly those);
+- the sliding window: query t sees keys (t - 513, t], itself and 512 before (HF's mask, llama.cpp's
+  `LLAMA_SWA_TYPE_STANDARD`, the runtime's `attn_window(pos, 513)`);
+- FFN: pre-norm residual blocks; `mlp_only_layers` [0, 1] are a SiLU MLP of 6144; every other layer has
+  256 SiLU experts of 512 routed by SIGMOID scores of an F32 router with no bias, the top 6 renormalised
+  (`norm_topk_prob`), plus an UNGATED shared expert of 1024 always added in full.
+
+The sink, NoPE on the full layers, the sigmoid router and the ungated shared expert are family properties:
+the derivation refuses a config that says otherwise, by key. `dense_lead` (the leading dense-MLP layers)
+is a spec field dropped from `to_dict()` at 0, so no other family's hash moves. `families.family_module
+("flint")` is `recipes/flint.py`; routing Flint through the GPT-OSS recipe (no q/k norm, softmax router,
+no shared expert) or the Qwen3.5 MoE one (DeltaNet, gated attention, softmax router) would compute a
+different model.
+
+**The recipe (2026-10-31), from the GGUF.** The source is RecursiveSI's `flint-int4-q4_1.gguf` (every
+matrix Q4_1 -- "the MLX export's trained INT4 codes" -- the embedding and every norm / sink / router F32).
+Its fp16 scales and mins are bf16 values (11 sampled tensors, 100 %), so the q4_1 pool law (5120-B chunks,
+d / m bf16) holds them exactly, codes kept: `fl_q4` (runtime) / `flint_pack.py` (NumPy), pinned to
+`std_perm_gguf` in `gguf_pack_test`. A layer is two dispatches with the router on the host:
+
+- `fl_att` (`designs/flint/fl.py`, FL_PART=att; attnpos): entry norm, q | k | v (gemv_q4.h), the q / k
+  norms and the rotation (attn.h ATTN_QKNORM=1), attention with the sink (ATTN_SINK=1) over 4 cores of 8
+  heads (VEXP, RB 4), o, res = x + o, xm = ffn_norm(res). The full layers' position table has zero
+  frequencies: cos 1, sin 0 is the identity rotation exactly, so one program serves NoPE and RoPE layers;
+  the sliding layers' kernel entry carries window 513.
+- `flint_route` (runtime): sigmoid scores over the bf16 xm (double accumulation), top 6 (ties to the lower
+  id), renormalised; slots 6 and 7 are the shared expert's two 512-row halves, stored as pool experts 256
+  and 257 at weight 1 (SwiGLU is per row and down sums over rows, so the split is exact); moeroute2 points
+  the 8 slots' fills.
+- `fl_moe` (FL_PART=moe; moeroute2): per slot gate | up, w_e silu(g) u, down accumulated per core over the
+  slots, xres = res + down (ln_add2).
+- the dense layers 0, 1: `fl_att_d` (the same core program over their own pool layout) and `fl_dense`, the
+  6144-wide MLP as 12 unweighted 512-row slots of the same expert program.
+- tail: `ln` and `lm_head_q4` (the Q4_1 head, std_perm_gguf, exact under the same condition).
+
+Budgets (fullest core / 16384 B; L1 end incl. stack / 65536): fl_att 16320 (the attention core 0; the
+main cores 4160) / 48640; fl_moe 7984 / 50464; fl_dense 7808 / 50464; ln 3344; lm_head_q4 3136. The
+layer pool is 495 MiB (258 x 3 x 640 KiB of experts + 11.8 MB of attention), ~24 GB for 49 layers.
+
+**Acceptance (manual):** (1) `model/flint_gguf_reference.py` against llama.cpp on the same GGUF
+(teacher-forced top-20); (2) `designs/flint/check_layer.py` for a dense, a full and a sliding layer at the
+compiled position; (3) `open_qwen36_cli --prefill-logits --dump-logits` over a chat prompt agrees with
+llama.cpp's greedy tokens, and a prompt past the 513-row window compares every position against the
+reference, llama.cpp and the `--npu-like` control; (4) `phlegm run` and `serve` answer.
+
+**Result 2026-10-31 (Strix Halo, XRT 2.27.0, development runs on a machine other sessions kept at load
+average 40-65, not a clean benchmark):** the file's sha256 equals the HF LFS oid; every one of its
+2,465,808,384 Q4_1 scales and mins and every F32 tensor but the embedding is bf16-exact (checked over the
+whole file), so no stage of the pack rounds. (1) the reference against llama.cpp (Vulkan), 815-token chat
+prompt teacher-forced: argmax 741/815, partial KL(top-20) median 7.7e-3, the same before and after the
+513-row window (7.8e-3 / 7.7e-3); the bf16 rounding control alone is 745/815, median 8.0e-3 from fp32 --
+this model is that rounding-sensitive, and llama.cpp's own gap is the same size. (2) layers 0 (dense), 2
+(sliding) and 5 (full, NoPE) at position 1: K 1.4-2.0e-3, attention out 2.1-2.9e-3, xm 1.7-3.4e-3 rel L2;
+the route equals the reference's; h_e against the reference fed the NPU's xm 1e-5; layer out 0.8-5.3e-3
+against fp32. (3) the short chat prompt: 48 greedy tokens equal llama.cpp's up to the EOS both rank first
+(llama.cpp's ignore_eos bans it); the 815-token prompt: NPU vs llama.cpp 740/815, median 8.3e-3; vs fp32
+745/815, 9.1e-3; vs the rounding control 742/815, 8.6e-3, no step at the window; its 32 greedy tokens equal
+llama.cpp's. (4) `phlegm run` and `serve` answer (non-streamed and streamed); the `<think>` block goes to
+reasoning_content by SERVER-REASONING (not checked live on this model). Load 53 s; sequential prefill 215-241 ms a token; decode 187-210 ms a token
+(fl_att ~100, route 15-18, fl_moe ~80, head 7 ms).
+
+Not established: a clean benchmark, one context per layer.
+
+**Block prefill (2026-11-04, development; on by default, `FLINT_BLOCK=0` for the sequential set).** LFM2.5's route
+(OPEN-FAMILY-LFM2MOE) at Flint's widths: per layer a runtime gemm_block kind `flint` (`upstream-patches/flint-block-runtime.patch`
+over the chain through `lfm2moe-block-runtime.patch`) -- kind `lfm`'s attention route plus the learned sink, the 513-row window
+and NoPE, under its own name so that an engine without them refuses a Flint set rather than dropping them. The entry norm,
+attention (q / k norm, RoPE on the sliding layers and none on the full ones, the window, the sink: `host::attention_block`'s
+new `sinks` argument, which puts the sink in the max and exp(sink - max) in the denominator, and its honouring of
+`AttnGeom::window`), the residual / ffn_norm and the router (flint_route's arithmetic; slots 6, 7 = the shared halves at
+weight 1) run on the host. q | k | v [5120, 2048], o [2048, 4096] and the dense layers' MLP ([12288, 2048] up | gate, [2048, 6144]
+down; three contiguous fl_q4 copies in the dense pools' free tail, no device memory added) run as q4 GEMMs. The experts run on
+`designs/lfm2moe_batch/mbl.py` UNCHANGED at FF 512 / 258 pool experts: Flint's fl_q4 pool law is mbl's, so the experts are
+read in place, and the shared expert is two always-routed pool experts (ladder 256 / 128 / 64 / 32 / 16 / 8 slots). Kernel
+set `kernels/flint-blk` (10 builds beside the byte-identical decode streams; program memory: GEMMs 4784, mbl 13616 of 16384 B);
+mbl at FF 512 on the harness: y rel_fro 4.65e-4. `FLINT_BLOCK=0`: the manifest equals the 10-31 set's in every key but the
+build key. Gate on hardware (development): the short chat prompt's 64 greedy tokens equal the sequential route's; the
+815-token prompt (3 blocks and a 47-token tail, 302 positions past the window): per position KL(fp32 || x) block 738 / 815
+argmax-equal, median 9.47e-3, mean .066, p95 .206; the sequential route 745, 9.09e-3, .054, .144; the bf16 control 745, 7.97e-3,
+.061, .169 -- the same class, no step at the window or the block boundaries, a heavier tail; 29 / 32 greedy tokens equal
+llama.cpp's and the sequential route's, then a near-tie flip (block logit gap .067) where the fp32 reference sides with the
+sequential route. Edge prompts of 1, 256 and 257 tokens split from the sequential route only at near-ties (top-2 gaps .03-.09).
+Timing (loaded host, load 6-11; development): see `.plans/flint-native.md`; through `phlegm serve` (bridge
+`bridges/flint-blk`) a 2,891-token prompt prefills in 70 s (sequential: 614-620 s) and a 4,552-token needle prompt plus 40
+tokens takes 132 s (sequential: 1009 s), passphrase found. Open: the host attention (scalar reference; the dominant host cost
+past ~1k tokens), NPU attention products, the shared expert as GEMMs instead of mbl visits, the tail error.
+
+**mbl rounding mode (2026-11-08; OPEN-FAMILY-LFM2MOE's paragraph has the fix).** Rebuilt mb_s256 ... mb_s8 (insts.bin
+unchanged; program 13616 / 16384, data 43008 / 65536). Harness at FF 512, one dispatch after the context load: y rel
+2.25e-3, h 3.95e-3 before (a core holds two gate / up bands here, so the first is half of them), 4.65e-4 / 3.00e-3 after
+= the later dispatches', bit for bit. The 815-token prompt plus its 32 greedy tokens: positions 768-814 differed from
+the 815-token run by up to 6.97 in a logit before, all 815 are bit-identical after. Gate, paired on today's binary (whose
+pre-fix numbers already differ from 11-04's: 756 / 815, median 9.19e-3, mean .042): short 64 / 64 and long 32 / 32 greedy
+tokens unchanged; long vs fp32 741 / 815, 1.07e-2, .061 after; three more prompts (745-860 tokens, own fp32 references)
+691 -> 678, 775 -> 772, 762 -> 763, medians 4.73e-3 -> 5.11e-3, 5.68e-3 -> 5.29e-3, 8.93e-3 -> 7.88e-3; the four pooled
+2984 -> 2954 / 3256 argmax-equal, median 7.06e-3 -> 7.13e-3, mean .065 -> .078 (single positions). Before vs after is
+as far apart as either is from fp32, as on LFM2.5: no direction beyond one perturbation's spread. Shipped in the model
+dir (old set kept as `open_kernels.prefix-rnd`).
+
+### OPEN-FAMILY-HYV3: Tencent HY V3 (Hy-Memory-30B-A3B) derives its own spec and runs on its own recipe from the GGUF
+**Applies to:** openflowlm-next (`open_kernels/recipes/spec.py` `_hyv3_hf`, `families.py`, `hyv3.py`,
+`designs/hyv3/{hy.py,gen_kernels.py,check_layer.py}`, `model/hyv3_gguf_reference.py`; runtime
+`upstream-patches/hyv3-runtime.patch`; block prefill: `hyv3.py` `gemm_route` / `moe_batch`,
+`designs/lfm2moe_batch/mbl.py` unchanged, `upstream-patches/hyv3-block-runtime.patch`)
+**Test category:** unit (`tests/test_hyv3.py`, `tests/test_hyv3_block.py`); manual (the procedure below, which needs the NPU and the GGUF)
+
+A config whose `model_type` is `hy_v3` shall derive a `ModelSpec` with `family` `hyv3`. The architecture,
+read from transformers 5.21's `modular_hy_v3.py` and llama.cpp's `src/models/hy-v3.cpp` /
+`build_moe_ffn` (build 12015), which agree:
+
+- attention: 32 q / 4 kv heads at head dim 128, no bias, Qwen3's per-head RMSNorm on q and k (weights
+  [128], eps 1e-5) BEFORE the rotation, scale 1/sqrt(128), causal over every row (no window, no sink);
+- position: NEOX RoPE (rotate_half), theta 11158840, all 128 dims, every layer, no scaling;
+- FFN: pre-norm residual blocks; `mlp_layer_types` "dense" layers (layer 0) are a SiLU MLP of 6912; the
+  "sparse" layers have 128 SiLU experts routed by SIGMOID scores s of an F32 router, chosen as the top 8
+  of s + `expert_bias` (GGUF `exp_probs_b`) -- the bias selects only -- weighted by the UNBIASED s of the
+  chosen, renormalised, times `router_scaling_factor` (2.826), plus an UNGATED shared expert
+  (`num_shared_experts` 1) added in full; the combine is f32.
+
+**The expert width is the stored one.** Hy-Memory-30B-A3B's published config says
+`moe_intermediate_size` 1536, but every expert and shared-expert tensor is 768 wide (the safetensors
+headers; `expert_hidden_dim` 768), so the derivation takes `expert_hidden_dim` when present (and refuses a
+pairing other than equal or 2x) and records the published value in `extra`. A GGUF needs the config patched
+to 768 before llama.cpp's converter, which writes `expert_feed_forward_length` from moe_intermediate_size.
+The router's constants are host arithmetic, so they ride in `extra` (outside the kernel hash); a config that
+routes otherwise (softmax, no bias, no renormalisation), MTP layers, or a non-default RoPE are refused by key.
+`families.family_module("hyv3")` is `recipes/hyv3.py`; Flint's recipe (sinks, NoPE layers, no bias, 512-wide
+experts) or the Qwen3.5 MoE one (DeltaNet, softmax router, gated shared expert) would compute another model.
+
+**The recipe (2026-10-31), from the GGUF.** The source is our own pure Q4_0 (llama.cpp build 12015
+`convert_hf_to_gguf.py --outtype bf16 --no-mtp` over tencent @ 64a460a9 with the width patch, then
+`llama quantize --pure --output-tensor-type q8_0 ... Q4_0`): from a BF16 source a Q4_0 scale is block
+max / -8, a bf16 value, so `fl_q4` (Flint's pack op) holds every matrix exactly in the q4_1 law (5120-B
+chunks, m = -8 d); the Q8_0 head goes to lm_head_q8's f32-scale chunks (`gx_lmhead`) exactly. A layer is two
+dispatches with the router on the host:
+
+- `hy_att` (`designs/hyv3/hy.py`, HY_PART=att; attnpos): fl_att's program without the sink (ATTN_SINK=0):
+  entry norm, q | k | v, q / k norms, RoPE, attention over 4 cores of 8 heads (VEXP, RB 4), o, res, xm.
+- `hy_route` (runtime): the router above over the bf16 xm (double accumulation, ties to the lower id),
+  slot 8 = the shared expert (pool expert 128) at weight 1, the weights f32[16] beside xm; its dense mode
+  (layer 0) points slots 0..8 at the MLP's nine 768-wide slices (pool experts 0..8) at weight 1, so the
+  dense layer runs the same two programs over the same pool law. moeroute2's stock table / apply re-point
+  the 9 slots (the moe geometry's topk is 9; the device router record's 8-slot limit moves to
+  `Core::route`).
+- `hy_moe` (HY_PART=moe; moeroute2): 768 rows are 12 64-row bands, not whole bands over 8 cores, so gate |
+  up takes slots in PAIRS -- slot 2v on cores 0-3, 2v + 1 on cores 4-7, 3 bands a core, the odd ninth on
+  cores 0-3 -- each core's fill compiled inside its own slot's stripe set (so moe2_table reads the slot off
+  the offset). Down is per slot over all 8 cores (K 768), accumulated per core; xres = res + down.
+- tail: `ln` and `lm_head_q8` (LMHEAD_SCALES_F32=1).
+
+Budgets (fullest core / 16384 B; L1 end incl. stack / 65536): hy_att 16112 (attention core 0; main cores
+4160) / 48640; hy_moe 9328 / 50496; ln and lm_head_q8 2928. The layer pool is 375 MiB (129 x 3 x 960 KiB
+of experts + 11.8 MB of attention), ~18.4 GiB for 48 layers, plus a 266 MiB head.
+
+**Acceptance (manual):** (1) `model/hyv3_gguf_reference.py` against llama.cpp on the same GGUF
+(teacher-forced top-20), plus its `--npu-like` bf16 control; (2) `designs/hyv3/check_layer.py` for the dense
+layer and MoE layers at the compiled position; (3) `open_qwen36_cli --prefill-logits --dump-logits` agrees
+with llama.cpp's greedy tokens on a chat prompt, and an ~800-token prompt compares every position against
+the reference, llama.cpp and the control; (4) `phlegm run` and `serve` answer with the chat template.
+
+**Result 2026-10-31 (Strix Halo, development runs on a machine other sessions kept at load average
+35-60, not a clean benchmark):** all 51 BF16 shards' sha256 equal the Hub LFS oids; our `model.gguf` is
+17083366976 B, sha256 `7be5836f...150da`; all 931,397,632 Q4_0 scales are bf16-exact (the whole file), so no
+pack stage rounds; the head's Q8_0 scales stay f32. Prompts tokenize as llama-server does (6 / 27 / 836).
+(1) the reference against llama.cpp (Vulkan), teacher-forced top-20: the 836-token chat prompt 802/836
+argmax, partial KL median 1.0e-3; the bf16 control is 812/836, KL median 2.1e-3 from fp32. (2) layers 0
+(dense), 1, 24 and 47 at position 1: K 1.5-1.8e-3, attention out 2.4-4.4e-3, xm 1.8-3.7e-3 rel L2; routes
+equal the reference's except layer 47's eighth slot (a near tie under the bf16 xm); every h_e of both pair
+halves and the odd ninth slot against the reference fed the NPU's xm 0.8-1.9e-5 (the dense slices 1e-4);
+layer out 0.6-1.2e-3 against fp32. (3) the short chat prompt: "The capital of France is Paris." then EOS,
+= llama.cpp's tokens, both ranking EOS first there (llama.cpp's ignore_eos bans it); prompt positions
+27/27, partial KL median 8.9e-4. The 836-token prompt: NPU vs llama.cpp 797/836, median 1.1e-3; vs fp32
+815/836, KL median 2.1e-3; vs the control 808/836, 2.3e-3. Its greedy continuation parts from llama.cpp's
+at token 2, a three-way near tie (NPU -1.30 / -1.36 / -1.39); teacher-forced over llama.cpp's 32 tokens
+32/33 positions agree, median 1.4e-5 (the miss is that tie). (4) `phlegm run` answers "The capital of
+France is Paris." (29.8 s wall incl. load); `serve` answers non-streamed and streamed. Phlegm's template
+environment now sets trim_blocks / lstrip_blocks as transformers does (HY V3's template otherwise opens
+with two newlines); the other installed templates render unchanged. Sequential prefill 226 ms a token;
+decode 217-242 ms a token (hy_att ~90-100, route 9-11, hy_moe ~80-98, head 8-11 ms).
+
+**Block prefill (2026-11-04; the recipe's default, `HYV3_BLOCK=0` emits the sequential set unchanged).** LFM2.5's
+route (OPEN-FAMILY-LFM2MOE, runtime kind `lfm`, mixer `att`) over the SAME pool: the host entry norm; q | k | v as one
+q4_1 GEMM (`gemm_n5120_k2048`, the three contiguous pool ops) and o (`gemm_n2048_k4096`); host `attention_block` (q / k
+RMSNorm, NEOX RoPE, causal, no gate) writing the K | V rows; the host residual and ffn_norm; then every FFN through
+LFM2.5's token-batched expert kernel `mbl`. The pair law above is only hy_moe's core mapping: the pool bytes are mbl's law
+(per pool expert, [gate band b | up band b] x 12, then the down slices), so mbl runs unchanged at MBL_FF 768 / 129 pool
+experts (MBL_POOL_BYTES = the attention offset): no second copy of the experts, no pack op, the pack plan is the
+sequential one. MoE layers: the host router (hy_route's arithmetic over bf16 xm) and the shared expert (pool expert 128)
+at weight 1; the dense layer: its nine slices at weight 1, no router. `hyv3-block-runtime.patch` adds exactly those two
+optional route fields (`shared`, `dense`) to kind `lfm`. mbl streams of 8..64 slots in steps of 8 (one xclbin).
+`HYV3_BLOCK=0`'s manifest equals the 10-31 set's apart from build keys; the decode kernels are byte-identical.
+
+**Result 2026-11-04 (development, load 6-14 from other sessions; not a benchmark):** the short chat prompt's 64 greedy
+tokens equal the sequential route's; its positions vs fp32 27/27, KL median 1.6e-4 (the bf16 control 26/27, 2.1e-4). The
+836-token prompt, every position vs fp32: block 813/836, KL median 2.21e-3, p95 1.6e-2; sequential (same day) 815/836,
+2.13e-3, 1.3e-2; control 812/836, 2.03e-3, 1.4e-2; per-block medians fall 2.6e-3 -> 1.7e-3 as the sequential route's and the
+control's do; block-boundary positions are not worse than their neighbours except 255, which is as high in the
+sequential run and the control. Its free-run greedy parts from the sequential route's at token 2, the near tie recorded
+on 10-31 (four candidates within .64 nats); teacher-forced over llama.cpp's 32 greedy tokens (prefilled as blocks)
+32/33 positions agree, partial KL median 2.4e-5 (sequential: 32/33, 1.4e-5). Prefixes of 256 / 257 / 300 tokens (one
+block, one block + 1, a tail): 8/8 greedy equal to sequential. Kept open: a token's block-route logits depend at rounding
+level on the other real tokens of its block (the same 68 positions prefilled in a block of 68 and of 100 real tokens
+differ; both sit at the control's distance from fp32); the host stages are per token, so mbl or the GEMM is suspected
+(closed 2026-11-08, below: it was mbl's first-dispatch rounding mode). Paired timing, 836 tokens: block 17.6 / 17.9 s (21 ms a token), sequential 186 / 145 s; a
+full block is ~2.3 s of experts, ~0.5 s of GEMMs and host attention growing with position (1.0 / 1.8 / 3.4 s at blocks
+0 / 256 / 512).
+Through `phlegm serve` (bridge `bridges/hyv3-blk`, the model dir's default kernels) at a 32768-token capacity: a
+2938-token prompt 93.6 s (the sequential set: 656.7 s) and a 4621-token needle prompt answered correctly in 183 s
+(sequential: 1211 s).
+
+**mbl rounding mode (2026-11-08; OPEN-FAMILY-LFM2MOE's paragraph has the fix).** Rebuilt mb_s8 ... mb_s64 (insts.bin
+unchanged; program 14384 / 16384, data 47104 / 65536). Harness at FF 768 (16 slots, random q4_1 blocks), one dispatch after
+the context load: y rel 1.16e-3, h 3.46e-3 before, 3.90e-4 / 2.96e-3 after = the later dispatches', bit for bit. The
+block-composition item above is closed: the 836-token prompt against the 868-token teacher-forced one, positions 768-835
+differed by up to 2.08 in a logit before and are bit-identical after. Gate, paired on today's binary: short 64 / 64 and
+long 32 / 32 greedy unchanged; long vs fp32 815 -> 818 / 836, median 2.09e-3 -> 2.14e-3, mean 5.27e-3 -> 5.15e-3, max .49 ->
+.21; vs the bf16 control 805 -> 815; vs llama.cpp 797 -> 801; short vs fp32 26 -> 27 / 27; teacher-forced continuation vs
+llama.cpp 33 / 33 both, median 2.1e-5 -> 1.8e-5. Shipped in the model dir (old set kept as `open_kernels.prefix-rnd`).
+
+Not established: a clean benchmark, NPU attention products for the block (host attention dominates past ~1k tokens), one
+context per layer.
+
+### OPEN-FAMILY-LFM2MOE: LiquidAI LFM2-MoE (LFM2.5-24B-A2B) derives its own spec and runs on its own recipe from the GGUF
+**Applies to:** openflowlm-next (`open_kernels/recipes/spec.py` `_lfm2moe_hf`, `families.py`, `lfm2moe.py`,
+`designs/lfm2moe/{lm.py,gen_kernels.py,check_layer.py}`, `model/lfm2moe_gguf_reference.py`; runtime: the
+flint-runtime chain plus `upstream-patches/hyv3-runtime.patch`, no patch of its own)
+**Test category:** unit (`tests/test_lfm2moe.py`); manual (the procedure below, which needs the NPU and the GGUF)
+
+A config whose `model_type` is `lfm2_moe` shall derive a `ModelSpec` with `family` `lfm2moe`. The architecture,
+read from transformers' `modular_lfm2_moe.py` (over lfm2's `Lfm2ShortConv`, `Lfm2Attention`,
+`Lfm2DecoderLayer`) and llama.cpp's `src/models/lfm2moe.cpp` / `lfm2.cpp` / `lfm-base.cpp` (build 12015,
+arch `lfm2moe`), which agree:
+
+- layers: LFM2's hybrid, `layer_types` "conv" (`short_conv`) or "full_attention"; LFM2.5-24B-A2B has 40, the
+  attention ones at 2, 6, ..., 38;
+- short conv (OPEN-FAMILY-LFM2's block): in_proj gives B | C | u by rows; bx = B u; a 3-tap depthwise causal
+  conv over bx with no bias, the LAST tap on this token (llama.cpp `ggml_ssm_conv` over [state | bx]); y = C conv;
+  out_proj. The state is the two previous bx rows;
+- attention: 32 q / 8 kv heads at head dim 64, no bias, per-head RMSNorm on q and k before a NEOX (rotate_half)
+  RoPE over all 64 dims, theta 1e7, causal, scale 1/sqrt(64), no window, no sink;
+- FFN: pre-norm (operator_norm = GGUF attn_norm, then ffn_norm), RMSNorm without +1, eps 1e-5. The first
+  `num_dense_layers` (2) are a SiLU MLP of 11776; every other layer, conv or attention alike, has 64 SiLU experts
+  of 1536 (the stored width, GGUF expert_feed_forward_length 1536) and no shared expert;
+- router: s = sigmoid(xm Wr) (F32 [64, 2048]; GGUF expert_gating_func 2); the top 4 of s + `expert_bias`
+  (GGUF `exp_probs_b.bias`) are chosen, but the weights are the UNBIASED s of those four, renormalised
+  (HF adds 1e-6 to the sum, llama.cpp clamps it at 6.1e-5: no difference for four sigmoids) times
+  `routed_scaling_factor` (1.0);
+- final norm HF `embedding_norm` (GGUF `token_embd_norm`, applied after the layers despite the name), and a head
+  TIED to the embedding (vocab 128000).
+
+The sigmoid router with a selection-only bias, renormalisation, no conv bias and the tied head are family
+properties: the derivation refuses a config that says otherwise, by key. `families.family_module("lfm2moe")` is
+`recipes/lfm2moe.py`. The `lfm2` recipe (dense FFN on every layer, the old q4nx dense layout) and the MoE recipes
+(Flint: a shared expert and no conv; HY V3: a shared expert, attention only; GPT-OSS: softmax router, sinks) would
+each compute a different model.
+
+**The recipe (2026-10-31), from the GGUF.** No published GGUF packs exactly (LiquidAI's QAD-Q4_0 has a Q6_K tied
+head; the rest are K / IQ mixes), so the file is our own pure Q4_0 from LiquidAI's BF16 GGUF (`llama quantize
+--pure`, the embedding Q8_0). From a BF16 source every Q4_0 scale is a bf16 value (checked over the whole file),
+so the q4_1 pool law (5120-B chunks, d and m = -8 d bf16; `fl_q4`) holds every matrix exactly. A layer is two
+dispatches with the router on the host:
+
+- the mixer, over ONE pool offset `POOL_MIX` (after the 64 experts in every layer's pool, so the dense layers'
+  MLP slots sit far below it and one build serves both pool kinds):
+  - `lm_conv` (`designs/lfm2moe/lm.py`, LM_PART=conv; the conv layers): entry norm, B | C | u (three 2048-row
+    slices of in_proj, `fl_q4` at row0 0 / 2048 / 4096), the conv core at Tile(2, 3) on cx.py's four streams
+    (512 channels an element; sc.h's arithmetic in `lm_sc`, the taps f32 tap-major -- the `transpose` pack op
+    over the GGUF's F32 [2048, 3] -- converted to bf16 in the core, exactly, since they are bf16 values), out over
+    y (bf16), res = x + out, xm = ffn_norm(res). State: the `linear` kind, 2 x 2048 f32, zeroed at reset. The
+    conv element's three taps are issued with the element (all up front, the fourth element's would wait in the
+    issuing sequence on buffers the core frees only after B / C / u arrive: a hang, measured);
+  - `lm_att` (LM_PART=att; attnpos; the attention layers): HY V3's attention program at head dim 64 (ATTN_QKNORM=1,
+    no sink, VEXP, RB 4, 4 cores x 8 heads).
+- `hy_route` (hyv3-runtime.patch, reused unchanged: its arithmetic IS this router; `shared` empty, 4 slots).
+- `lm_moe` (LM_PART=moe; moeroute2): Flint's expert program at 1536 = 24 bands = 3 a core, so a slot's gate
+  (24 x 81920 B) and its down (32 x 61440 B) are the same size (moe2's law) with no padding and no pair law; the
+  16-float weight record hy_route writes sits in xm's second x element.
+- `lm_dense` (LM_PART=dense; the 2 dense layers, no route): the 11776-wide MLP as 23 unweighted 512-row slots of
+  the same expert program (11776 is not whole 1536s).
+- tail: `ln` (token_embd_norm) and `lm_head_q8` (LMHEAD_SCALES_F32=1, gx_lmhead over the Q8_0 token_embd; exact).
+
+Budgets (fullest core / 16384 B; L1 end incl. stack / 65536): lm_att 13904 (attention core 0; main cores 4864) /
+35840; lm_conv 5040 (the norm core; the conv core 1760, main cores 4864) / 39936; lm_moe 9184 / 45888; lm_dense
+7808 / 45888. The layer pool is 370 MiB (64 x 3 x 1.875 MiB of experts + 10.5 MB of conv or 6.6 MB of attention
+mixer), 40 layers ~14.5 GiB, plus a 282 MiB head.
+
+**Acceptance (manual):** (1) `model/lfm2moe_gguf_reference.py` against llama.cpp on the same GGUF (teacher-forced
+top-20, pure greedy: this GGUF carries `general.sampling.*` with a 1.05 repeat penalty that llama-server applies
+unless the request overrides it), plus its `--npu-like` bf16 control; (2) `designs/lfm2moe/check_layer.py` for a
+dense conv layer, a MoE conv layer and a MoE attention layer at position 1; (3) `open_qwen36_cli --prefill-logits
+--dump-logits` agrees with llama.cpp's greedy tokens on a chat prompt, and an ~800-token prompt compares every
+position against the reference, llama.cpp and the control; (4) `phlegm run` and `serve` answer with the chat
+template.
+
+**Result 2026-10-31 (Strix Halo, development runs on a machine shared with other sessions, not a clean
+benchmark):** layer checks (rel L2 vs fp32 at position 1): layer 0 (dense conv) B / C / u 6e-4, y 1.0e-3, the new
+state exact / 4e-4, xm 2.0e-3, every h vs the NPU-conditioned reference 1.4e-5, out 2.1e-3; layer 2 (MoE
+attention) K / V 1.8e-3 / 1.9e-3, og 5.1e-3, xm 4.9e-3, route = the reference's, h 1.7e-5, out 2.0e-3; layer 3 (MoE
+conv) y 3.0e-3, xm 1.8e-3, route = the reference's, h 3.0e-5, out 4.3e-4. Full model: a 22-token chat prompt, 64
+greedy tokens: identical to llama.cpp (pure greedy) for 51, then a near-tie (NPU 267 / 734 at -0.658 / -0.729,
+llama.cpp the reverse at -0.680 / -0.706); prompt positions 22/22 argmax vs fp32 (KL median 5.8e-4); decode
+positions before the divergence vs llama.cpp KL median 9.5e-6. An 843-token prompt: 32 greedy tokens identical to
+llama.cpp; every prompt position: NPU vs fp32 737/843 argmax, KL median 2.65e-2; the bf16 control vs fp32 734/843,
+2.0e-2; fp32 vs llama.cpp 688/843, partial KL median 3.6e-2; NPU vs llama.cpp 684/843, 3.2e-2 -- the NPU sits
+inside the band the rounding control and llama.cpp's own gap span, with no drift by position (the model is
+rounding-sensitive on this prompt; inferred: route flips over 38 top-4 sigmoid routers). Timing (loaded): weights
+resident in ~25 s; sequential prefill 151 ms/token (843 tokens 127 s); decode 182-184 ms/token (mixers ~60 ms,
+route 3-5 ms, experts ~70 ms, head ~9 ms a token). `phlegm run` and `phlegm serve` (OpenAI chat, streamed and not)
+answer; the reasoning is not split from the reply.
+
+**Block prefill (2026-11-03, development; the default since 2026-11-03, `LFM2MOE_BLOCK=0` drops it).** The sequential prefill (151 ms a token) is replaced by
+the Gemma 4 route (OPEN-FAMILY-GEMMA4-MOE): per layer a runtime kind `lfm` -- the entry norm, the conv middle (the 3-tap
+causal conv over the block, the 2-row f32 state carried across blocks) or the attention middle (q / k norm, RoPE, causal
+attention; on the host, `ag_*` products not wired), the residual / norm and the router (hy_route's arithmetic) on the host;
+the conv / attention projections and the 2 dense layers' MLP as q4 GEMMs (the dense MLP gets three contiguous extra pool
+ops, +45 MB a dense layer); the experts through `mbl` (`designs/lfm2moe_batch/`, mb4's token-batched design on LFM's q4_1
+pool law: each expert streamed once per up to 8 tokens, ladder 64 / 32 / 16 / 8 slots, bf16 MACs). Kernel set
+`kernels/lfm2moe-blk` (9 builds beside the decode streams, which are untouched); runtime `lfm2moe-block-runtime.patch`
+(an alternative to `gemma4-moe-block-runtime.patch` on one clone: both edit `moe_block`). Gate on hardware: 16 / 16 and
+32 / 32 greedy tokens (short chat; 843-token prompt in 4 blocks) identical to the sequential route and so to llama.cpp;
+per-position KL(fp32 || x) over the 843 prompt positions: block 735 / 843 argmax-equal, median 2.80e-2, mean .124; sequential
+737, 2.65e-2, .147; bf16 control 734, 2.04e-2, .134 -- the same class, no drift across the block boundaries; a 256-token
+prompt 8 / 8; a 1-token and a 257-token prompt differ from the sequential route on rounding-chaotic prompts (KL vs fp32 at
+position 256: 1.69 block / 1.47 sequential / 1.38 control). Development timing (load 2.6-4.1, alternating, 843 tokens, 1 decode
+token): block 7.8 s (9.2 ms a token), sequential 105-116 s (125-138 ms a token); no quiet-machine timing, no ArtLite
+comparison. Open: NPU attention products, hi / lo expert weights, bfp16 GEMMs. Default since 2026-11-03: the recipe emits the
+route unless `LFM2MOE_BLOCK=0`, a default export's manifest equals `kernels/lfm2moe-blk`'s (build keys aside), the model dir's
+`open_kernels/` is that set (the sequential set kept as `open_kernels.seq`), and `phlegm run` (prefill route `auto`) takes it through
+a bridge built from the block runtime (`bridges/lfm2moe-blk`): a ~700-token prompt plus load 33 s against 133 s with
+`--prefill-route sequential`; the short chat prompt answers "The capital of France is Paris."
+
+**mbl rounding mode (2026-11-08).** `mbl` set the core's rounding mode only in its silu step, so on the first dispatch
+after a context change -- every layer's first `mb` dispatch of a block, in this route -- each core's first gate and up
+band rounded its dequantised weights to bf16 in the core's reset mode, not conv_even (OPEN-FAMILY-XING found it in `xmb`).
+`mbl_zero_ug.cc` now sets conv_even first; the core ELFs differ by that one `mov crrnd, #0xc`, the instruction streams
+are unchanged. Measured: the harness at LFM's widths (16 slots, random q4_1 blocks), one dispatch after the context load:
+y rel 6.70e-4, h 3.37e-3 before, 3.05e-4 / 3.12e-3 after, which is bit for bit the later dispatches' result (unchanged);
+a token's block-route logits no longer depend on the other tokens of its block (the 843-token prompt against itself plus
+its 32 greedy tokens, 107 real tokens in the 4th block instead of 75: positions 768-842 differed by up to 3.97 in a logit
+before, all 843 positions are bit-identical after; OPEN-FAMILY-HYV3's open item). The gate, paired on one binary: short
+and 843-token greedy tokens unchanged (16 / 16, 32 / 32); the before run reproduces the 11-03 dumps bit for bit; every
+prompt position changes, since the network is rounding-chaotic on these prompts (before vs after KL median 2.3e-2, as
+large as either's distance from fp32). The 843-token prompt moved the wrong way against fp32 (argmax 735 -> 707, median
+2.75e-2 -> 3.60e-2, mean .129 -> .160) and the right way against llama.cpp (682 -> 688, 3.68e-2 -> 2.96e-2); five more
+~800-1200-token prompts with their own fp32 references went both ways (median better on three, argmax on three), and the
+six pooled are 5039 -> 5013 of 5745 argmax-equal, median 2.26e-2 -> 2.37e-2, mean .136 -> .132: no direction beyond the
+spread one perturbation produces. Cut to 3 layers (one MoE layer) the change is confined to the first dispatches' tokens
+(171 positions) and is ~0.3 % of their KL either way. The model dir's set is the rebuilt one (old set kept as
+`open_kernels.prefix-rnd`).
+
+### OPEN-FAMILY-NEMOTRONH: NVIDIA Nemotron-H MoE (Nemotron 3.5 Lightning 30B-A3B) derives its own spec and runs on its own recipe from the GGUF
+**Applies to:** openflowlm-next (`open_kernels/recipes/spec.py` `_nemotronh_hf`, `families.py`, `nemotronh.py`,
+`designs/nemotronh/{nh.py,gen_kernels.py,nh_*.cc}`, `model/nemotronh_gguf_reference.py`; runtime:
+`upstream-patches/nemotronh-runtime.patch` over the gemma4-moe chain)
+**Test category:** unit (`tests/test_nemotronh.py`); manual (the procedure below, which needs the NPU and the GGUF)
+
+A config whose `model_type` is `nemotron_h` shall derive a `ModelSpec` with `family` `nemotronh`. The architecture,
+read from transformers' `models/nemotron_h/modeling_nemotron_h.py` (5.22.1) and llama.cpp's
+`src/models/nemotron-h.cpp` with `llm_build_mamba_base::build_mamba2_layer` (arch `nemotron_h_moe`, build 12015),
+which agree:
+
+- blocks: every block is `x = x + mixer(rms(x) * norm)` (RMSNorm without +1, eps 1e-5), the mixer named by
+  `layers_block_type`: Nemotron 3.5 Lightning has 52 -- 23 `mamba`, 6 `attention` (5, 12, 19, 26, 33, 42), 23 `moe`.
+  There is no FFN inside a mixer block. The checkpoint's MTP (NextN) block is not part of the decoder and is dropped
+  at conversion (`--no-mtp`);
+- Mamba-2: in_proj [10304, 2688] gives z (4096) | xBC (x 4096, B 8 x 128, C 8 x 128) | dt (64 heads); xBC goes
+  through a 4-tap depthwise causal conv WITH bias (the LAST tap on this token; the state is the three previous
+  xBC rows) and SiLU; dt = softplus(dt + dt_bias); per head h of 64 (head dim 64, group h / 8), S_h = S_h exp(dt A_h)
+  + dt x_h B^T, y_h = S_h C + D_h x_h (A = -exp(A_log), the GGUF's `ssm_a`); y = y * silu(z), then an RMSNorm per
+  group of 512 with weight [4096] (the gate before the norm), and out_proj [2688, 4096]. transformers' chunked
+  prefill clamps dt at `time_step_min` (1e-3) and its decode step does not; llama.cpp never clamps; this follows
+  llama.cpp;
+- attention: 32 q / 2 kv heads of 128, no bias, NO positional encoding of any kind (no RoPE), causal, scale
+  1/sqrt(128), no window, no sink, no q/k norm;
+- MoE: 128 routed experts of 1856 and one shared expert of 3712, all NON-gated relu^2 MLPs (`down(relu(up x)^2)`);
+  router: s = sigmoid(x Wr) (F32 [128, 2688]); the top 6 of s + `e_score_correction_bias` (GGUF `exp_probs_b`)
+  are chosen (n_group 1: no group restriction), the weights are the UNBIASED s of those six renormalised (HF adds
+  1e-20, llama.cpp clamps the sum at 6.1e-5) times `routed_scaling_factor` 2.5; the shared expert is added
+  unscaled; no latent projection;
+- final RMSNorm (`norm_f`, GGUF `output_norm`) and an UNTIED head [131072, 2688].
+
+The derivation carries the Mamba geometry in the linear-attention fields (lin_key_heads = n_groups 8, lin_key_dim
+= ssm_state_size 128, lin_value_heads = mamba_num_heads 64, lin_value_dim = mamba_head_dim 64, conv_kernel 4), the
+block kinds as layer types `mamba` / `full_attention` / `moe`, and refuses latent experts (moe_latent_size),
+grouped expert selection, dense `mlp` blocks, projection biases, a tied head, other activations and a window, by
+key. `families.family_module("nemotronh")` is `recipes/nemotronh.py`. No other recipe has a Mamba-2 mixer; the MoE
+recipes' experts are gated (SwiGLU / GELU) and their blocks carry attention and an FFN together.
+
+**The recipe (2026-11-06), from the GGUF.** No GGUF is published for this checkpoint in a form that packs exactly,
+so the file is our own pure Q4_0 from NVIDIA's BF16 safetensors (llama.cpp `convert_hf_to_gguf.py --outtype bf16
+--no-mtp`, then `llama quantize --pure --output-tensor-type q8_0`): every matrix Q4_0, the head Q8_0, every Q4_0
+scale a bf16 value (checked over the file), so the Q4_0-native pool law (4608-B chunks, the bf16 d plane, m = -8 d
+on the core) holds every matrix exactly. The NPU streams the weights and the host does everything between them;
+a block is a short program of host steps (`nh_*`, nemotronh-runtime.patch) around one or two dispatches:
+
+- mamba: `nh_pre` (rms * norm -> bf16 x, zero-padded to K 2816) | `nh_in` (q4 GEMV in_proj [10304, 2816]) |
+  `nh_ssm` (the conv, the selective-state update in f32, D, the gate and the grouped norm -> bf16 [4096]) |
+  `nh_out` (q4 GEMV [2688, 4096]) | `nh_add` (x += o);
+- attention: `nh_pre` | `nh_qkv` (q | k | v GEMV [4608, 2816]) | `nh_attn` (causal GQA over the layer's f32
+  [K | V] rows) | `nh_out` (the o projection: the out_proj's shape at the same pool offset, the same build) |
+  `nh_add`;
+- moe: `nh_route` (rms * norm -> bf16 xm; the router in double over the f32 xm; the six chosen and their weights,
+  then the shared expert's two halves at weight 1, into nh_moe's slot fills: patch `nhroute`, its own table -- up
+  of slot j at j UPS, down at POOL_DOWN + j DNS) | `nh_moe` (8 slots: up bands -> w relu(u)^2 -> h, then down over
+  the 8 h summed in each core's f32 accumulator) | `nh_add`;
+- tail: `nh_final` (rms * output_norm -> bf16 hn) | `lm` (lm_head_q8 with f32 scales, K 2816, 131072 rows).
+
+Widths: every K = hidden operand is padded to 2816 (whole 256-wide k-tiles) with zero weights and a zero activation
+tail (exact); the expert width 1856 is padded to 2048 as the down projection's K; output bands are split unevenly
+over the 8 cores (lm_head_q8's split_bands), so no output row is padded. The shared expert (3712 = 2 x 1856) is two
+slots whose weights are its row halves (up) and column halves (down) -- exact, relu^2 being elementwise -- packed by
+`nh_q40` (g4_q40's law with a column window). Pools are per layer type (`buffers.pool`, a manifest field the patch
+adds): 22 MiB for mamba / attention, 749 MiB for moe (130 experts' up then down), 17.8 GiB in all with the 396 MiB
+head. The residual is f32 on the host and never goes to the device; the Mamba state (3 conv rows | S [64][64][128]
+f32, 2.07 MiB) and the attention's f32 K | V rows (2 KiB a row) are the layers' state BOs, host side, so
+checkpoint / restore / reset treat them as every other family's.
+
+**One image (the default, 2026-11-06).** Every block dispatch is a stream of ONE image (R-0003): the core program is
+the expert program with runtime-parameter loop counts (per core [slots_up, upc, slots_dn, dpc, h_elems, K, chunks a
+band, groups a band, ...], written by each stream, read after the first x acquire as gemm_q4_prefill does). The
+experts run it as above; a projection GEMV runs it with no up phase and one down-phase slot whose x is the f32
+activation at `AD_XF` (the host steps write it with `x_f32`; prepf rounds it to bf16 as prep does, so the table is
+the same). Only the head changes context. `NEMOTRONH_ONE=0` builds the first route (an image a projection, nh_moe
+its own); `NEMOTRONH_SHARED=1` (with it) only the three GEMVs as streams of one image.
+
+**Acceptance (2026-11-06, manual; development numbers on a machine shared with other sessions, load ~22):**
+
+1. Pack: `nemotronh_pack_check <kernels> <model>` (patch file, no NPU) reads 4000 random weights of every pack op of a
+   mamba, a moe and an attention layer and of the head back through the chunk laws against the GGUF's blocks,
+   padding included: PACK-CHECK OK. Every Q4_0 scale of the file is a bf16 value; the non-bf16 F32 values
+   (exp_probs_b, ssm_a) are host-only.
+2. References: `model/nemotronh_gguf_reference.py` (fp32 over the dequantised GGUF) against llama.cpp build 12015 CPU
+   on the same file, teacher-forced top-20: a 28-token chat prompt 27/28 argmax, partial KL median 8.4e-4; an
+   841-token chat prompt 810/841, median 6.6e-4 (mean 2.3e-3, p95 1.6e-2). The reference's `--npu-like` bf16
+   control against fp32: 825/841, KL median 9.0e-4 (mean 2.0e-3, p95 7.4e-3). The reference's Mamba-2 is checked
+   against a direct transcription of the recurrence and across a split of the state (`tests/test_nemotronh.py`).
+3. NPU (`open_qwen36_cli --prefill-logits --dump-logits`, every prompt position): the first two layers (a mamba and
+   a moe block) against the reference cut to two layers: 5/5, KL median 2.5e-5. The whole model: a 5-token raw
+   prompt 5/5 against fp32 (KL median 3.5e-4) and 16/16 greedy tokens equal to llama.cpp's (" Paris.  \nThe capital
+   of Germany is Berlin. ..."); the chat prompt 27/28 against fp32 (median 3.0e-4), 26/28 against llama.cpp (partial
+   median 7.5e-4), and 46 of 64 greedy tokens equal to llama.cpp's before a near-tie (NPU top-2 gap 0.14 nats;
+   llama.cpp's own teacher-forced pass puts the NPU's token first there, its generation the other); the 841-token
+   prompt: 32/32 greedy tokens equal, every position 827/841 against fp32 (KL median 1.16e-3, mean 2.5e-3, p95
+   8.0e-3), 826/841 against the bf16 control (9.7e-4), 808/841 against llama.cpp (partial median 1.16e-3; fp32 and
+   the control score 810 and 807 there) -- the bf16 control's class. The one-image route's logits and tokens are
+   bit-identical to the first route's (KL 0 at every position of the chat prompt, the same 64 tokens).
+4. Timing (development, not a benchmark; `open_qwen36_cli`): weights resident in ~15 s; the first route decodes at
+   145-174 ms a token and prefills sequentially at 161-173 ms a token; the one-image route at 103 ms a token decode
+   (part0 ~60 ms, host steps ~11 ms, part1 ~12 ms, head ~15 ms with its context change) and 109 ms a token prefill.
+   The three-GEMV shared image alone measured 199 ms a token once (not investigated).
+5. phlegm (this branch's binary and bridge, the model dir's default set): `phlegm run` answers "The capital of France
+   is Paris." after its reasoning (split out as reasoning, 28-token prompt, 35 s wall including the load) and, with
+   `--think false` and the registry's sampling, a haiku; `phlegm serve` answers health and /v1/models, a
+   non-streamed chat completion (400 tokens of coherent reasoning toward "Red, Yellow, Blue" in 39 s, cut at
+   max_tokens) and a streamed one with thinking off ("391" for 17 x 23, [DONE]). The publisher's chat template
+   guards `tools` only with `is defined` and relies on jinja2's `none is iterable` being false; phlegm passes `tools`
+   as none, and minijinja said true. phlegm's tokenizer now overrides `iterable` (none -> false, test
+   `none_tools_is_not_iterable`), so the model dir carries the publisher's template unchanged: on the NPU
+   (2026-11-07, `phlegm run`, release build of `133d624`) it answers "The capital of France is Paris." with its
+   reasoning separated.
+
+Open: block prefill (prefill runs at decode speed); the head as a stream of the block image; the one-image
+route's 60 ms of first-dispatch time against ~2.1 GB of weights a token (~20 GB/s); host steps (~11 ms) overlapped
+with the dispatches; a clean benchmark; contexts past 4096 (the attention is host f32, linear in the context).
+
+### OPEN-FAMILY-LFM3: LiquidAI LFM3 (LFM3-1.7B) derives its own spec and runs on its own recipe from the GGUF
+**Applies to:** openflowlm-next (`open_kernels/recipes/spec.py` `_lfm3_hf`, `families.py`, `lfm3.py`,
+`designs/lfm3/{lg.py,gen_kernels.py,check_layer.py}`, `model/lfm3_gguf_reference.py`, `model/lfm3_gguf_make.py`; runtime: the
+LFM2.5 bridge / CLI (flint chain + `hyv3-runtime.patch`), no patch of its own for decode; `lfm3-block-runtime.patch` for block prefill)
+**Test category:** unit (`tests/test_lfm3.py`, `tests/test_lfm3_block.py`); manual (the procedure in `.plans/lfm3-native.md`, which needs the NPU and the GGUF)
+
+A config whose `model_type` is `lfm3` shall derive a `ModelSpec` with `family` `lfm3`. The architecture, read from the Hub's
+`modeling_lfm3.py` and llama.cpp build 12015's arch `lfm3` (which agree: 40 / 40 greedy tokens of a free generation):
+
+- layers: LFM2's hybrid, `layer_types` "conv" (`short_conv`), "full_attention" (`full_attention`) and "sliding_attention"
+  (`dense_local`); LFM3-1.7B has 24: attention at 2, 6, ..., 22 (full) and 4, 8, ..., 20 (sliding), 13 conv;
+- every layer, conv or attention, has a SiLU GLU MLP of 7680 and a SANDWICH norm: `x = x + rms(op(rms(x) w_op)) w_post_op`,
+  `x = x + rms(mlp(rms(x) w_ffn)) w_post_ffn` (RMSNorm without +1, eps 1e-5);
+- short conv: in_proj gives B | C | u by rows; bx = B u; a **7-tap** depthwise causal conv over bx with no bias, the LAST tap on
+  this token; y = C conv; out_proj. The state is the six previous bx rows;
+- attention: 16 q / 4 kv heads at head dim 128, per-head RMSNorm on q and k before a rotate_half RoPE, scale 1/sqrt(128), and a
+  sigmoid output gate of one value a head (a projection of the layer input) multiplied onto the attention output before
+  o_proj. Full layers: theta 1e6, the zero-tail partial rotation (the first 32 of 64 pairs turn at theta^(-2i/128), pair i with
+  i + 64, the rest have frequency 0). Sliding layers: theta 1e4, all 64 pairs, the newest 256 rows including the new one;
+- final norm HF `embedding_norm` (GGUF `output_norm`, after the layers) and a head tied to the embedding (vocab 128000).
+
+The conv without a bias, the tied head, sandwich norms and default (unscaled) RoPE on both kinds are family properties:
+the derivation refuses a config that says otherwise, by key. `families.family_module("lfm3")` is `recipes/lfm3.py`.
+
+**The recipe (2026-11-03), from a derived GGUF.** LiquidAI's `LFM3-1.7B-QAD-Q4_0.gguf` has every matrix Q4_0 with bf16-valued scales
+(all 45 820 928 blocks, checked) and bf16-exact conv taps, so the q4_1 pool law (5120-B chunks, m = -8 d; `fl_q4`) holds the
+matrices exactly. Its tied head is Q6_K and its `attn_gate` has 16 rows, so `model/lfm3_gguf_make.py` writes `model.gguf` with
+`token_embd` re-encoded Q8_0 and each `attn_gate` row repeated head_dim times ([2048, 2048], exact: Q4_0 rows are independent), so
+the gate is an ordinary q-width projection that attn.h's `ATTN_GATE` applies per element. A layer is two dispatches:
+
+- `lg_conv` / `lg_att` (`designs/lfm3/lg.py`; one build each, the sliding and full layers share `lg_att` and differ in the kernel
+  entry's window and the position table): entry norm; B | C | u or q | gate | k | v; the conv core (128-channel elements, one fifo
+  of rows, the 7 taps copied into core memory and the 6 state rows accumulated one at a time while the window slides) or the
+  attention cores (RB 4, 4 cores of 4 heads, the gate stream after the window); out / o; `ln_nr32` of the output, `res = x + t`,
+  `xm = ffn_norm(res)`;
+- `lg_mlp`: five unweighted slots of 1536 (3 bands a core), `ln_nr32` of the down, `xres = res + t`.
+Then `ln` (output_norm) and `lm_head_q8`. A fifo has at most 16 buffer descriptors (the first conv design, all 16 rows at once,
+failed placement), and four weight transfers a core are in flight before the norm output exists (the host-side `Pipeline` must
+allow four: three deadlocked with a state-8 timeout).
+
+**Result 2026-11-03 (Strix Halo, development runs on a machine shared with other sessions, not a clean benchmark):** single-layer
+checks vs fp32 at position 1: conv layers y 2.2-2.4e-3, out 4.7e-4 .. 1.6e-3; the full attention layer K / V 2e-3, og 3.7e-3, h vs the
+NPU-fed reference 3e-5. Full model: 16 / 64 / 32 greedy tokens (raw prompt, chat prompt, 843-token prompt) identical to llama.cpp.
+Every prompt position of the 843-token prompt: NPU vs fp32 835 / 843 argmax-equal, KL median 8.7e-5, mean 2.4e-4, max 2.95e-2; the
+bf16 control vs fp32 837 / 843, 1.05e-4, 2.4e-4; no drift by position; the 256-row window edge (positions 250-262) 3e-7 .. 1.8e-4.
+Timing (loaded): sequential prefill 60-102 ms a token (by load), decode 95-105 ms a token (48 dispatches). `phlegm run` and
+`phlegm serve` answer with the reasoning split. Open: fusing the two dispatches, the vision / audio siblings.
+
+**Decode fusion (2026-11-03, development; on by default, `LFM3_FUSED=0` for two dispatches a layer).** Measured with `--bench-decode` (load ~1.5): every dispatch costs ~1.1-1.3 ms
+whether it moves 9 or 28 MB (a fixed cost), so the 48 dispatches of 66-68 ms a token (the earlier 100 ms was load) become 24: parts
+`convmlp` / `attmlp` of `designs/lfm3/lg.py` run the mixer's program and then the MLP's over the same fifos, the norm helper's close
+steps in sequence, one host sequence. Decode 49 ms a token; logits bit-identical to the unfused route over all 843 prompt positions
+(KL 0), greedy equal to llama.cpp (16 / 64 / 32), compatible with block prefill (chat prompt 40 / 40, prefill 23 ms a token). With `LFM3_FUSED=0` programs,
+builds and pack plan are the unfused set's. Remaining cost: the conv <-> attention xclbin switch, ~0.9 ms x ~22 a token; one shared
+two-stream image (Gemma's dxm trick) would reach ~28 ms a token.
+
+**Shared image (2026-11-03, development; on by default with fusion, `LFM3_SHARED=0` for a fused image a mixer).** The conv and attention layers' fused dispatches are two
+instruction streams (`LG_STREAM=conv|att`) over one xclbin (`lg_shared`): identical core programs -- the main cores run the conv's band
+counts (12, 4, then the MLP), attention padded with 2 scratch bands drained into `t` (valid because QW = HID, O_PC = SC_PC and
+OG_ELEMS = XN_ELEMS, asserted); the conv core at Tile(6, 3) on shim columns 6 / 7, the attention cores at (2..5, 3); one buffer
+signature (pool, xres, consts, state, act, ptab; the state typed at the larger of the KV and conv sizes). Only the conv stream's
+xclbin is loaded; the export checks the two agree apart from build stamps (`xclbin_equivalent`: 71 bytes, all stamps). Budgets:
+main 11 504 B text, helper 7 424, attention unchanged (<= 15 808), conv 2 272. Decode never changes hardware context between layers.
+Result: logits bit-identical to the fused route over 843 positions; greedy equal to llama.cpp (16 / 64 / 32); with block prefill
+32 / 32 on the 843-token prompt. Timing (paired, alternating, load ~31, noisy): decode step 60.7 -> 36.7 ms (fused -> shared), the
+attention dispatch in the walk 2.3 -> 1.1 ms; CLI decode 32-38 ms a token at load ~30; ~29 ms estimated unloaded (not measured).
+What is left is bytes: the head (282 MB, 6-8 ms), the repeated-row gate, the q4_1 m plane (11 % over Q4_0).
+
+**Decode bytes (2026-11-03, development; on by default, `LFM3_Q40=0` for the q4_1 pools, `LFM3_HEAD=f32` for the f32-scale head).** The pools in the Q4_0-native law (4608-B chunks, bf16 d,
+m = -8 d on the core): exact, since every QAD scale is a bf16 value; the layer pool 40.9 -> 36.7 MB and the block route's GEMMs read
+q4_0 in place (`GQP_FMT=q4_0`). The tied head with bf16 per-32 scales (8704-B chunks, 282 -> 266 MB): bit-identical, because the
+f32-scale kernel already rounds its scales to bf16 on the core. Runtime `lfm3-q40-runtime.patch` (`fl_q4` at 4608, `gx_lmhead_bf16`).
+Both are bit-identical to the previous route over all 843 prompt positions and the block-prefill logits; greedy equal to llama.cpp.
+Decode step ~37 -> 34.6 ms (paired, load ~16). Measured on the head: 7.3 ms of bytes plus ~2 ms of context switches into and out of its
+xclbin a token; folding it into the shared image (a runtime-selected core mode) and a Q6_K-native head (exact to the published file,
+~215 MB) are the remaining head options, neither built.
+
+**Block prefill (2026-11-03, development; on by default, `LFM3_BLOCK=0` for sequential prefill).** The LFM2.5 `lfm` gemm_block kind (OPEN-FAMILY-LFM2MOE), generalised: each
+layer is the mixer's fused input GEMM (conv in_proj B | C | u, or attention q | gate | k | v with the expanded gate), a host
+middle (the 7-tap conv with its 6-row f32 state slid over the block, or attention over the block with the layer type's zero-tail
+RoPE table, the 256-row window and the sigmoid gate), the out GEMM, the sandwich norm and residual, then the dense MLP as five
+slot pairs (the gate | up and down GEMMs read the decode pool's bytes in place -- manifest `weights.<n>.range` -- silu on the host,
+the down outputs summed in f32) and its sandwich norm. The pack plan and every decode kernel are unchanged (asserted with the
+gate on and off); the only new builds are five `gemm_q4_prefill` shapes (`kernels/lfm3-blk`). Runtime `lfm3-block-runtime.patch` over
+`lfm2moe-block-runtime.patch` (new keys: sandwich + its consts, gate, window, rope_inv_freq, taps, ffn_slots). Gate on hardware:
+16 / 16 (chat) and 32 / 32 (843 tokens, 4 blocks) greedy tokens equal to llama.cpp; per-position KL(fp32 || x) over the 843 prompt
+positions: block 836 / 843 argmax-equal, median 1.21e-4, mean 2.46e-4; sequential 835, 8.7e-5, 2.43e-4; bf16 control 837, 1.05e-4,
+2.42e-4; no drift by block, the window edge (positions 250-262) at most 4.4e-4, the block boundaries 255 / 256 / 257 at 9e-5 /
+1.9e-4 / 4.4e-4; 1-token, 256-token and 257-token prompts: 8 / 8 greedy tokens identical to sequential and the three decode
+steps after the block prefill agree to relL2 <= 1.3e-2 (the conv state and the KV rows carry over). Development timing (load
+4.6-8.9, alternating, 843 tokens, 1 decode token): block 2.57 s (3.0 ms a token), sequential 50.2 s (60 ms a token), ~19.6x; a
+256-token block is ~670 ms (GEMMs 411, host 231 of which attention 153). No quiet-machine timing, no ArtLite comparison. Open:
+attention on the host (the head-dim-128 `ag_*` products exist, unwired), the MLP's 10 small dispatches a layer, hi / lo, bfp16.
+
+**Defaults (2026-11-03).** Every route above is the recipe's default: unset, `LFM3_FUSED`, `LFM3_SHARED`, `LFM3_Q40`, `LFM3_BLOCK` are on
+and `LFM3_HEAD` is `bf16`; `0` (`f32` for the head) selects the slower route, which the unit tests pin explicitly. A default export
+reproduces `kernels/lfm3-q40h-blk` (manifest equal apart from build keys; every xclbin equal apart from build stamps;
+`insts.bin` byte-identical). The model dir's `open_kernels/` is that set (the original two-dispatch set kept as `open_kernels.seq`),
+and `phlegm run` takes block prefill (prefill route `auto`) through a bridge built from the `lfm3-q40-runtime.patch` chain
+(`bridges/lfm3`): a ~700-token prompt plus load 6.8 s against 24 s with `--prefill-route sequential` (development, one run each).
+
+### OPEN-FAMILY-XING: Xing 4.0 (Xing4.0-29B-A4B), MLA + mHC + routed experts, derives its own spec and runs on its own recipe from the GGUF
+**Applies to:** openflowlm-next (`open_kernels/recipes/spec.py` `_xing_hf` and the `mla` / `hyper` fields, `families.py`,
+`recipes/xing.py`, `recipes/catalogue.py` (`xg`, `xmb`, `lm_head_q8` K 3584), `designs/xing/{xg.py,xg_*.cc,check_xg.py}`,
+`designs/xing_batch/{xmb.py,xmb.h,xmb_*.cc,check_xmb.py}`, `designs/gemm_q4_prefill` (GQP_FMT q4_0),
+`model/xing_gguf_reference.py`, `model/xing_gguf_check.py`; runtime `upstream-patches/xing-runtime.patch` over the
+Nemotron-H chain; `phlegm-core/config/model_list.json` `xing4.0:29b-a4b`)
+**Test category:** unit (`tests/test_xing.py`, `tests/test_xing_block.py`); manual (the procedure below, which needs the
+NPU and the GGUF)
+
+A config whose `model_type` is `xing4_0` shall derive a `ModelSpec` with `family` `xing`. The architecture, read from the
+Hub's `modeling_xing4_0.py` (XingChen-AGI/Xing4.0-29B-A4B @ `ac0fc307`) and llama.cpp's `src/models/xing4-0.cpp` (PR
+#31589, merged as `45b6604b`; read at `7d7f0287`), which agree on every point below:
+
+- residual (DeepSeek's mHC, `hc_mult` 4): four streams S_i of [3584], each the token's embedding at the start. Around every
+  sublayer: f = the streams flattened stream-major / rms (eps 1e-6, no weight); m = f hc_fn^T (hc_fn [24, 14336], BF16 in
+  the GGUF); pre = sigmoid(m[0:4] s0 + b[0:4]), post = 2 sigmoid(m[4:8] s1 + b[4:8]), C = 20 Sinkhorn steps (rows / (sum +
+  1e-6), then columns) of exp(clamp(m[8:24] s2 + b[8:24], +-30) - row max), C[i][j] = flat index 4 i + j; the sublayer reads
+  rms(sum_i pre_i S_i) * its norm and writes S_i <- post_i y + sum_j C_ij S_j (`matmul(comb, S)`). After the last layer the
+  streams are AVERAGED, then `output_norm` and an untied head [131072, 3584];
+- attention (DeepSeek-V2/V3 MLA, 32 heads): q = q_b(rms(q_a h) * q_a_norm) -> per head 128 nope + 64 rope; kv_a_mqa h ->
+  latent c [512] (rms * kv_a_norm) | one shared rope key [64]; per head K = [c k_b[h] | rope(kr)], V = v_b[h] c (the
+  converter splits kv_b into attn_k_b [32][512][128] and attn_v_b [32][128][512]); RoPE turns the pairs (2i, 2i + 1)
+  (`rope_interleave`) at YaRN's frequencies (factor 64, original 4096, beta 32 / 1, theta 1e4; cos / sin unscaled since
+  mscale = mscale_all_dim = 1); score scale 192^-0.5 (0.1 ln 64 + 1)^2 = 0.14468; causal, no window;
+- FFN: layers 0-1 a SiLU MLP of 9216; layers 2-39 64 routed SiLU experts of 1024 plus one gated shared expert of 1024 at
+  weight 1; router s = sigmoid(x Wr) (F32 [64, 3584]); the top 4 of s + e_score_correction_bias (GGUF `exp_probs_b`;
+  n_group 1), weights the unbiased s renormalised x 2.0;
+- the MTP layer (`num_nextn_predict_layers` 1, model.layers.40) is not part of the decoder; the converter drops it
+  (`--no-mtp`). It stays an option for speculative decode (llama.cpp can export it alone with `--mtp`).
+
+The derivation carries the latent ranks in `mla` and the hyper-connection constants in `hyper` (two optional ModelSpec
+fields, absent from `to_dict()` at None like `hadamard`, so no other spec's hash moves), head_dim 192 / rotary_dim 64, the
+score scale in `attn_scale`, layer types `dense` (the MLP layers) and `moe`. It refuses grouped expert selection, softmax
+routing, no renormalisation, attention bias, a tied head, a q without the lora bottleneck, `rope_interleave` false, rope
+scaling other than YaRN and other activations, by key.
+
+**The recipe (2026-11-08), from the GGUF.** The file is our own pure Q4_0 (llama.cpp `7d7f0287` `convert_hf_to_gguf.py
+--outtype bf16 --no-mtp`, then `llama-quantize --pure --output-tensor-type q8_0 ... Q4_0`): every matrix Q4_0 including
+attn_k_b / attn_v_b and the embedding, the head Q8_0; hc_fn stays BF16 and the router, its bias, hc_base / hc_scale and the
+norms F32 (the quantizer excludes `hc_` for this arch, `ffn_gate_inp`, `_norm`, 1-D tensors). All 906 223 616 Q4_0 scales
+are bf16-exact (none fp16-subnormal), so the Q4_0-native pool law (`nh_q40`, 4608-B chunks) holds every matrix exactly.
+The NPU streams the weights, the host does everything between them, and a layer is a program of host steps around four
+dispatches that are streams of ONE image (only the head changes context):
+
+- `xg_pre` (mHC pre + attn_norm -> f32 x) | `xg_qkva` q_a | kv_a_mqa GEMV [1344, 3584] | `xg_qnorm` (q_a_norm -> x; kv_a_norm,
+  RoPE on the rope key -> the layer's KV row [latent 512 | rope 64], f32, 2304 B, its `kv` state) | `xg_qb` q_b GEMV [6144,
+  768] | `xg_mla` (RoPE on q's rope part; q_nope absorbed through attn_k_b into the latent; scores (q_lat . c_t + q_rope .
+  r_t) * scale over the rows; ctx = sum p c; out = attn_v_b ctx -> x [4096]) | `xg_o` o GEMV [3584, 4096] | `xg_post` |
+  `xg_pre` (mHC pre + ffn_norm -> bf16 xm with the slots' weights f32[16]; moe: the router, slot 4 = the shared expert as
+  pool expert 64, the gate|up and down fills re-pointed by `nhroute`; dense: the MLP as nine 1024-wide slots at weight 1)
+  | `xg_moe` (5 slots) / `xg_dense` (9 slots) | `xg_post`; tail: `xg_final` (stream mean, output_norm -> bf16) | `lm`
+  (lm_head_q8, f32 scales, K 3584).
+- The program is Nemotron-H's one-image expert program with a GATED up phase: per band, the gate band -> ms @64, the up band
+  -> ms @0, h = w silu(g) u; the pool interleaves each 64-row gate band with its up band (`nh_q40` `band_stride`, added by
+  the patch), so a core's slot fill is one run. Nothing is padded: hidden 3584 is 14 k-tiles / 56 bands, q_lora 768 3
+  k-tiles, the attention output 4096, the expert width 1024.
+- Why mHC and MLA run on the host: mHC is ~344 K MACs a sublayer (the 24 mixes), a 4 x 4 Sinkhorn and 4 x 3584 updates
+  on a 57 KB f32 residual the host already holds (in this chain the residual never goes to the device); an NPU version
+  would add a dispatch a sublayer or a resident 57 KB state in a 64 KB L1 beside the GEMV's buffers. The absorbed attention
+  is an MQA-like shape new to the attention family (32 q heads sharing one 576-wide K and one 512-wide V); its products are
+  ~0.15 GMAC a layer at context 4096, host f32 for now, like Nemotron-H's. The non-absorbed form would read 32 x (192 + 128)
+  values a row (~84 MB a layer at 4096) against 576.
+
+Budgets: the five xg builds share identical core ELFs and CDOs (checked); every core 7568 / 16384 B program, 50544 / 65536
+B data with the 6 KB stack; lm_head_q8 K 3584 2544 / 57216. Pools: 67 MiB a dense layer, 397 MiB a moe layer (15.4 GiB for
+40 layers), head 504 MiB. Catalogue: `xg` (hidden 3584, q_lora 768, kv_a 576, q_b 6144, o_k 4096, ff 1024, slots 5 / 9) and
+`lm_head_q8` K 3584 entered with this family's hardware pass below.
+
+**Tokenizer.** The Hub ships only `tokenizer.model` (SentencePiece BPE, identity normalizer, add_dummy_prefix,
+byte_fallback, split_digits, 116 USER_DEFINED and 23 CONTROL pieces) and a slow tokenizer whose `_tokenize` is
+`sp.encode` on every segment between its added tokens, so every segment gets the dummy prefix. The model dir's
+`tokenizer.json` is generated (`target/npu-dev/xing/scripts/make_tokenizer_json.py`): normalizer Prepend("▁") +
+Replace(" ", "▁") (per segment), a Split pre-tokenizer isolating the USER_DEFINED pieces, BPE over the NORMAL +
+USER_DEFINED pieces' merges with `ignore_merges` and byte fallback, the slow tokenizer's 12 added tokens as special. It
+encodes 3711 texts (342 k characters: code, prose, Chinese, emoji, digit / underscore / whitespace runs, inline special
+tokens, the template's `<_observation>`, which is not an added token) exactly as the slow tokenizer. phlegm's own template
++ tokenizer on the model dir reproduce transformers' rendered text and ids byte-for-byte on four chat prompts (short, a
+610-token one, Chinese, multi-turn with a system message and an earlier reasoning turn), thinking on and off. The
+generation prompt is `<_bot><think>\n` (thinking) or `<_bot></think>`; eos {2} (`<_end>`), think end 10.
+
+**Acceptance (2026-11-08; development runs on a machine shared with other sessions, not a benchmark):**
+
+1. Weights: all 12 BF16 shards and tokenizer.model equal the Hub LFS sha256. `model.gguf` 16 905 629 440 B, sha256
+   `81efe121ffde3f6e0d7f10117e86c18aa76095e16f014bbd7a6c922b3ef549aa` (reproduced by a second quantization).
+2. Pack: `xing_pack_check` (patch file, no NPU) reads 244 000 sampled weights of layers 0, 1 (dense), 2, 21, 39 (moe) and the
+   head back through the chunk laws (gate | up interleave, shared expert, dense slices and their down column windows):
+   PACK-CHECK OK; `model/xing_gguf_check.py`: the same samples equal gguf-py's dequantization, 0 differ.
+3. References on the file: `model/xing_gguf_reference.py` (fp64, the HF non-absorbed form) and its `--npu-like` control (the
+   runtime's absorbed form, bf16 GEMV inputs, f32 streams / KV rows). Control vs fp64: the 16-token chat prompt 16/16, KL
+   median 8.4e-5; the 610-token prompt 602/610, 9.3e-5. llama.cpp `7d7f0287` (CPU, teacher-forced top-20) vs fp64: 14/16
+   (partial KL median 3.5e-3) and 532/610 (5.6e-3, p95 0.18, max 8.4); llama.cpp CPU with an f32 KV cache and no flash
+   attention, the second llama.cpp configuration, agrees with the default CPU run at 585/610 (5.9e-4) and sits as far from
+   fp64 (530/610, 6.0e-3). That distance is ~8x Nanbeige's, and its worst positions are in-context copies fp64 makes and
+   llama.cpp misses ("GGU" -> F, "Phleg" -> m, "baseline-read" -> iness); on the 610-token prompt fp64's next-token NLL is
+   1.82 nats against llama.cpp's 1.92 over the 390 positions llama.cpp's top 20 cover (4.19 nats over all 609). Two
+   diagnostics rule out the obvious causes on our side: mixing the streams with C^T moves fp64 far from llama.cpp (311/610)
+   and raises the NLL to 5.24; rounding the reference's activations as llama.cpp CPU does (Q8_0 into every Q4_0 / Q8_0
+   product, bf16 into hc_fn) leaves it 530/610 from llama.cpp (6.0e-3). The gap is NOT explained; llama.cpp is the weaker
+   reference here. A Vulkan control was not run (the GPU was held by other sessions).
+4. NPU (`open_qwen36_cli --prefill-logits --dump-logits`, sequential prefill): the stream fixtures (`designs/xing/check_xg.py`,
+   synthetic weights through every stream of the image) rel L2 7.6e-6 / 8.0e-6 / 8.4e-6 (q_a | kv_a, q_b, o), 7.1e-5 (moe, 5
+   slots) and 5.6e-5 (dense, 9 slots), h per slot 1.2e-5: XG-UNIT OK. The 56-token multi-turn prompt cut to 1 layer (dense)
+   and 3 (through the first moe layer): 56/56 vs fp64, KL median 3.4e-5 / 3.6e-5; 8 layers: 56/56, 5.3e-5 (the control 3.3e-5).
+   The whole model: the 16-token prompt 16/16 vs fp64 (8.9e-5), 14/16 vs llama.cpp (fp64's own score); the 610-token prompt
+   599/610 vs fp64 (KL median 2.5e-4, max 4.1e-2), 601/610 vs the control, 529/610 vs llama.cpp (fp64: 532). Greedy: the
+   short prompt answers "The capital of France is Paris." then EOS where llama.cpp writes ", which has served ..." (fp64
+   ranks "." first there, -0.27 against -1.45); the long prompt's 48 tokens equal llama.cpp's for 21, then a near tie
+   (fp64: " and" -0.978, " (" -1.012; the NPU took " and").
+5. phlegm (this branch's release build, `bridges/xing`, the model dir's kernels, max-ctx 4096): `phlegm run` answers "The
+   capital of France is Paris." after its reasoning (split out as reasoning) and, with `--think false`, a one-sentence
+   Chinese answer on the Great Wall; `phlegm serve` answers health and /v1/models, a non-streamed completion (1000 tokens of
+   coherent reasoning on primary colours, cut at max_tokens) and a streamed one with thinking off ("sum(x**2 for x in
+   range(1, 11))", [DONE]).
+6. Timing (development): development, host load 11-30 from other sessions, not a benchmark (`xing/scripts/timing.sh`, `open_qwen36_cli`, 3 rounds of the 610-token prompt + 128 decoded tokens): weights resident in ~11 s; sequential prefill 52-56 s (86-91 ms a token; 372 ms a token when every position also runs and dumps the head, as the gate does); decode 104-119 ms a token in rounds 2 and 3 (522 in round 1, under host contention), of which ~69 ms is dispatches (four a layer, the head 13-15 ms with its context change) and 40-52 ms the host steps (mHC, the absorbed attention, the router). llama.cpp CPU on the same host: 21 ms a token prefill, 228 ms decode.
+
+
+**Block prefill (2026-11-08 evening).** The sequential program streams every weight once a token (prefill ran at decode
+speed). The block route streams the projections once for up to 256 tokens and every routed expert once for up to 8 of
+its tokens, and the runtime runs the whole prompt through each layer before the next (`Core::xg_prefill`; the bridge's
+`layer-major` / CLI `--gemm-block`; `--block-major` and the bridge's `gemm-block` run 256-token blocks through every
+layer instead). `recipes/xing.py` `block_route` emits one `gemm_block` of kind `xing` per layer kind; `XING_BLOCK=0`
+drops it and gives the pre-block manifest byte for byte; at run time `OFLM_OPEN_GEMM_BLOCK=0`, the bridge's
+`prefill_route: sequential` or the CLI without `--gemm-block` prefill sequentially on the same set.
+
+- Projections: `gemm_q4_prefill` with `GQP_FMT q4_0` (two 4608-B Q4_0-native chunks a band-k-group: the pool's own law),
+  T 256, one xclbin (context `gemm`) and six streams: q_a | kv_a [1536, 3584] (1344 rows rounded up to 256-row blocks;
+  the last 192 rows read q_b's bytes and are never read back -- every output row is its own weight row's product),
+  q_b [6144, 768], o [3584, 4096], the FFN's gate | up as the pool interleaves it (64 gate rows then the band's 64 up
+  rows; the shared expert [2048, 3584], the dense MLP's nine slices at once [18432, 3584]) and the down [3584, 1024]
+  (the shared expert's, or each dense slice's, 9 dispatches `stride` DNS apart). The GEMMs read the LAYER POOL in place:
+  each stream's weight fills are compiled from offset 0 and re-pointed at the step's `pool_off` per dispatch (one word
+  per fill and an instruction-BO sync when the offset changes). No weight is copied.
+- Routed experts: `designs/xing_batch/xmb.py`, LFM2.5's `mbl` (SwiGLU, 8 token lanes a slot, gate | up then down) with
+  `mb4`'s Q4_0-native chunk (m = -8 d on the core) and the experts from `POOL_EXP`; slot s compiled at pool expert s and
+  re-pointed by the `xgbatch` table (the pool law's `pool_exp` / `ups` / `pool_down` / `dns`); streams of 8, 16, 32
+  and 64 slots on one xclbin (context `xmb`), the shortest that holds the visits still owed. The pool needs no second
+  copy (mbl's EXP_UG / UP_BYTES are Xing's UPS / DNS). The shared expert runs as the two GEMMs above over every token
+  (as an xmb slot it would stream 6.2 MB per 8 tokens). The xmb core sets `conv_even` before its first dequantised band:
+  mbl rounds only from its silu step on, so the first gate / up band of a dispatch on a fresh core (the first after a
+  context change) rounded in the core's default mode (probe: that dispatch's h 3.2e-3 from fp64 against 2.8e-3 after;
+  y always consistent with its own h).
+- Host, per token with `xg_pre`'s sums in its order (mHC pre, the router; four tokens a pass over hc_fn and the router
+  so each streams once for four), `xg_post`, the q / kv norms and the KV row; over the call the MLA attention as AVX2
+  f32 GEMMs, in the absorbed arrangement (xg_mla's: 576-wide scores, 512-wide context, every head sharing the rows) or
+  the expanded one (K_nope = k_b^T c and V = v_b c once a row, 192-wide scores, 128-wide output), whichever needs fewer
+  multiply-adds (expanded from position 0; absorbed for a short continuation of a long context;
+  `OFLM_OPEN_XG_ATTN=absorbed|expanded`). Both are exact rearrangements; in f32 they differ at the rounding level. The
+  route writes the same f32 KV rows [latent 512 | rope 64] the decode step reads. GEMM chunks and xmb passes are
+  double-buffered (the next chunk tiled, the last untiled, while one runs; one run of a stream in flight at a time).
+  attn_k_b / attn_v_b are widened and transposed once at load (the decode step reads the same copies, walking them with
+  the same sums: its logits are bit-identical to the pre-block runtime's).
+
+Budgets: xmb 12192 / 16384 B program and 49152 / 65536 B data (placed, 4 KB stack; the largest frame 0x280 B)
+on all 32 cores, the four streams with identical core ELFs and CDOs; the q4_0 GEMM 5344 / 16384 and 55368 / 65536, the
+six streams with identical core ELFs. xmb shim taps: d0 2304 B, outer dimension at most 14, strides under 2^20 words.
+Device memory added: the GEMM x / y globals (largest y 18.9 MB) and xmb's x / h / y (12 MB) with their twins; no weight.
+
+Acceptance (2026-11-08, NPU; development runs on a shared host, load 10-50):
+
+| gate | result | sequential route |
+|---|---|---|
+| kernel fixtures (`designs/xing_batch/check_xmb.py`, synthetic Q4_0-native weights) | six GEMM shapes rel L2 1.46e-3 (worst token 1.6e-3); xmb s8 / s16 / s64 y 1.47e-3, h 2.7-2.8e-3: XMB-UNIT OK | GEMVs 7.6-8.4e-6 |
+| 1 / 3 / 8 layers, 56-token prompt, vs fp64 | 56/56, 56/56, 56/56; KL median 3.4e-5, 3.9e-5, 7.0e-5 | 56/56 each; 3.4e-5, 3.6e-5, 5.3e-5 |
+| 16-token prompt vs fp64 / llama.cpp CPU | 16/16 (KL median 4.2e-5) / 14/16 | 16/16 (8.9e-5) / 14/16 |
+| 610-token prompt vs fp64 / llama.cpp CPU | 601/610 (1.5e-4, max 2.1e-2) / 530/610; 256-token blocks 600/610 / 529 | 599/610 (2.5e-4) / 529 |
+| greedy after a block prefill | 16-token: 64/64 tokens equal to the sequential route; 610-token: 48/48 (both schedules) | -- |
+| schedules | 256-token blocks = whole prompt bit for bit while both use the same attention arrangement (16-token prompt; positions 0-511 of the 610-token prompt; every position at 3 and 8 layers with the absorbed form); the 98-token third block takes the absorbed form, the whole prompt the expanded: argmax 609/610, KL max 1.4e-3, the 48 greedy tokens equal | -- |
+| determinism | two runs bit-identical (3 and 8 layers, 610 tokens) | -- |
+| sequential route on the new runtime | bit-identical to the pre-block runtime (16- and 610-token prompts, every prompt position and decoded token) | -- |
+| phlegm (`bridges/xing-blk`, the model dir's kernels) | `run` (reasoning, then "The capital of France is Paris."), `run --think false` (Chinese), `serve` health / models / full / stream, and the 610-token prompt through serve (block route, 200 tokens, 30 s); repeated with the final runtime (calls under 16 tokens stepped) | -- |
+
+The shipped set (the model dir's `open_kernels`, re-exported with `--check`: instruction streams byte-identical,
+xclbins apart from build stamps) reproduces the gated run's logits bit for bit on both prompts.
+
+Timing (development, not a benchmark; `open_qwen36_cli`, separate processes alternating sequential / block, each
+request twice in one process, the second warm; host load noted per run under `target/npu-dev/xing/run-blk/timing`):
+host load 9-21 throughout.
+
+| prompt | sequential, warm (first) | block, warm (first) | ratio per round (warm) |
+|---|---|---|---|
+| 610 tokens, 3 rounds | 66.0 / 60.1 / 62.8 s (61.2 / 60.7 / 61.8): 99-108 ms a token | 6.23 / 6.15 / 6.16 s (6.53 / 6.45 / 6.38): 10.1 ms a token | 10.6 / 9.8 / 10.2, median 10.2x |
+| 2020 tokens, 2 rounds | 249.9 / 255.5 s (252.4 / 254.5): 124-126 ms a token | 18.9 / 18.1 s (19.5 / 18.3): 9.0-9.4 ms a token | 13.2 / 14.1x |
+
+Every process reproduced its first request's tokens on the second. Where the time goes (610 tokens, warm,
+OFLM_OPEN_XG_PROF): xmb 2.7 s (4.4 ms a token: each routed expert streams 6.2 MB per 8 of its tokens), the GEMMs
+1.7 s (each 256-token chunk ~12 ms a layer; 3 chunks for 610 tokens), the host attention 0.65 s (expanded), mHC and
+the router 0.49 s, tiling / untiling 0.59 s (mostly under the GEMMs), the post 0.08 s. A call costs its full-width
+GEMMs and two context changes a layer however few tokens it holds; prefixes of the 610-token prompt (warm, same
+binary, `run-blk/crossover`): 8 tokens 0.69 s stepped against 1.33 s blocked, 16: 1.47 / 1.41, 32: 2.98 / 1.53, 64:
+5.92 / 1.67, 128: 11.6 / 2.04. So `xg_prefill` steps calls under 16 tokens one token at a time on the sequential
+program (the same KV rows; `OFLM_OPEN_XG_BLOCK_MIN` overrides), which also covers the short continuations prompt reuse
+hands the bridge. An 8-token prompt through `--gemm-block` then equals the sequential route bit for bit.
+
+Open: the sequential route's distance to fp64 (2.5e-4) is ~2.7x the control's (9e-5) -- not yet attributed (the block route sits at 1.5e-4); the llama.cpp gap above and a Vulkan control; xmb's 8 token lanes a visit (the routed experts are ~45% of a block prefill; wider slots need a native-shape mmul, mbl.h's notes); the GEMMs' bf16-rounded dequantised weights (rel 1.5e-3 a product, against the GEMVs' 8e-6); mbl / mb4's first-dispatch rounding in the other families' block routes (UPSTREAM.md); an NPU attention kernel for the absorbed shape; mHC on the device to cut decode's host round trips (four dispatches and seven host steps a layer); the MTP layer as a drafter; a clean benchmark.
+
+### OPEN-FAMILY-INKLING2: fixed-loop Inkling 2 Mini from GGUF
+**Applies to:** open-kernels (`open_kernels/recipes/inkling2_routed.py`, `src/open_qwen36/inkling2_host.cpp`, `src/open_qwen36/inkling2_npu.cpp`), Phlegm reference bridge
+**Test category:** unit, model-backed, manual hardware
+**Tests:** `tests/test_inkling2_reference.py`, `src/open_qwen36/inkling2_host_check.cpp`, `src/open_qwen36/inkling2_verify_check.cpp`, Phlegm model-backed procedures in the [production audit](plans/inkling2-mini-production-bar.md)
+
+The reader accepts the published fixed-loop `inkling2_loop` geometry and validates the GGUF metadata,
+tensor dimensions, data types and sliding pattern before execution. The shipping candidate is ggml-org
+IQ4_NL with Q8_0 stages. It loads directly as `model.gguf`. Physical layers 6 through 17, zero-based,
+run three times, so the 24 physical layers produce 48 chronological visits. Expert weights belong
+to physical layers, and each visit owns its attention K/V and short-convolution histories. The loop
+controllers use rank-64 projections. Full-attention visits apply the learned dynamic K/V convolution
+taps. The output vocabulary has 200,058 usable IDs.
+
+The host reference also reads Unsloth's mixed NVFP4 and Q8_0 GGUF. An NVFP4 block stores
+64 values as four groups of 16 E2M1 codes with one UE4M3 scale per group. The host requires
+a finite, positive F32 scale for each physical expert. It applies that scale to the fused
+gate/up output before SITU and to the down output before routed accumulation. The same
+scale table follows the physical weights across all loop passes.
+
+**Acceptance criteria:**
+
+- The native host reference reproduces the published tensor operations, routed expert weights, chronological
+  visit order and greedy trace against pinned reference captures. Wrong loop bounds, head counts, vocabulary
+  or relative-position geometry are rejected. Phlegm reads the GGUF tokenizer for a bare model during
+  serving and benchmarking.
+- The declared text context is 1,048,576 tokens. Verify recall at 10%, 50% and 90% within 8K, 32K and 131K,
+  then run a midpoint needle near the full context with its time and memory recorded. The prompt and continuation
+  together fit the declared capacity. The final emitted token can use the prediction from the last processed row.
+- Promote the model after the [production bar](plans/inkling2-mini-production-bar.md#production-bar) has evidence
+  for block prefill, representative performance and quality, residency, speculation, the shipping quant,
+  Phlegm integration and benchmarks, and model features. Record measured exceptions and their costs.
+
+### OPEN-PREFILL-INKLING2: layer-major prefill on the routed bundle
+**Applies to:** open-kernels (`open_kernels/recipes/inkling2_routed.py`, `src/open_qwen36/inkling2_host.cpp`, `src/open_qwen36/inkling2_npu.cpp`)
+**Test category:** model-backed, manual hardware
+**Tests:** `tests/test_inkling2_reference.py`, `inkling2_npu_check`, the [block prefill and model timing procedures](plans/inkling2-mini-production-bar.md)
+
+The Phlegm NPU route prefills layer-major blocks through the fixed loop, grouped IQ4_NL and Q8_0
+expert GEMMs and causal relative-position attention. A split-scale dense Q8 stream covers the supported
+block projections. Each dispatch uses a validated stream and buffer layout from the family manifest.
+The exported `inkling2-routed-v*` ABI and the native reader advance together. Version 11 adds optional
+vision streams while preserving the existing text bundle layout.
+
+The reader runs an expert tensor stored as Q8_0 (the last four layers of the ggml-org file) as IQ4_NL: when an
+expert's plane is first packed it requantizes each 32-weight block (ten starting scales, five of each sign, the
+nearest table value for each code, then the least-squares scale; the scale a BF16 value) and packs the result for
+the IQ4_NL streams, which every bundle has. A decode token then reads half the bytes for those visits (36 MB a
+visit, not 72), and their prefill launches run at the IQ4_NL legs' pace. The planes are 7.3% from the Q8_0
+weights (relative L2). llama.cpp with those tensors requantized the same way is 0.0004 nats from itself with the
+file's weights (mean KL over the row after a 1,024-token prefix and 64 decode rows, the same top token on all
+65); on the NPU route the mean KL against llama.cpp's F16 logits over the same rows is 0.0118 with it and 0.0115
+without. `INKLING2_TEST_Q8_EXPERTS=1` keeps the Q8_0 planes.
+
+The optional `loop_controller` field (`format: inkling2-controller-v1`, `rows: 256`, `eps_bits`) names
+`controller.xclbin` and two streams, `controller-qkv` (the q, k and v controllers) and `controller-ffn`.
+The reader can run the loop controllers of blocks of at least 64 rows in loop passes 2 and 3 on the NPU, padding
+each 256-row dispatch with zero rows. The kernel keeps the GGUF controller weights exact as bf16 (the reader
+rejects any F32 weight that is not a bf16 value) and splits F32 activations into bf16 high and low halves.
+Every pass keeps the host controller by default: with wide dots and a vector tanh it took about half of the
+device controller's time for a block (2026-11-28). `INKLING2_TEST_DEVICE_CONTROLLER` selects the NPU controllers
+for blocks. Bundles without the field have the host route only.
+
+The optional `head-screen` kernel (`head-screen.xclbin`, `head-screen.bin`, `format: inkling2-head-screen-v1`,
+`--head-screen`, on by default) is the 4-bit head kernel `designs/lm_head_q4` with Q4_0-native chunks (32 rows by
+256 inputs in 4,608 bytes, 64-row bands). The reader packs a 4-bit plane of the Q8_0 head for it: a code is
+round(q x 7.5 / 127) in [-8, 7] and a block's scale is its Q8_0 scale times 127 / 7.5 as BF16, so every Q8_0 code
+is within half a step. A decode or verify row streams the plane (259 MB against the head's 518 MB), and the reader
+recomputes the plane's largest logits from the GGUF rows in FP32: at least 1,024, the whole of the
+eighth-of-a-unit histogram bin that completes the count. The rest keep the plane's values (about 0.35 standard
+deviation from the exact ones). With the kernel present every row takes the screen, a row a launch, so a verify
+row's logits are a decode row's bit for bit; the two-row head is then unused. `INKLING2_TEST_NO_HEAD_SCREEN` keeps
+the whole Q8 head.
+
+`INKLING2_POLL_US=<microseconds>` (100 on Linux, where it was measured; 0, the blocking wait, elsewhere) makes a
+launch's wait sleep for the stream's usual duration less that margin and then poll the command's state before the
+blocking wait; the results are the same.
+
+A prefill chunk longer than an attention block overlaps host work with its launches, with the same bits as the
+serial order. `after_dense_rows(work)` hands the projector the row work of the next attention input projection:
+the projector encodes a launch's activations into a second pair of buffers while the launch before it is on the
+device and calls `work(first, rows)` on a launch's rows (the K and V convolutions with their history carried
+from run to run, the clip, the K/V quantization) once the next has started. `project_attention_blocks(blocks,
+view_of, done)` takes a chunk's attention blocks in one call: a sliding-window block is packed into a second set
+of query, K/V and output buffers while the block before it runs (`view_of(b)` publishes block b - 1's keys
+first, as the per-block loop does); a full-attention block or one the near kernel does not take goes through
+`project_attention()` alone. `INKLING2_TEST_NEAR_SERIAL` keeps the per-block loop. During a pass over a chunk,
+row arrays of a megabyte or more are recycled (`inkling2_cpu::row_pool`), and `Rows::Raw` marks an array whose
+every value is written before it is read, which is then not cleared; the pool is emptied when the pass ends.
+An expert's weight plane is packed for the device by band on the host threads.
+
+The bfp16 grouped expert stream takes two weight frames a pass (`INKLING2_COMPACT_BFP_PASS=2`, the exporter's
+default; 1 keeps a frame a pass). A core converts a pass's frames as they arrive and multiplies them against one A
+object of two activation tiles, loading and storing its sums once for both; the conversion works in stages over
+four 8 x 8 sub-tiles. The host's weight, activation and sum buffers are the same bytes as with a frame a pass, the
+sums are the same bits, and the manifest does not change: a bundle's expert image may be either
+(`recipes/inkling2_routed.py` recognizes both entry points). The singleton decode image reads IQ4_NL codes two a
+lookup from the pair table (`INKLING2_SHARED_PAIR_LUT=0` keeps the nibble table); the values are the same.
+`grouped_rows(base, count)` tells a projector which token rows the gate/up operands of a block will point into
+until `finish_grouped()`; the NPU projector encodes each of them once as bfp16 blocks and copies a slot's rows from
+that.
+
+A singleton dense stream may read fewer than the array's eight columns: the reader takes the stream's count of
+weight transfers as its columns and then places the projection's output tiles a column at a time, so the tiles it
+does not compute are whole columns. The output projection (24 tiles) is built on six columns
+(`INKLING2_SHARED_SLOTS=6`); the buffers keep the eight-column layout.
+
+The optional `singleton_decode.gate_up_order: paired-v1` field adds the `iq4-moe` and `q8-moe` singleton streams.
+One launch runs a decode row's 8 routed experts through gate/up, SiTU on the cores (caps 4 and 25 built in) and
+down, and returns the 8 down rows; the host keeps routing and the weighted sum. The SiTU output reaches the down
+leg through a DDR region of the output buffer, as the same BF16-rounded power-of-two int16 tiles the host packs.
+With the field, every gate/up pool reader packs and unpacks core r's bands as gate 3r, up 3r, gate 3r+1, and so
+on. The reader keeps two launches with host SiTU when the field is absent, the caps differ or the two expert
+tensors differ in type.
+
+The optional `prefill_fused_experts: true` field (with the paired order) adds `prefill-iq4-moe` and `prefill-q8-moe`:
+one launch per overlapped group of 8 slots x 16 rows, with the same core SiTU and down-input pack per row as the
+singleton stream. Verify rows on IQ4_NL layers then match direct decode bit for bit; Q8_0 layers verify row by row
+on the singleton stream because grouped Q8 keeps the one-scale prefill arithmetic.
+
+`prefill_expert_sums: bfp16-rows-v1` (`--prefill-expert-bfp16`) says the grouped prefill legs run the bfp16
+multiply (`designs/inkling2/grouped_expert_bfp.cc`) with `grouped_block_rows` 64 or 96 (the recipe builds 96: a
+core's sum tile is then 36.9 KB). The streams and the weight pools are the same; a slot's rows go out as bfp16 A
+tiles (`grouped_block_rows` rows by 32 inputs, 36 bytes a row, in `gemm_bfp16`'s
+sub-tile order, zero rows past the slot's count), and each core converts a weight frame to a bfp16 tile before the
+multiply: a code's value times the 8-bit mantissa of its BF16 block scale, rounded to 8 bits, with the scale's
+exponent plus 7 as the block exponent. The sums come back as fp32, a band a tile of 8 x 8 blocks, block
+(row / 8, output / 8) at element (row / 8 * 12 + output / 8) * 64, row-major. Such an image has no fused
+(`prefill-*-moe`) stream, so `prefill_fused_experts` is absent. Decode and verify keep their kernels.
+
+The optional `prefill_dense_bfp16` object (`--prefill-dense-bfp16`, on by default) names a second route for the
+dense attention projections of a prefill block of 16 rows or more: `format` `bfp16ebs8-m64-k64-n128`, `rows` 256,
+and `streams`, each `[inputs, outputs]`, of `dense-bfp16.xclbin` (`designs/gemm_bfp16`, one image, a stream a shape:
+`dense-bfp16-fused` 2,304 by 9,216, `dense-bfp16-query` 2,304 by 7,168, `dense-bfp16-kv` 2,304 by 1,024,
+`dense-bfp16-output` 3,072 by 3,072). A launch takes the whole block: the reader encodes the GGUF's Q8_0 rows as
+bfp16 rows once per layer and role (scaled value, an 8-bit mantissa, one exponent per 8 inputs), the activations
+the same way with zero rows up to 256, and reads fp32 sums. The tensors of a stream follow one another in the
+order of the Q8 streams, each starting on a 128-output tile. Decode, verify and shorter blocks keep the Q8 image, so
+verify rows still match decode.
+
+The optional `prefill_expert_sums: int32-pair-shift-v1` field says the separate grouped prefill legs
+(`prefill-*-up`, `prefill-*-down`) return int32 sums; `prefill_dense_sums` with the same value says it of the
+dense block projections. The recipe sets each field when every core ELF of the image has the entry point
+`inkling_block_expert_int`. The reader packs activations as int16 codes with one power of two per row and one more
+per K tile of each pair of rows. Word 0 of every activation K tile's header holds the matrix's scale shift and
+words 8 to 15 hold each row pair's sum shift. A core rounds each BF16 block scale to an int16 at the matrix shift
+and adds `(dot * scale) >> sum shift` to the int32 sum of a row and output; the reader multiplies the returned sums
+by `2^(18 - row shift - matrix shift)`. The reader picks each pair's sum shift so that its largest possible sum
+stays inside int32. The fused prefill and verify streams keep FP32 sums, and so does a bundle without the fields.
+
+The optional `kv_cache` field (`format: inkling2-kvq-v1`, `key_bits` and `value_bits` of 4 or 8,
+`scale_block: 32`) says the singleton image reads a quantized K/V cache. The host rounds every committed K and V
+row to signed codes of those widths with one BF16 scale per 32 dims of a KV head (the largest magnitude of the
+block over the largest code). It keeps the BF16 rounding of `code * scale` and the scales, so block prefill,
+decode and verify read one cache. A decode chunk record holds the K and V codes of 32 keys (int8, or two signed
+nibbles a byte), the scales and the FP32 row bias in whole 1,280-byte frames: 12,800 bytes at 8 and 8 bits,
+10,240 with one side at 4 bits and 7,680 at 4 and 4, against 20,480 for BF16. The image has the row kernel only,
+so every decode and verify block goes through it in groups of up to 8 rows. The reader rejects the field without
+singleton decode and decode attention, and with retired wide-attention keys. A bundle without the field keeps
+BF16 rows.
+
+With `static_chunks` (256 or 512) in the field and `singleton_decode.static_attention` naming
+`singleton-static-attention.bin`, decode and verify rows of a full-attention visit read their oldest keys through
+a static tier. A static chunk lies past the relative extent of the row, so its bias is zero: its record ends after
+the scales (8,960, 7,680 or 5,120 bytes), query header word 8 tells the kernel to read no bias, and one launch walks
+`static_chunks` records. A row's static range is the largest multiple of `static_chunks * 32` keys that ends at
+least 1,024 keys before the row, so it depends on the row's position alone: verify ends a row group where the range
+changes, and a token walks the same tiles in verify and in decode. The singleton stream's third control word gives
+the frames of a chunk record. The reader keeps static tiles resident and releases the ordinary tiles they replace.
+
+`singleton_decode.lined_attention` (a chunk count to `singleton-lined-attention-<n>.bin`, each beside the plain tier
+of that count; 1, 4, 16, 32 and 36 from the exporter) names tiers for one decode row whose bias rides in the query
+records. A lined stream reads each chunk record of a resident tile up to its scales (the record's static size) and
+leaves the record's bias in DDR; query header word 9 tells the kernel to take the row's bias for the record's head
+from the query record instead, 32 FP32 a chunk from byte 2,240 (64 bytes after the row scales start; a record
+holds 55 chunks' worth). The reader takes a lined tier for a launch of one row whose keys are in a resident tile:
+it writes the 24 heads' lines into the query records and packs only the new key into the tile, where it used to
+write the row's bias into every live chunk record and sync them all. The records' own bias is then stale, and the
+next launch through a plain tier (a verify pass, or a tile outside the resident budget) writes every live chunk's
+again, as it always has. The values are those the record would have held, so the sums are the same bits.
+`INKLING2_TEST_NO_LINED_ATTENTION=1` keeps the plain tiers.
+
+`singleton_decode.merged_attention` (a chunk count to `singleton-merged-attention-<n>.bin`, each beside the lined
+tier of that count) names lined tiers that go on to the attention output projection in the same launch
+(`designs/inkling2/shared_decode.py` `merged`, `gated_output.h`). The stream's buffers are the query records, the
+chunk records, the output projection's weights in the layout of `singleton-output.bin`, and one output: the
+projection's sums as that stream drains them, then the attention's result frames. Its first leg is the lined
+tier's; then it writes every core's control word again and runs the projection on the output stream's six columns,
+each reading the 24 heads' first result frames back from DDR as its activations. For that, query header word 10
+marks the launch as gated and the record's last 512 bytes hold the row's gate factors for the head (the sigmoid of
+the gate: 16 groups of eight BF16 and eight zeros, so a record then has lines for 51 chunks). After the last chunk a
+head core turns the start of its result into the head's four activation tiles (`inkling_shared_gate`): sums times
+factor as int16 codes below 2^14 with one power of two for the head, and 2^-shift / mass, from two Newton steps, as
+the BF16 scale of every tile. The image calls it after every attention launch and it returns at once unless word 10
+is set, so every query header writes the word. The reader takes a merged tier when a decode row's visit is one
+lined launch (`project_attention_gated`): a token then makes 146 launches where it made 194, and the host neither
+divides by the mass, gates nor packs. The factors, 1 / mass and the projection's product of a tile's scale with a
+weight scale are rounded to BF16 on this route, which the two-launch route does not do, so a decode row is no
+longer the bits of the same row in a verify pass (which keeps two launches): the projection's output is 0.36%
+(median relative rms) from the two-launch route's, and the rows are as far from llama.cpp's F16 logits as before
+(mean KL 0.0112 against 0.0118). `INKLING2_TEST_NO_MERGED_ATTENTION=1` keeps two launches, and with it decode and
+verify rows are the same bits again; `INKLING2_TEST_MERGED_CHECK=1` runs both and prints their distance. The
+worker's control word is unpacked with masks (a remainder was a call into the runtime's division, 160 bytes of an
+image that has 116 bytes of program memory left with the gate in it).
+
+`singleton_decode.fused_iq4_gate` (`{"stream": "singleton-fused-gate4.bin", "columns": 3}`) names a fused input
+stream whose last columns read IQ4_NL records (`shared_decode.py` `iq4_columns`): the cores of those columns get the
+IQ4_NL flag in their control word, their stripes hold half the records, and the weight buffer is the Q8_0 columns'
+stripes followed by the IQ4_NL columns'. The reader then runs the attention gate as IQ4_NL: the gate's 32 output
+tiles go on the three IQ4_NL columns (the last with two bands, as in the Q8_0 stream) and the other parts' 58 tiles
+on the first five, band-major within each format (`shared_dense::Shape::iq4_columns`, `Part::iq4`), with the gate's
+rows requantized when a layer's weights are first packed (`RequantIq4`, as for the experts). A decode or verify
+row's input projection moves 18.9 MB where it moved 22.9. The prefill routes read Q8_0 rows, so for the gate they
+pack the same values as Q8_0 blocks (`requantized_q8_rows`). The bits change wherever the gate is read.
+`INKLING2_TEST_Q8_GATE=1` keeps the Q8_0 stream and the file's gate.
+
+The host's team is bound to cores while the machine is quiet (`place_host_threads`, Linux): every thread but the
+first on a core of its own, both hardware threads, when the other work on the machine (the processors' busy time
+less the process's own, looked at once a second at the start of a visit) is under a quarter of the cores, and
+released to the scheduler above that. `INKLING2_TEST_NO_THREAD_SPREAD=1` never binds;
+`INKLING2_TEST_THREAD_SPREAD=1` always does. While the machine is quiet, synchronous dispatches wake the three
+threads used by a decode row's host stages, two polling margins before completion is due (200 us with the
+Linux default). The full prefill team sleeps through launches by default. `INKLING2_TEST_TEAM_LEAD_US=400`
+restores full-team polling from 400 us before a steady launch or from the start of an expert wait. Setting it to
+zero disables all team wake-ups.
+
+A launch is met awake (`INKLING2_POLL_US`, 100 us on Linux): the thread naps until the stream's usual length less
+the margin and then polls the command's state, for up to four margins past the usual length before it falls back
+to the blocking wait. The usual length is an average of the launches seen in flight; a launch found already done
+at the first look moves the next nap a margin earlier, and one that outlasts the poll moves it a margin later.
+
+**Acceptance criteria:** A contiguous prompt and a prompt split across block boundaries preserve the committed
+visit state and match the reference within the measured route tolerances. Report host stages and device timings
+separately during prefill and single-token decode. Verify long prefixes, the sliding boundary and incomplete tails.
+
+### OPEN-ATTN-RELPOS: learned relative-position attention for the fixed loop
+**Applies to:** open-kernels (`open_kernels/designs/inkling2/`, `open_kernels/recipes/inkling2_attention.py`, `src/open_qwen36/inkling2_host.cpp`, `src/open_qwen36/inkling2_npu.cpp`)
+**Test category:** unit, manual hardware
+**Tests:** `tests/test_inkling2_reference.py`, the [relative-attention procedures](plans/inkling2-mini-production-bar.md)
+
+The causal score adds a learned 16-component relative dot product to the scaled Q/K dot product for
+distances below 1,024. Global visits multiply both query contributions by the GGUF's log-position scale.
+Sliding visits cap the visible keys at the configured 1,024-token window. The per-head sink participates
+in the normalizer with zero value contribution. Text projections apply the GGUF clipping, V normalization
+and the output gate. The text model uses learned relative scores with RoPE dimensions fixed at zero.
+
+**Acceptance criteria:** Check the learned term and sink independently, then check full and sliding model
+outputs across distance 1,023/1,024, a ring wrap, a partial packed tier and the largest supported tier.
+Retain the existing Llama high and low probability layout and the version-7 DIT mapping.
+
+The optional `attention_chunk_alignment` field is 32 for shared bundles whose IQ4 and Q8 images
+both contain the aligned attention entry point. Such bundles start sliding-window chunks on absolute
+32-key boundaries. The per-query window mask still determines which keys contribute, and a chunk
+with no visible keys leaves that row's peak, mass and numerator unchanged. The query header carries
+the mode in reserved word 7. It defaults to zero on older readers, and a bundle without the field
+keeps the original reader behavior.
+
+The optional `near_attention` field (`format: inkling2-near-v3`, `chunks: 80`) names a stream that computes
+one prefill block of up to 256 rows for all heads over 1,280 keys in one dispatch: the 1,024-key relative range
+before the block plus the block. The reader uses it for blocks of 17 to 256 rows that start on a 16-key position.
+Older full-attention keys go through the same stream in 1,280-key segments, or through the wide older-key route
+when the bundle has one. Its optional `short` map names streams of the segment's last 16, 32, 48 or 64 chunks
+(`near-attention-<n>.bin`, the same image): a block less than 1,024 keys into the sequence runs the shortest one that
+holds every key from 0, with its key base 16 (80 - n) keys later; the strip table keeps its 80-chunk layout and the
+stream reads its last n chunks. The chunks left out hold no key, so the sums are the full stream's bits. The host applies the sink and merges each segment's FP32 numerator, row maxima (log2
+units) and masses. In v3 (2026-11-27) QK and PV run on the bfp16 matrix multiply and the operands are 8 x 8
+bfp16 sub-tiles (72 bytes) in two panels, hi and lo = x - hi: Q as [row octet][dim octet][panel] with query rows as
+a sub-tile's rows, a 16-key chunk of K as [key octet][dim octet][panel] with keys as rows, and of V as
+[dim octet][key octet][panel] with dims as rows (V transposed), 4,608 bytes a chunk. A key or value frame is the
+chunk and, for each of the column's four cores, the 16 relative-strip columns that are new for the chunk
+(6,656 bytes); a core keeps its 48-column strip and moves it up by 16 a chunk. Query objects are two frames: the
+first holds Q (9,216 bytes), 16 meta words and the 32 strip columns that prime chunk 0, the second the relative
+query's hi and lo BF16 planes. The probabilities enter PV as one bfp16 panel. The optional `attention_decode: keys-as-lanes-v1` field marks shared attention streams whose
+workers accept up to eight decode or verify rows with K transposed and host FP32 relative bias plus masks in the
+strip area (query header words 5 and 6). Chunk partitions and empty-chunk handling stay as above, so verify and
+decode rows follow the same arithmetic. Bundles without either field keep the earlier routes.
+
+The singleton decode image may also carry `head` (`singleton-head.bin`): the screening head in the decode image's
+own context, so a decode token does not enter the head-screen image. It projects an IQ4_NL plane of the Q8_0 head
+(each code the nearest IQ4_NL value at the block's own scale, as BF16), 33 bands of 96 outputs on each of the 32
+cores, half the padded vocabulary (202,752 rows) a launch; the reader recomputes the largest logits from the GGUF
+rows as with the head-screen image. `dense_last_bands` (for example `{"fused": 2}`) marks a dense stream whose last
+column computes fewer bands: the reader places no output tile in the left-out bands (the fused input's 8,600 rows
+are 92 tiles of 96, not 96), and the sums are the same bits.
+
+The optional `prefill_elf` object (`format: inkling2-prefill-elf-v1`, written by `--prefill-elf`, which the
+exporter passes by default) names a full ELF in the bundle that holds the prefill streams as kernel sets of one
+hardware context: `file` (`prefill.elf`), `streams` (an instruction file of the bundle to its `<set>:<kernel>`)
+and `configure` (a set to its two configure-only kernels, `main:cfg_<set>_a` and `_b`). A reader with the entry
+runs each named stream as that kernel with the stream's buffers as arguments from 0, and before a launch whose
+set is not the one configured it runs the set's configure kernel, the two variants in turn; after a launch in
+any xclbin context it configures again. The expert legs' kernels take ten buffers: the eight slots' weight planes
+(sub-buffers of the pool, in slot order), the operand and the sums; their instruction files in the bundle keep
+the patched form. The reader keeps every run of these kernels for the life of the context and binds its
+arguments again (a run destroyed after a later one was made hung a later launch on XRT 2.27 under Linux). The
+arithmetic and the buffers' layouts are those of the named streams, so the results are the same bits; a reader
+without the entry, or with `INKLING2_TEST_NO_PREFILL_ELF` set, uses the xclbin images, which every bundle keeps.
+
+Two kernels of the ELF's context may be on the device at once. The reader starts an expert leg, a dense block or
+a near-attention block as soon as its operands are packed, while the launch before it is still running: the
+context runs its commands in order, the two launches use different buffers (the two lanes of a leg, the two sets
+of a dense or near stream), and a kernel's control code is never rewritten, so the second starts when the first
+ends instead of a round trip to the host later. The launches and their order are unchanged (gate/up 0, gate/up 1,
+down 0, gate/up 2, down 1, ...), and the results are the same bits from run to run. Streams of an xclbin context
+stay one at a time: an expert stream there is patched between launches. `INKLING2_TEST_NO_QUEUE_AHEAD=1` keeps
+one launch at a time everywhere.
+
+### OPEN-SPEC-DSPARK: draft and verify an Inkling block
+**Applies to:** open-kernels (`src/open_qwen36/inkling2_dspark.cpp`, `src/open_qwen36/inkling2_host.cpp`), Phlegm reference bridge
+**Test category:** model-backed, manual hardware
+**Tests:** `src/open_qwen36/inkling2_dspark_check.cpp`, `src/open_qwen36/inkling2_verify_check.cpp`, the [Phlegm speculation procedures](plans/inkling2-mini-production-bar.md)
+
+When the compatible `dspark.gguf` sidecar is present and block verification is available, Phlegm's opt-in
+`--speculative auto` can propose up to seven candidates after the anchor. The draft consumes target feature
+taps at chronological positions 5, 23, 41 and 48. The target evaluates proposals through OPEN-SPEC-VERIFY,
+samples the output and commits only the accepted input rows to the target and draft states. The tentative
+pass can be discarded, partially committed or fully committed without leaking rejected K/V or convolution history.
+
+On bundles with aligned attention, the batched verifier uses the same per-token host dense arithmetic
+as singleton decode. The verify block keeps batched attention and grouped expert projections.
+
+**Acceptance criteria:** Compare native proposals with the published oracle, replay every accepted-prefix size,
+check exact emitted target IDs at short and long prefixes, and measure acceptance and decode throughput against
+plain Phlegm decode with matched settings. Image prefill uses the same feature taps when speculation is enabled.
+
+### OPEN-VISION-INKLING2: project Inkling media rows into the text sequence
+**Applies to:** open-kernels (`src/open_qwen36/vision/inkling2_vision.cpp`, `src/open_qwen36/vision/inkling2_vision_npu.cpp`, `open_kernels/recipes/inkling2_routed.py`), Phlegm image serving
+**Test category:** model-backed, manual hardware
+**Tests:** `inkling2_vision_check`, `inkling2_vision_npu_check`, the [vision parity and Phlegm QA procedures](plans/inkling2-mini-production-bar.md)
+
+Load the `inkling2v` projector from `mmproj.gguf`. Accept RGB images with each side from 40 through
+4,096 pixels. Pad to the 40-pixel merge grid, encode with bidirectional vision attention and append
+2304-wide merged rows at the image positions of the text prompt. Multiple image spans keep request order.
+The runtime reports the expanded row count and validates it against the same text context budget.
+
+**Acceptance criteria:** Compare the assembled tower against pinned reference embeddings over the resolution
+ladder, including a non-square image and 4,096 pixels, with correlation greater than 0.9999. Exercise
+JSON and SSE responses, image ordering, invalid image rejection, image QA and a subsequent plain-text request.
 
 ### OPEN-WIDTH-PAD: the padded width a recipe may derive, and what it does not settle
 **Applies to:** openflowlm-next (`open_kernels/recipes/qwen36moe.py`,
@@ -3512,6 +8061,9 @@ Qwen2.5-VL's does. The plain shape has no head dimension and no epsilon: `head_d
 `hidden_size / num_heads` and the epsilon is LayerNorm's 1e-6, which is what transformers
 uses for this tower.
 
+The Inkling NPU tower derives its geometry from the projector GGUF described by
+OPEN-VISION-INKLING2.
+
 A `vision_config` describing a tower this code does not implement shall be refused with
 the reason named, not run with the extra parts dropped -- dropping one gives image
 embeddings that look plausible and are wrong. Refused: a non-empty
@@ -3689,6 +8241,9 @@ generated tokens inheriting it; a request without images is the unchanged
 text path. The model classes read their preprocessing constants from
 `config.json` and no longer require the closed engine for images.
 
+Phlegm's Inkling adapter inserts projector rows into its fixed-loop text path under
+OPEN-VISION-INKLING2.
+
 **Deepstack.** A tower with `deepstack_visual_indexes` produces one extra set of
 image rows per index, and those are added into the decoder's residual stream
 rather than stepped through it. Feature `j` shall be added **after** decoder
@@ -3753,6 +8308,51 @@ engine (fixed 2026-09-13, OPEN-VISION-IMAGE-READ). **The closed-engine compariso
 segfaults on the local 1.0.2 / 0.9.45 containers (it expects the Q4_K branch),
 so on this box only the open engine can serve these files. Log:
 `.claude/plans/issue-16-hw-results.md`.
+
+### OPEN-VISION-BLOCK: an image prompt on the block route, through the CLI and phlegm's bridge
+**Applies to:** `src/open_qwen36/core.cpp` (`step_gemm_prompt_mrope`, `step_gemm_prompt`, `step_verify`,
+`verify_commit`, `seek`), `block_host.cpp` (`attention_prep` M-RoPE), `vision/prompt.cpp` (`patchify`,
+`smart_resize`, `prefill_images`), `vision/vit.cpp` (the packed GEMM), `cli.cpp` (`--image`); phlegm
+`benchmarks/reference/bridge.cpp` (SERVER-IMAGE-INPUT)
+**Verification:** manual (`benchmarks/reference/qwen36moe/vision_check.sh`; the phlegm serve check below)
+
+A prompt with images shall prefill on the MoE layer-major block route, not one decode step a row: each image
+row's input is the vision tower's output, and every row of a full-attention layer turns by its M-RoPE position
+(t, h, w) on the host (`attention_prep`, the axis of each rotary pair as `pools::build_ptab_record` picks it).
+Text after an image, in the same prompt or a later one, continues from the M-RoPE counter on the block route
+too; the block-major route (`step_gemm_block`) refuses a prompt after an image. The verify pass writes the
+counter's position records for its rows and the commit moves the counter, so speculative decoding stays exact
+after an image.
+
+The patches follow Qwen2VLImageProcessor (rescale, normalise, a still image repeated over the temporal patch,
+merge block major); the caller resizes (Qwen2-VL `smart_resize`, factor patch x merge) and expands the
+placeholder into the image's token run. phlegm's bridge reports the tower in `init` (`vision`) and takes the
+images' RGB8 bytes after a `prefill_logits` line; a mark never splits an image's run.
+
+**Acceptance criteria:**
+- `patchify` equals the processor's reshape / transpose on a 64 x 96 image (max difference at float rounding).
+- The same image prompt on the block route and one step a row: the same greedy answer, last-position KL under
+  the block-vs-sequential level of a text prompt.
+- The answer about a fixed image is correct, through the CLI and `phlegm serve`; a text-only follow-up turn in
+  the same conversation answers about the image.
+- The vision tower's time for the image is named (a host stage).
+
+**Result 2026-11-26 (Strix Halo, Linux 7.2.15, XRT 2.21.75, `kernels-fa262k`; development runs on a busy box, load
+average 35-60 from other sessions, so the times are upper bounds).** `patchify` against the processor's reshape on
+a 64 x 96 image: max difference 1.2e-7. llama.cpp's `llama0-banner.png` (1280 x 640, alpha over white), question
+"What text is written in this image, and what animal is shown?":
+- CLI (`vision_check.sh`, the image at 640 x 320 = 200 image tokens, 234-token prompt): block route 2.5 s of
+  prefill against 25.2 s one step a row; last-position KL 0.00002, the same top five; both answers name the llama
+  and the crossed-out word (read "BSCM" / "BSGM" at this size).
+- `phlegm serve` (`vision_serve.sh`, full size: 800 image tokens, 834-token prompt, greedy, thinking off): "The text
+  reads "LLaMA C++" and "Can it run DOOM LLaMA?" with "DOOM" crossed out. The animal shown is a llama." -- word for
+  word llama.cpp's answer (`llama-mtmd-cli`, CPU, same GGUF and mmproj). The text-only follow-up ("What colour is the
+  animal's fur?") answers "Yellow", reusing 804 prompt tokens; the same image after text in a new conversation is
+  described correctly. `--speculative mtp` and `off` give byte-identical answers.
+- Host stage: the vision tower, 3,200 patches, 4.1-7.6 s on this busy box (llama.cpp's CPU encoder 4.8 s);
+  prefill of the 834-token prompt 5.1-10.6 s. Later, on a quieter box: the tower 3.7-4.0 s for the same 3,200
+  patches (`vit_bench`), text prefill about 4.7 s for 834 tokens, so the tower stays on the host (named host stage).
+- `phlegm run --image llama0-banner.png` (thinking off, greedy): the same answer, 49 s wall with the load.
 
 ### OPEN-VISION-IMAGE-READ: a PNG decodes whatever FFmpeg is linked
 **Applies to:** openflowlm-next (`src/common/image/png_decode.cpp`, `image_reader.cpp`)
@@ -4083,14 +8683,6 @@ flat -- OPEN-ATTN-CONTEXT carries the numbers.
 **Applies to:** openflowlm-next (`open_kernels/recipes/{qwen36moe,dense,qwen35}.py`, `designs/gemm_q4_prefill/`, `designs/dense/dx_attn.py`, `designs/layer_x/mx.py`, `src/open_qwen36/{manifest,core,block_host,engine}.cpp`)
 **Test category:** manual (needs the NPU; `Qwen3.6-35B-A3B-NPU2` for the MoE kinds, a dense family's own kernel set for `dense`); the recipe emission, the manifest schema, the host stages and the GEMM operand helpers are unit-tested in `tests/test_prefill_batch.py`, `tests/test_gemma3.py`, `src/open_qwen36/manifest_test.cpp` and `src/open_qwen36/block_host_test.cpp`
 
-The linear route's optional `key_head_mapping` binds host prefill and rollback
-to the compiled DeltaNet head order. `grouped` (also the absent-field default)
-maps value head `h` to `h / (value_heads / key_heads)`; `tiled` maps it to
-`h % key_heads`. Current recipes emit `tiled` in both the Q4NX and GGUF views.
-Unknown mappings, zero/nondivisible head counts, and replaying a tape with a
-different mapping are refused. Existing grouped exports need no rebuild;
-unmarked modulo-head exports must be re-exported with their mapping declared.
-
 A kernel set may carry a block prefill route: per layer type a `gemm_block`
 naming, by kind, the GEMM dispatches that replace the layer's projections for
 T = 256 tokens at once -- `dense` (0167/#32): the five-step chain with T
@@ -4122,7 +8714,8 @@ and its route is the 35B's with the tail swapped: an `ffn_program` of the same
 two GEMMs (up|gate, contiguous at the head of the pool, then down) with
 `silu(g) * u` on the host and no gate, added to the residual, and no `mx`, no
 router, no expert kernels. Its containers ship the DeltaNet out projection at
-q8, which the sequential kernel streams natively, and the GEMM reads q4_1 only.
+q8, which the sequential kernel streams natively, and the GEMM reads q4_1 only (a ternary
+container's GEMM reads its 2-bit chunks instead, OPEN-GEMM-T2).
 Re-quantising that projection costs what `OPEN-QUANT-Q8` measured -- the
 reason it is native -- so the route does not: every q8 code v = 16 hi + lo
 (hi = v >> 4, lo = v & 15) makes the weight the exact sum of two q4_1 readings,
@@ -4146,11 +8739,7 @@ set carries it and the prompt has at least the crossover length (64 tokens;
 `OFLM_OPEN_GEMM_BLOCK=0` (read through `getenv_oflm`, so the pre-rename `FLM_`
 export still works) turns it off; any other value leaves it on. A set without
 the route, or a prompt the route does not take, prefills one token at a time --
-with the route on, never skipped. Near the context capacity, a block whose padding writes
-KV rows (the dxB dispatches, the host attention, the MoE kinds) would pass the capacity with
-a padded tail, so that tail prefills one token at a time. The attention products
-(OPEN-PREFILL-ATTN) write only the real rows, so their blocks run up to the capacity
-(`block_host_test.cpp`, `block_prefill_tokens`). Only the real tokens of a padded block touch the
+with the route on, never skipped. Only the real tokens of a padded block touch the
 state, write KV rows, run the MoE or advance the position, and the conv state,
 S and the KV rows leave the buffers as the sequential path would (bf16 where
 the kernels keep bf16). A projection the container stores at q8 -- `attn`,
@@ -4179,34 +8768,9 @@ share an expert's dispatch, since `OPEN-MOE-BATCH` is not invariant to that
 (see its own result). The schedule also lets a layer read its DeltaNet state
 off the device once per prompt instead of once per block, and stops the
 full-attention layers pulling the whole KV window back for every block.
-`OFLM_OPEN_LAYER_MAJOR` is an operator override with three states, not a boolean:
-unset takes the automatic policy, `0` (or `--block-major` on the CLI) forces the
-block-at-a-time loop, and any other value forces layer-major wherever the kernel
-set can actually run it. A `dense` layer type has no layer-major form and stays
-block-major whatever the override says.
-
-Which of the two block routes a set takes, absent an override, is a separate
-question from which it can run. On a kernel set with routed experts layer-major
-is preferred, because that is what the schedule amortises. On a set with none it
-pads the prompt to whole blocks and amortises nothing, so the block loop is
-preferred -- but only where that was measured: a manifest declares
-`block_loop_preferred` when its recipe validated the block loop against
-layer-major, and a set that does not declare it keeps layer-major. The override
-wins over that preference in both directions; it cannot create capability, so a
-force-on onto a set with no block route logs that it cannot be honoured and runs
-the block loop.
-
-"Validated" is keyed on the **complete** `ModelSpec`, not on a shape subset:
-`qwen35.block_loop_validated()` asks whether `spec.spec_hash()` is in
-`BLOCK_LOOP_VALIDATED`, which holds exactly one entry, Qwen3.8-27B. `spec_hash()`
-serialises every field except `extra` (name and provenance), so heads, kv heads,
-`head_dim`, `rotary_dim`, the linear-attention key/value geometry, `conv_kernel`,
-the layer-type layout and the quant roles are all inside the key -- each of them
-moves the generated route and the cost the measurement justified. A near-match
-that keeps `(hidden, num_layers, intermediate)` and changes anything else is a
-different hash and does not inherit the flag; it keeps the block route as an
-available schedule, it just does not claim it was measured better. Adopting a new
-geometry means measuring it and adding its hash with its evidence.
+`OFLM_OPEN_LAYER_MAJOR=0` (or `--block-major` on the CLI) takes the
+block-at-a-time loop; a `dense` layer type has no layer-major form and stays
+block-major.
 
 Inside a layer-major layer the steps run **stage-major**: each GEMM step goes over
 every block of the prompt before the next step starts, and the next block's
@@ -4224,10 +8788,12 @@ projection, in one visit to the attention context per layer instead of two
 context changes per block. DeltaNet still runs block by block in position order,
 and each block's attention window is explicit, so every block's arithmetic is
 unchanged and the output is **byte-identical** to the block-at-a-time
-layer-major order. `OFLM_OPEN_STAGE_MAJOR=0` keeps that order, for the A/B.
+layer-major order. `OFLM_OPEN_STAGE_MAJOR=0` keeps that order, for the A/B. In this repo a rotated-basis
+(OPEN-HADAMARD) or token-major (OPEN-GEMM-T2) route runs stage-major too: `gemm_phase` tiles x as `gemm_run`
+does and hands its stages token rows (`y_rows_`).
 
 **Acceptance criteria (unit):**
-- The 35B emission as `test_prefill_batch.py` asserts it: `linear` runs `gemm_n12288_k2048` (qkv|z, pool ops 5 and 6) then `gemm_n2048_k4096` (out, consts op 10); `full` runs `gemm_n9216_k2048` (q, k, v, gate: pool ops 5-8) then `gemm_n2048_k4096` (o, pool op 9); one context `gemm` for every GEMM shape, plus `mx`; kernels `mx_linear` / `mx_full` with the moeroute2 patch; globals `gemm_x_k{K}` = K·T·2 and `gemm_y_n{N}` = N·T·4 bytes. A spec with `attn`, `linear` and `linear_out` at q8 (the published 35B container) emits, as its `lean` variant (OPEN-PREFILL-MODE), the route with `gqkvz_w`, `gqkvg_w`, `go_w` and `gout_w` as hi-then-lo split packs of the same tensors the sequential kernels read as `q8_perm` (half the q8 op's half-tile count, the fused `q_proj`'s gate half keeping its chunk offset), the steps on `gemm_n24576_k2048`, `gemm_n18432_k2048` and `gemm_n4096_k4096` with `split: true` (the out step via `out_split`), and the shared expert's q4_1 weights unchanged; a weight mixing q8 and q4_1 ops is refused. A q4_1 spec emits no `split` anywhere, and its manifest is byte-identical to the one before splits existed apart from the build key.
+- The 35B emission as `test_prefill_batch.py` asserts it: `linear` runs `gemm_n12288_k2048` (qkv|z, pool ops 5 and 6) then `gemm_n2048_k4096` (out, consts op 10); `full` runs `gemm_n9216_k2048` (q, k, v, gate: pool ops 5-8) then `gemm_n2048_k4096` (o, pool op 9); one context `gemm` for every GEMM shape, plus `mx`; kernels `mx_linear` / `mx_full` with the moeroute2 patch; globals `gemm_x_k{K}` = KÂ·TÂ·2 and `gemm_y_n{N}` = NÂ·TÂ·4 bytes. A spec with `attn`, `linear` and `linear_out` at q8 (the published 35B container) emits, as its `lean` variant (OPEN-PREFILL-MODE), the route with `gqkvz_w`, `gqkvg_w`, `go_w` and `gout_w` as hi-then-lo split packs of the same tensors the sequential kernels read as `q8_perm` (half the q8 op's half-tile count, the fused `q_proj`'s gate half keeping its chunk offset), the steps on `gemm_n24576_k2048`, `gemm_n18432_k2048` and `gemm_n4096_k4096` with `split: true` (the out step via `out_split`), and the shared expert's q4_1 weights unchanged; a weight mixing q8 and q4_1 ops is refused. A q4_1 spec emits no `split` anywhere, and its manifest is byte-identical to the one before splits existed apart from the build key.
 - An all-q8 MoE spec (`test_prefill_batch.py`): `linear` runs `gemmb_n12288_k2048` then `gemmb_n2048_k4096`, `full` `gemmb_n9216_k2048` then `gemmb_n2048_k4096`, both shared programs `gemmb_n1024_k2048` then `gemmb_n2048_k512`, every route weight a stack of `bf16_gemm` ops end to end from 0 (the projections without `via`, one source chunk per two `q8_perm` half-tiles; the shared expert `via: q4_1`), every `gemm_block` step on context `gemmb`, no `split`, version 3; its `lean` variant is the split route above, on context `gemm`, with the same kind, t, `moe_batch` and `attn_block`. A spec with only `linear_out` at q8 keeps `out_split` and the `gemm` context, and carries no variant.
 - The parser holds a route to its kind (`manifest_test.cpp`): 5 steps for dense, 2 for linear / full, every step a 3-argument run naming a declared weight buffer, weight ops inside the pack plan, `moe_kernel` declared with the moeroute2 patch, each refused by name otherwise.
 - The host stages equal `open_kernels/model/replica_block.py` on its random fixture (`block_host_test.cpp`): og and S within 1e-3 of the reference's scale, the conv state bit-exact in bf16, the KV rows within a bf16 ulp, rows before the block and past `t_real` untouched, the top-k ids exact; the tiler and the transpose equal the plain loops. The numpy reference equals its own one-token-at-a-time form with the state carried, and padding past `t_real` changes nothing. The DeltaNet stage is also held to the plain scalar loops **bit for bit** (`block_host_test.cpp`), at three geometries the model never produces and on `qkv` rows built bit by bit so the dropped half decides the bf16 round -- exact ties with the kept mantissa both odd and even, and either neighbour of a tie. Its conv and its alpha / beta projection are hand-written AVX2 (the 2026-10-07 result below), and the fixture above cannot hold them to that claim: it compares against a tolerance, which a change of rounding mode hides, and the model's widths are multiples of 8 and 16, so no vector remainder of either loop ever runs. The three cases are a channel count one past the last 8-wide step and seven past it, one that is an exact multiple, a lane count three past the 16-lane group, one below a whole group (the projection all scalar) and one of two whole groups; `value_heads` runs past lane 16, since lanes past it are padding that nothing reads and a lane count alone would leave the projection's scalar tail no way to reach og.
@@ -4236,20 +8802,9 @@ layer-major order. `OFLM_OPEN_STAGE_MAJOR=0` keeps that order, for the A/B.
 - Qwen3.5's emission (`tests/test_qwen35.py`): at the 9B, `linear` runs `gemm_n12288_k4096` (qkv|z, pool ops 3-4) then `gemm_n4096_k4096` (out), `full` runs `gemm_n10240_k4096` (q, k, v, gate: pool ops 3-6) then `gemm_n4096_k4096` (o, op 7), and both carry `ffn_program` = `gemm_n24576_k4096` (up|gate, pool ops 0-1, contiguous, up first) then `gemm_n4096_k12288` (down, op 2) with `ff` 12288 and none of the MoE tail's keys; one `gemm` context, no `mx` / `mb` kernels or globals, and the attention products built at `AG_M` 1024 in their own directories. All four published sizes emit a route; `attn`, `linear` or (with every role at q8) `ffn` at q8 splits exactly those roles' steps, and a width the GEMM cannot tile emits no route and leaves the sequential manifest; `linear_out` at q8 emits `gout_w` as `from: "pack"` -- two `std_perm` ops of `ssm_out_proj`, 2048 chunks each at in_dim 4096, `split` hi at dst 0 and lo right after -- with `out_split` and the out step on `gemm_n8192_k4096`, while the sequential consts keep their `q8_perm`. The split reads back every q8 value exactly (the re-quantisation of the same chunks does not), and NumPy (`pack.split_q8_q4_1`) and C++ (`pools::split_q4_1_chunks`) produce the same bytes (`tests/test_qwen35.py`, `pools_test.cpp`). The 35B's manifest is byte-identical to its emission before the dense tail existed, apart from the build key. The parser takes the qwen35 fixture's route and a split out projection, and refuses both tails, neither tail, a third FFN step, an FFN step naming an undefined buffer, an FFN weight past the plan, a packed weight that is not `std_perm`, and a split that is not hi / lo (`manifest_test.cpp`). `split` parses per step and `out_split` marks the out step split; a split step whose weight is not a mirrored hi / lo pack, whose ops do not lie end to end from dst 0 (so the lo halves start exactly where the hi halves end), on a `dense` route (whose GEMM dispatch adds no halves), or in a manifest_version 1 manifest, and a split weight read by a step without `split`, are refused (`manifest_test.cpp`). The recipe writes manifest_version 2 when a step is split and 1 otherwise, out_split included (`test_prefill_batch.py`, `tests/test_qwen35.py`).
 - The dense kind's recipe (`dense.py gemm_route`) emits one `gemm_block` per layer type present, sharing the five-step program, weight map and widths (`layout`/`geometry` don't vary by layer type) but each naming its own `attn_kernel` / `attn_args`: a family with one layer type gets the schema's defaults (`dxB` / `...,"ptab"`); Gemma 3's two get `dxB` / `ptab` for `dense` and a second kernel entry `dxB_local` / `ptab_local` -- the SAME `dx_attn/insts.bin` stream, patched with the family's sliding window -- for `dense_local`, plus `sandwich: true` and `act: "gelu_tanh"` on both (`manifest_test.cpp`'s qwen3 and gemma3 fixture blocks, `tests/test_gemma3.py`). A family combining sandwich norms with a non-gelu-tanh activation, or the reverse, gets no route (`tests/test_gemma3.py`) -- the host chain only implements the two pairings above. Nor does a family whose q/k/v carry a bias or whose position record is wider than one attention element (Qwen2, both): `dx_attn` has neither stream and refuses to build, so the manifest stays the sequential one (`tests/test_qwen2.py`). The parser refuses a dense route whose `attn_kernel` runs the same instruction stream as any sequential `program` step (`dx`, `dx_local`) -- `attnpos` alone does not make a kernel the attention-only dispatch, and the sequential stream would run the whole layer per token (`manifest_test.cpp`).
 - Layer-major is refused where it has no meaning: `layer_major_ok()` is false without a block
-  route and for any layer type whose kind is not `linear` or `full`, and
-  `layer_major_preferred()` is false when `OFLM_OPEN_LAYER_MAJOR=0`; `step_gemm_prompt()` throws
-  rather than silently running the wrong schedule, and throws for a prompt that would run past
-  the context capacity. The capability test deliberately ignores the operator variable, so that
-  an explicit force cannot make a set claim a schedule it has no kernels for; the override is
-  applied in the preference. Both are `open_qwen36::layer_major` -- a pure function, pinned
-  behaviourally by `src/test/layer_major_policy_test.cpp` over the force / routed-experts /
-  `block_loop_preferred` / capability matrix, without a device.
-- The override decides the route, not only the log line: with the shipped Qwen3.8-27B set,
-  `OFLM_OPEN_LAYER_MAJOR=1` runs `prefill-route layer-major` while unset and `=0` run
-  `prefill-route block`, and the printed `prefill schedule:` line matches the route taken in
-  all three states (`utilities/prefill-block/layer_major_override.py`, artefact
-  `runs/layer-major-override-*/result.json`). This is asserted because the two once disagreed:
-  `=1` set the boolean, the log said "forced", and the block loop ran.
+  route, with `OFLM_OPEN_LAYER_MAJOR=0`, and for any layer type whose kind is not `linear` or
+  `full`; `step_gemm_prompt()` throws rather than silently running the wrong schedule, and
+  throws for a prompt that would run past the context capacity.
 - The engine says out loud when the OpenMP wait policy could not be applied. vcomp reads
   `OMP_WAIT_POLICY` when it loads, so the static initialiser that sets it only works if vcomp
   is delay-loaded (`/DELAYLOAD:VCOMP140.DLL`); a build without that runs the host workers
@@ -4466,16 +9021,16 @@ a 0.35 s saving. Tried and not kept: the delta rule and the router as explicit F
 already emits, and they change the bits.
 
 **Result 2026-09-21 (the dispatch log re-taken with PASSIVE in force):** every
-per-kernel in-block figure recorded before the delay-load fix above — including
-the 1.4-1.6x "in-block penalty" — was measured with the workers spinning.
+per-kernel in-block figure recorded before the delay-load fix above â€” including
+the 1.4-1.6x "in-block penalty" â€” was measured with the workers spinning.
 Re-taken on the fixed binary, `OFLM_OPEN_DISPATCH_LOG=1 --gemm-block` on a
 2582-token prompt against `--bench 20` on a linear and a full-attention layer of
 the same binary, the penalty is **gone on the kernels that carry the run**:
 `mb_s256` 13.407 ms mean against a 12.447 solo minimum (**1.08x**, 400 calls,
 5.36 s of the 19.46 s prefill), `gemm_n12288_k2048` 7.351 against 6.357
 (**1.16x**), `gemm_n9216_k2048` 5.539 against 4.816 (1.15x). The old figure
-survives only on the three narrow GEMMs — `gemm_n2048_k4096` 3.200 against
-2.027 (1.58x), `gemm_n1024_k2048` 1.45x, `gemm_n2048_k512` 1.46x — which
+survives only on the three narrow GEMMs â€” `gemm_n2048_k4096` 3.200 against
+2.027 (1.58x), `gemm_n1024_k2048` 1.45x, `gemm_n2048_k512` 1.46x â€” which
 together are 2.06 s of the 5.09 s of GEMM dispatch. Summed over every dispatch,
 **1.88 s of the 19.46 s run sits above the bench floor, 9.7 %**, where the
 2026-09-20 reading put it near 6 s.
@@ -4490,7 +9045,7 @@ a switch into `ag` at +2.55 ms and staying inside `gemm` at +0.03, which
 accounts for the whole `ag_*` excess (356 ms) and ~308 ms of
 `gemm_n2048_k4096`'s 516: **~0.66 s, 3.4 % of the prefill, recoverable by
 hoisting the attention dispatches out of the per-block loop** (all eleven
-blocks' `q|k|v|gate`, then all the attention, then all the `o` GEMMs — two
+blocks' `q|k|v|gate`, then all the attention, then all the `o` GEMMs â€” two
 switches a layer instead of twenty-two). Causality needs no new mask, since
 `ag_s` is dispatched with the window length `(b + 1) * 256` and so reads
 exactly blocks 0..b whatever later KV rows are already written; the cost is
@@ -4500,7 +9055,7 @@ by the stage-major schedule (OPEN-PREFILL-BATCH, 2026-10-09 result below).
 Also from the re-taken log: dispatch logging itself costs ~1.2 s at this speed
 (19.46 and 20.37 s on two repeats against 18.27 best-of-three without it), so a
 logged run is no longer a timing run; and **host compute is now the larger half
-of the prefill** — 11.46 s of the 19.46 is dispatch and the other 8.0 s is CPU,
+of the prefill** â€” 11.46 s of the 19.46 is dispatch and the other 8.0 s is CPU,
 3.13 s of it DeltaNet, with nothing overlapping.
 
 **Result 2026-10-09 (stage-major schedule):** the layer-major order with
@@ -4536,8 +9091,8 @@ scratch and the `#1` twins.
 
 **Result 2026-09-21 (step 5, and the wait policy the SERVER cannot apply):**
 `oflm-test --llm` passes 5 of 5 on `qwen3.6-moe:35b-a3b` through this tree's
-`oflm serve` with `OFLM_QWEN36_ENGINE=open` and `OFLM_OPEN_GEMM_BLOCK=1` — both
-modes, both prompts, the context-retention check — on a server carrying the
+`oflm serve` with `OFLM_QWEN36_ENGINE=open` and `OFLM_OPEN_GEMM_BLOCK=1` â€” both
+modes, both prompts, the context-retention check â€” on a server carrying the
 layer-major schedule, which had never been exercised through the server path
 before. The load logs `Qwen3.6-MoE on the open kernels`,
 `block prefill route: T = 256` and `prefill schedule: layer-major`.
@@ -4552,7 +9107,7 @@ vcomp from the exe is necessary and not sufficient; the CLI has no such dependen
 which is why the same flag works there. Measured on the same binary and kernels,
 with the variable set in the environment before launch against not set, four
 rotating cycles per length, the server's own `prefill_speed_tps`: **2593 tokens
-17.43 s against 24.14, and 1.34-1.39x at every length from 182 up** — more than
+17.43 s against 24.14, and 1.34-1.39x at every length from 182 up** â€” more than
 the 20 % the CLI saw.
 
 **With PASSIVE the server matches the CLI to within 2 %** (662 tokens 4.79 s
@@ -4585,12 +9140,12 @@ cycles per length, best of four off each server's own `usage` timer. Prefill,
 open against closed: **1.94 s against 14.19 at 182 tokens (7.3x), 8.95 against
 18.85 at 1122 (2.1x), 20.96 against 24.15 at 2593 (1.15x)**. Decode, open against
 closed: **8.38 against 14.17 tok/s at 182 tokens of context, 7.87 against 14.83 at
-1122, 7.00 against 14.46 at 2593 — closed is 1.7-2.1x ahead and the gap widens
+1122, 7.00 against 14.46 at 2593 â€” closed is 1.7-2.1x ahead and the gap widens
 with context.** Decode has had no work since 2026-09-13.
 
 Fitted on this pair, closed prefill is **14.8 s + N / 279 tok/s** against the
 10.0 + N/280 of the earlier run the same day. **The marginal rate reproduces to
-within half a percent; the fixed term moved by half again** — and since the
+within half a percent; the fixed term moved by half again** â€” and since the
 crossover is set almost entirely by that fixed term it is not a stable number
 (3100 tokens against one reading, past 4800 against the other). The short-prompt
 ratios are the robust statistic; a crossover should be quoted as "past 3000
@@ -4660,7 +9215,7 @@ two additions the other six did not: a per-layer-type `attn_kernel` / `attn_args
 window layers get their own `dxB_local` sharing `dxB`'s stream, per the acceptance criterion
 above) and the `sandwich` / `act` fields for its sandwich norms and GeGLU-tanh, both unit-tested
 (`manifest_test.cpp`'s qwen3 and gemma3 fixture blocks, `tests/test_gemma3.py`, all 602 spec
-tests and the manifest/block_host/vit C++ tests passing). Details: `.claude/plans/closing-the-kernel-gap.md` §9.
+tests and the manifest/block_host/vit C++ tests passing). Details: `.claude/plans/closing-the-kernel-gap.md` Â§9.
 
 **Result 2026-09-18 (Gemma 3 on hardware, and the dx_attn hang it found):** the first
 `dxB` dispatch on Gemma3-4B timed out (ERT state 8), reproducibly, with or without the
@@ -4804,6 +9359,7 @@ compute.
 **Acceptance criteria (unit):**
 - The Granite emission carries `attn_fa` on `gemm_block` and on the `bfp16` variant: `hd` 64, `l_max` 4096, `q_head` 36864 (the record and Q hi / lo for 256 tokens), `qsplit`, streams `af256` .. `af4096` on context `af`; the builds pass `AF_L`, `AF_HEADS` 40, `AF_KV_HEADS` 8, `AF_KV_LD` 1024 (a KV row is every kv head's K then V), `AF_MAX_ROWS`, `AF_QSPLIT`; Qwen3-4B, Llama 3.1, Phi-4-mini, K2-Horizon and Gemma 3 carry none (`test_prefill_attn_fa.py`).
 - The parser: four windows of 256 rows parse with their kernels; a missing window, a head dim other than 64 and a `q_head` that is not the design's layout are refused (`manifest_test.cpp`).
+- Long windows: an export with `--max-ctx` past 4096 adds a stream every 4096 rows up to the capacity (`af8192` .. `af131072` at 131072, plus the capacity itself when it is not a multiple of 4096), builds them with `AF_MAX_ROWS` = the capacity, and gives the set its own build key; the 4096 default emits exactly the 16 streams above. The design refuses a window past `max_rows` and streams any window past 64 key chunks as 64-chunk slices (`test_prefill_attn_fa.py`).
 
 **Verification (manual):**
 1. The kernel: `designs/attn_fa/make_test.py --build <dir> --out <t> --L 512` (40 / 8 heads, a block at p0 256 against 512 cached rows, an attention-sink row), `run_kernel.exe <t>/run.cfg`, `compare.py <t>`: rel_fro <= 4e-3 against fp64, no NaN.
@@ -4861,6 +9417,45 @@ same box (2026-10-14, the overnight plan's table): 753 / 766 / 641 tok/s.
   both, or the full-ELF register-write reconfiguration of the `full-elf-context` skill, 0.3-0.7 ms a switch) is what
   removes it.
 
+**Long windows (2026-11-18, open-kernels).** Past 64 key chunks a pass's KV fills no longer fit the shim's BD pool
+(R-0001: under 4 queued BDs a channel). Each pass now queues Q, then the window as 64-chunk slices, K on one channel and
+V on the other, and waits for the oldest slice before it queues a third. Windows up to 4096 keep the stream above
+unchanged. The engine uses a tier only when the window fits the KV buffer, and a set may skip tiers: a block takes the
+smallest tier that covers its window. Measured on IBM's Q4_1 GGUF set (`g131072`, HX PRO 370, outside `--measure`):
+- *The kernel against fp64* (`make_test.py --max-rows 131072`): rel_fro 1.85e-3 to 2.05e-3 at L 4096 / 8192 / 16384 /
+  32768, 16.0 / 28.7 / 56.3 / 112.2 ms a dispatch, about 0.77 TFLOPS on the full rectangle. With one planted far key
+  that holds half the last row's weight (a needle test: `make_test` plus one aligned K row), the last row's relative
+  error is 3.8e-4 to 4.3e-4 at L 32768, 65536 and 131072, with the key at rows 3200 to 60000.
+- *The model, NPU against host attention, 16k tokens:* logits corr 0.99939 to 0.99985, the same top-1 at 4 steps.
+- *A 5217-token prompt:* the same tokens as the host attention, 17 s against 206 s.
+
+**Short windows take the host attention (2026-11-19, open-kernels).** A block whose window is 512 rows or fewer
+(`pos0 + N <= OFLM_OPEN_ATTN_FA_MIN`, default 512) runs the host attention: there the two context switches a layer
+cost more than the host's arithmetic. Measured on the default route (`g131072_v4`, one `--measure` unit, 3 runs a
+cell, NPU / host attention): 256 tokens 493-497 / 349-356 ms; 512 tokens 741-748 / 698-707 ms; 768 tokens 1021-1059 /
+1274-1319 ms; 1024 tokens 1333-1373 / 2028-2618 ms. With the threshold: 256 tokens 346-356 ms, 512 tokens 692-724 ms,
+768 and 1024 unchanged.
+
+**Single Q, the softmax exponential and its unroll (2026-11-19, open-kernels).** `AF_QSPLIT=0` at export (or a family
+in `recipes/dense.py AF_QHI_FAMILIES`, none today) makes Q one bf16, not a hi / lo pair: `qsplit` false, `q_head`
+20480, and no prep stream, which writes hi / lo. It is not Granite's default: with it the 64k needle at 10 % depth
+lost its answer ('73' -1.39 against 'The' -1.12; with hi / lo Q on the same set -0.80, correct). The softmax's
+exponential is `exp2c` (`AF_EXPV=1`): x + 1.5 * 2^23 rounds in fp32 without float-to-int conversions, which rewrite
+the saturation mode registers each time, and the polynomial's linear term is one bf16 product. Its loop takes 2 keys
+an iteration (`AF_SMU`, was 4: the 4-key body spilled 240 vector loads to the stack in 1030 bundles).
+- *Where a dispatch goes* (`AF_ABL` builds at L 8192, `make_test.py` inputs, `dibs run --measure` CLEAN): 19.9 ms in
+  all; without QK 10.5, without the softmax 13.2, without PV 16.7. QK (hi / lo Q) is 47 %, the softmax 34 %, PV 17 %.
+- *Single Q:* 15.4 ms against 19.9 at L 8192 (1.30x); rel_fro 2.83e-3 against fp64 (hi / lo Q 1.24e-3), min row cosine
+  0.999935. The 4-key unroll at 2 keys: 19.1 ms. The model cost, CPU emulation (OPEN-PREFILL-BFP16-QKV's method): KL
+  against fp32 0.00010 -> 0.00016 with bf16 KV, 0.00097 -> 0.00122 on the default route, but the long needle above.
+- *exp2c* (single Q, 2 keys): 11.9 ms against 14.6 (1.22x), rel_fro 2.88e-3 against 2.83e-3; at 1 key 12.96, at 4
+  keys 12.32.
+- *Prefill with single Q* (the q4-qkv route, one `--measure` unit, CLEAN, control pp512 974 / 968 ms): 512: 541 tok/s;
+  2048: 640 (was 609); 8192: 425 (363); 32768: 175 (136). The default keeps hi / lo Q: OPEN-FAMILY-GRANITE's
+  production bar has its timings.
+- *hi / lo Q with exp2c* (the default): 16.5 ms at L 8192, 65.1 ms at 32768, 129.6 ms at 65536 (rel_fro 1.27e-3 /
+  1.31e-3 against fp64); single Q 46.8 / 93.3 ms at 32768 / 65536.
+
 ### OPEN-PREFILL-GLUE-PREP: RoPE, Q packing and the cache write of the bfp16 prefill run on the NPU, in the attention context
 **Applies to:** openflowlm-next (`open_kernels/designs/attn_fa/{attn_fa.py,attn_fa.cc,make_prep_test.py}`, `open_kernels/recipes/{dense,manifest}.py`, `src/open_qwen36/{manifest,core}.cpp`)
 **Verification:** manual (needs the NPU and the Granite-4.2-3B-NPU2 container); the recipe emission and the manifest schema are unit-tested (`tests/test_prefill_attn_fa.py`, `manifest_test.cpp`)
@@ -4892,7 +9487,7 @@ attention output is read back (`core.cpp`, the `launch` lambda of the NPU-attent
 
 **Acceptance criteria (unit):**
 - The Granite emission carries `attn_fa.prep = {kernel: afp, n_pad: 4096}` on `gemm_block` and the `bfp16` variant, stream `afp` on context `af`, build env `AF_MODE=prep`, `AF_QKV_NPAD=4096`, manifest version 6 (`test_prefill_attn_fa.py`).
-- The parser reads the prep stream; a version 6 manifest, an unknown stream and an `n_pad` that is not a whole number of 1024 columns are refused (`manifest_test.cpp`).
+- The parser reads the prep stream; a version 5 manifest, an unknown stream and an `n_pad` that is not a whole number of 1024 columns are refused (`manifest_test.cpp`).
 
 **Verification (manual):**
 1. The kernel: `designs/attn_fa/make_prep_test.py make --build <afp build> --out <t> --p0 256`, `run_kernel.exe <t>/run.cfg`
@@ -5014,7 +9609,11 @@ registered, only its weights are packed, and the globals only the other route
 names are not allocated. Changing it means reloading the model. On a set with
 one route, `lean` logs `this kernel set has one prefill route; lean changes
 nothing` and runs that route. The route line reads `block prefill route: T = 256
-(fast)` or `(lean)` on a set that carries both.
+(fast)` or `(lean)` on a set that carries both. In Phlegm's runtime patch and in `phlegm bench`
+and `phlegm run`, `accurate` is another name for `lean` (2026-10-30): the engine maps it to
+`lean` before choosing, and reports record `lean`. `oflm`'s own flag parser is outside the
+patched files and still takes `fast|lean|bfp16`. On the Gemma 4 set, `--prefill-mode accurate`
+gave `lean`'s 58 short-prompt dumps byte for byte.
 
 **Acceptance criteria (unit):**
 - `Manifest::select_prefill_route("lean")` gives every layer type the variant's programs, keeps the globals the variant names and drops those only `gemm_block` named; `select_prefill_route("")` keeps `gemm_block` and drops the variant and the globals only it named; on a set without the variant it returns false and changes nothing (`manifest_test.cpp`).
@@ -5048,12 +9647,19 @@ instead of `gemm_q4_prefill`: bfp16ebs8 x bfp16ebs8 -> fp32, eight K values shar
 instruction against the bf16 route's 256, one xclbin for every shape. The weights are the container's q4_1, dequantised and
 encoded to bfp16 at load by the `bfp16_gemm` pack op (rows padded to a multiple of 1024 with zero blocks); the activations are
 encoded per GEMM on the host and the c-tiled fp32 result is untiled to token rows. Nothing in the container or q4nx-build
-changes. The route is the `bfp16` entry of `gemm_block_variants` (manifest_version 5) and is chosen with
+changes. The route is the `bfp16` entry of `gemm_block_variants` (manifest_version 4) and is chosen with
 `OFLM_OPEN_PREFILL_MODE=bfp16` / `open_qwen36_cli --prefill-mode bfp16`. **bf16 stays the default.** It runs layer-major only
 and refuses to load otherwise (its attention is OPEN-PREFILL-ATTN-FA's where the set carries `attn_fa`, the host's
 without); `oflm run|serve|bench --prefill-mode bfp16` selects it (the NPU glue of OPEN-PREFILL-GLUE-PREP comes with it).
 **The default route is the single constant `kDefaultPrefillRoute` in `core.cpp`** (`"fast"`; set it to `"bfp16"` to flip
 the default for Granite, nothing else needs to change).
+
+Gemma 4 12B (OPEN-FAMILY-GEMMA4, 2026-10-30) is the exception in Phlegm. Its recipe carries the bfp16 route as the GGUF
+view's `gemm_block`, so `fast` (the default) runs it, and the q4 route as `lean`. That route is on the dense chain
+(`step_gemm_block_layer`, or its step-major `dense_layer_staged`), not the MoE kinds' `gemm_phase`. Its weights come from
+the GGUF's own blocks, and its FFN keeps the five steps because the `glu` epilogue computes SiLU, not Gemma's GELU-tanh.
+On this route alone the GELU-tanh act runs in fp32 on the host's vector unit (`gelu_bfp16_a`, `OFLM_OPEN_GELU32=0` keeps
+the fp64 act); the q4 route keeps fp64.
 
 Why bfp16 and not int8 (the question this requirement answers): the q4_1 weight carries a scale and a min per (row, 32 k), so an
 int8 product needs an int32 rescale every 32 k or a second, per-row weight quantisation; bfp16 has the per-8-k exponent in
@@ -5114,6 +9720,63 @@ from the user's own work, so the timings are not quiet-box numbers.
 - bfp16 prefill followed by Uno decode (`uno_bench.py --gemm-block --prefill-mode bfp16`, six prompts x 128): all six identical to plain decode, 3.05 tokens a cycle, 1.08x (CLEAN, OPEN-FAMILY-GRANITE-UNO has the table and the 1024 / 2048 results).
 - The merge of `perf/granite-prefill-int8` into `perf/granite-uno-core-compute` had no textual conflict (`dense.py`, `core.cpp`, `spec.md` all merged cleanly: the two routes' hunks are in different functions). One exporter run builds the union, the four bfp16 xclbins beside `dxl` / `dxl_lora` / `lmhl`, and the `manifest_test`, `pools_test`, `block_host_test` and `gguf_pack_test` binaries pass on it.
 
+### OPEN-PREFILL-BFP16-QKV: Granite's default prefill is the bfp16 route with a precise qkv
+**Applies to:** open-kernels (`open_kernels/recipes/dense.py` `bfp16_default`, `bfp16_qkv_mode`, `bfp16_route(qkv=)`,
+`programs`; `recipes/pack.py` `bfp16_split3`; `src/open_qwen36/{manifest,pools,block_host,core}.cpp`, `bfp16.hpp`)
+**Verification:** test (`tests/test_prefill_bfp16.py::test_granite_default_prefill_is_bfp16_with_a_three_term_qkv`,
+`::test_split3_weight_is_hi_hi_lo_and_sums_to_the_weight`; `manifest_test.cpp`, `pools_test.cpp`,
+`block_host_test.cpp`); the model gates are manual, below
+
+For a family in `BFP16_DEFAULT_FAMILIES` (Granite), the manifest's `gemm_block` (prefill mode `fast`, the default) shall
+be the bfp16 route of OPEN-PREFILL-BFP16 and -FFN with a qkv step that keeps K and Q at about bf16 precision. The
+default (`DENSE_BFP16_QKV=split3`) is one `gemm_bfp16` GEMM over 3 K: the weight packs each row as [hi | hi | lo]
+(pack op `ksplit: 3`; hi the row's bfp16 encoding, lo the encoding of the row minus hi's value) and the engine packs
+x as [hi | lo | hi] (step `a: split3`, `host::bfp16_pack_a_split3`), so the product is hi.hi + lo.hi + hi.lo. The
+kernel does not change, and qkv stays in the bfp16 GEMMs' context. `DENSE_BFP16_QKV=q4` runs qkv on the q4 route's
+GEMM instead (its weight read from the decode pool; one more context switch a layer). The q4 route stays as variant
+`lean` (`--prefill-mode lean` / `accurate`) and the all-bfp16 route as `bfp16`. `DENSE_BFP16_DEFAULT=0` at export
+keeps the q4 route as `fast`. An engine that predates `a: split3` refuses the step by name; the engine refuses a
+split3 step on any route other than layer-major, a split3 step past qkv, and a ksplit other than 1 or 3.
+
+Why qkv stays on q4: a CPU emulation of the whole model on IBM's Q4_1 weights (`scratchpad/emu`, 512 tokens of
+`spec.md`, 64 positions scored against fp32 arithmetic) put most of the bfp16 route's error in that one GEMM. Its K
+feeds every score at every distance, and it is 10 % of the GEMM work.
+
+| GEMM numerics, KL against fp32 on the q4 weights | KL mean |
+|---|---|
+| q4 route (bf16 activations and weights, bf16 KV) | 0.00017 |
+| bf16 KV alone | 0.00010 |
+| bfp16 on qkv only / o only / gate\|up only / down only | 0.0022 / 0.0003 / 0.0007 / 0.0006 |
+| all bfp16 | 0.0026 |
+| qkv bf16 (the q4 GEMM), the rest bfp16 | 0.00097 |
+| qkv split3, the rest bfp16 (K error 0.90 %, as the q4 GEMM's 0.91 %) | 0.0012 |
+| qkv with hi / lo W only, or hi / lo A only | 0.0019 / 0.0020 |
+
+Against IBM's own bf16 weights (`ibm-granite/granite-4.2-3b` revision `4e9c275`) every route sits at the q4 file's own
+loss: KL 0.162 for exact arithmetic on the q4 weights, 0.164 for the q4 route, 0.158 for all bfp16 and 0.159 for this
+route. The Q4_1 tensors differ from the bf16 ones by 8 % (relative Frobenius, layers 0 / 20 / 39).
+
+**Acceptance criteria (manual):**
+- The long-context needle of OPEN-FAMILY-GRANITE's production bar at 64k, 10 % depth answers correctly; the all-bfp16
+  route does not.
+- Prefill faster than the q4 route at 512 to 32768 tokens, `dibs run --measure` CLEAN with a control.
+
+**Result 2026-11-19 (HX PRO 370, IBM's Q4_1 GGUF, `g131072`):**
+- Needle, 64k at 10 %: this route '73' -1.18 (answer correct, 'The' -1.28); the q4 route -0.80; all bfp16 -1.87
+  (wrong); llama.cpp Vulkan -0.24.
+- Prefill, tok/s (one `--measure` unit, CLEAN, control pp512 945 / 943 ms): 512: 536 (q4 route 235); 2048: 609 (258);
+  8192: 363 (q4 route 194, an earlier unit); 32768: 136 (103). llama.cpp Vulkan: 747 / 680 / 457 / 157.
+- At 2048 the prompt is 3357 ms: `attn_fa` 1240, the qkv GEMM 569 (with its context switch, one a layer more than the
+  all-bfp16 route), gate|up 454, o 118, down 42, the host 1065 (tail 510, GEMM tile 210, Q pack 114, RoPE and cache
+  write 58).
+
+**Result 2026-11-19, split3 (the default since):** the qkv GEMM (`gemm_bfp16_n4096_k7680`) at 512 tokens is 80
+dispatches, 269 ms (`OFLM_OPEN_DISPATCH_LOG`), against the q4 GEMM's 304; at 2048 its waits fall from 545 to 24 ms
+behind the host's pack. The three-term pack first cost 289 ms at 2048; decoding blocks by a power-of-two multiply
+instead of `std::ldexp` took GEMM tile 450 -> 265 ms (logits unchanged to the bit). With hi / lo Q and exp2c in
+`attn_fa` (set `g131072_v4`) the six needle prompts keep the q4 route's margins (64k, 10 %: -0.80). Timings:
+OPEN-FAMILY-GRANITE's production bar.
+
 ### OPEN-PREFILL-BFP16-FFN: the bfp16 route's FFN stays on the NPU from gate|up to down
 **Applies to:** openflowlm-next (`open_kernels/designs/gemm_bfp16/{gemm_bfp16.py,mm_bfp_acc.cc,pack.py,make_test.py}`, `open_kernels/recipes/{dense,pack,manifest}.py`, `src/open_qwen36/{bfp16.hpp,block_host.hpp,pools,manifest,core,cli}.cpp`)
 **Verification:** manual (needs the NPU: the harness chain and the model's gates below); the packer twins, the row and slot laws, the recipe emission and the manifest schema are unit-tested (`tests/test_prefill_bfp16.py`, `pools_test.cpp`, `manifest_test.cpp`)
@@ -5134,8 +9797,8 @@ context. The host never holds gate, up or h: no untile, no SiLU, no encode of do
 o and down outputs are read c-tiled in place by the stage after them (`bfp16_c_row`), not untiled into a copy first; o's
 residual and post norm are one pass, and down's residual and the next layer's input norm one pass (`OFLM_OPEN_FUSED_NORM=0`
 splits them, bit-identical). `Core::glu_phase` runs gate|up(b) and down(b) back to back, packing b + 1 under gate|up(b) and
-running b - 1's residual under down(b). A family whose activation is not SiLU keeps the five-step route. Manifest version 6
-(`epi: glu`, `a: h`, the `glu` pack halves); an engine that reads 5 refuses the set.
+running b - 1's residual under down(b). A family whose activation is not SiLU keeps the five-step route. Manifest version 5
+(`epi: glu`, `a: h`, the `glu` pack halves); an engine that reads 4 refuses the set.
 
 **Acceptance criteria:**
 - Harness (`make_test.py make-glu` / `compare-glu`, 256 x 2560 x 16384 then 256 x 8192 x 3072 in one context): H's bytes equal
@@ -5217,6 +9880,7 @@ lets one session's tracks hold the NPU together, and this track's own untimed pr
   set just under the five-step route's own worst values (OPEN-PREFILL-BFP16, 2026-10-13/14), so any change to the arithmetic
   moves some near-tie across them; with and without the hold a different prompt missed. Restating them statistically is open,
   and the route stays opt-in.
+
 ### OPEN-PREFILL-GEMM8: the dense block route's projections on 8-bit GEMMs
 **Applies to:** openflowlm-next (`open_kernels/recipes/{dense,pack,manifest}.py`, `open_kernels/designs/dit_gemm/`, `src/open_qwen36/{pools,manifest,core}.cpp`)
 **Test category:** test (the pack op, the recipe emission and the manifest schema: `tests/test_prefill_gemm8.py`, `src/open_qwen36/pools_test.cpp`, `src/open_qwen36/manifest_test.cpp`) + manual (accuracy and speed on the NPU, below)
@@ -5225,10 +9889,8 @@ The dense route's five projection GEMMs multiply bf16 by bf16, which on this NPU
 the vector unit rather than the matrix unit. `dit_gemm` (`designs/dit_gemm`, built for the
 FLUX image route) feeds the matrix unit bf16 activations against bfp16ebs8 weights (an 8-bit
 mantissa sharing one exponent per 8 values). A dense set whose five shapes fit it (K a
-multiple of 512, N of 1024) and whose attention runs as q/k-normalized NPU products
-(`attn_block.prep: "qknorm_rope"`, OPEN-PREFILL-ATTN) carries a second route on it.
-K2's `rope` products retain their existing q4 route; adding those products does not
-establish GEMM8 correctness or performance for that family:
+multiple of 512, N of 1024) and whose attention runs as NPU products (`attn_block.prep`,
+OPEN-PREFILL-ATTN) carries a second route on it:
 
 - `gemm_block` with `gemm: "dit"` at t = 1024: the same five steps (qkv3, o, gate, up, down),
   each a `dit_gemm` stream `dit_n<N>_k<K>` built at M = 1024, all on one `dit` context
@@ -5243,7 +9905,7 @@ establish GEMM8 correctness or performance for that family:
   64 x 128 tile order). Tiles are output-column major, so a fused weight is its tensors' ops
   end to end. The copy is made at load, only when the route is chosen; it takes the place of
   the q4 route's per-layer weight buffers, while the q4_1 pools the decode path reads stay.
-- A `bfp16_dit` op needs manifest_version 4. The route needs `attn_block.prep` and t a
+- A `bfp16_dit` op needs manifest_version 7 in Phlegm (4 upstream in PR #193; locally 4/5/6 already name the BFP16/GLU/PREP contracts). The route needs `attn_block.prep` and t a
   multiple of 256, and every step's weight packed by `bfp16_dit`; the parser refuses it
   otherwise. It also refuses a `bfp16_dit` weight on any other route (a q4 dense route, a
   linear or full route): their GEMMs would read the 9-bit layout as q4 or bf16. Its block is wider than the dxB scratch and the host attention's, so
@@ -5257,7 +9919,7 @@ establish GEMM8 correctness or performance for that family:
   9.8 GiB under `lean` (the result below); a machine short of that runs `--prefill-mode lean`.
 
 **Acceptance criteria (unit):**
-- Qwen3-8B's emission (`test_prefill_gemm8.py`): `gemm_block` is `gemm: "dit"` at t 1024 with steps `dit_n6144_k4096`, `dit_n4096_k4096`, `dit_n12288_k4096` twice, `dit_n4096_k12288`, args (`g8<w>`, `g8_a`, `g8_c`); the qkv weight is three `bfp16_dit` ops (q_proj at 0, k_proj at 4096 x 4096 x 9 / 8, v_proj at 5120 x 4096 x 9 / 8); every `dit_*` kernel is on context `dit`, built with `DG_M` 1024 and an empty layout; `g8_a` and `g8_c` are 1024 x 12288 x 2 bytes; the `lean` variant is the q4_1 route at t 256 with the same `attn_block`; manifest_version 4. Qwen3-4B (o_proj 2560 wide), Llama 3.1 (no products prep) and K2 (rope-only products) carry no `dit` route, no `dit` kernels and a version below 4.
+- Qwen3-8B's emission (`test_prefill_gemm8.py`): `gemm_block` is `gemm: "dit"` at t 1024 with steps `dit_n6144_k4096`, `dit_n4096_k4096`, `dit_n12288_k4096` twice, `dit_n4096_k12288`, args (`g8<w>`, `g8_a`, `g8_c`); the qkv weight is three `bfp16_dit` ops (q_proj at 0, k_proj at 4096 x 4096 x 9 / 8, v_proj at 5120 x 4096 x 9 / 8); every `dit_*` kernel is on context `dit`, built with `DG_M` 1024 and an empty layout; `g8_a` and `g8_c` are 1024 x 12288 x 2 bytes; the `lean` variant is the q4_1 route at t 256 with the same `attn_block`; manifest_version 7 in the combined Phlegm tree. Qwen3-4B (o_proj 2560 wide), Llama 3.1 and K2 (no products prep) carry no `dit` route, no `dit` kernels and a version below 4.
 - The pack op (`pools_test.cpp`, `test_prefill_gemm8.py`): 24 shared chunks at q4_1 as a [128, 1536] projection pack to fnv1a `0xf9c5bb308b534125` in both languages, and every value decodes within one mantissa step of its q4_1 reading at W^T's place; three ops at their dst offsets write exactly `pack_b` of the concatenated projection.
 - The parser (`manifest_test.cpp`): a `dit` route at t 1024 beside a q4 `lean` at 256 parses, and each mode keeps its own route and globals; a `dit` route without the products' prep, or with a step reading the q4 pool, is refused; a q4 variant at another t than a q4 route is still refused; a `bfp16_dit` weight in a version 3 manifest is refused, and on a q4 dense route or a linear route in any version.
 
@@ -5286,15 +9948,6 @@ weight buffers, so the difference is 3.5 GiB, not the copy's 7.8. Load about 6 s
 PASS 5 of 5 under each mode; the route line reads `T = 1024 (fast)` or `T = 256 (lean)`, and
 the follow-up turns (up to 1461 tokens) took the route. Plan:
 `plans/archive/prefill-gemm8.md`.
-
-**Integration check 2026-10-27 (PR #193 with main `24bd049`).** The merge retains
-K2's high/low query scores and row batching while keeping its projections on q4.
-Focused recipe/packing tests: 106 passed, one hardware-only test skipped. The
-manifest, GGUF packing, pool packing and debug block-host tests pass, and the
-merged core compiles against the XRT headers. With GCC 16.2.1 at `-O3`, the
-unchanged main-branch block-host test has two DeltaNet scalar bit-comparison
-failures (nch 105 / lanes 19 and nch 63 / lanes 32); its attention checks pass,
-and all cases pass at `-O0`. No new NPU quality or performance result is claimed.
 
 ### OPEN-MOE-BATCH: the token-batched expert kernel
 **Applies to:** openflowlm-next (`open_kernels/designs/moe_batch/`, `open_kernels/recipes/qwen36moe.py`, `src/open_qwen36/{manifest,core}.cpp`)
@@ -5487,9 +10140,65 @@ against 4.7e-04) and is recorded in `.claude/plans/moe-stream-rate.md` in case
 the register pressure is ever solved. 14.21 ms still stands against an 11.55 ms
 DMA floor; the remaining ~2.3 ms is the scale application.
 
+**Result 2026-11-08 (rounding mode).** The core set its rounding mode only in `mb_silu`, so on the first dispatch after
+a context change (every layer's MoE pass, in the layer-major block route) each core's first gate and up bands rounded
+their dequantised weights to bf16 in the core's reset mode, not conv_even (OPEN-FAMILY-XING found it in `xmb`; mbl and
+mb4 had it too). `mb_zero_ug.cc` now sets conv_even first. The core ELFs differ by that one `mov crrnd, #0xc`, in a
+slot that held a `nopm` (program 12752 / 16384), and the six insts.bin are unchanged. Harness (16 slots), one dispatch
+after the context load: y rel_fro 4.28e-3, h 4.80e-3 before; 4.74e-4 / 3.01e-3 after, which is the later dispatches'
+result bit for bit (unchanged). A token's logits no longer depend on the rest of the prompt's routing: the 491-token
+prompt against itself plus its 32 greedy tokens differed at 473 / 490 / 487 of 491 positions before (KAT Q4pure / Nex Q4K /
+Clover, up to 2.1 / 11.9 / 16.3 in a logit) and is bit-identical after. The eight 35B-A3B folders were re-gated on one
+CLI (`--gemm-block`), before / after paired, and every before run reproduced its folder's recorded figures. Long prompt
+against llama.cpp CPU on the same file, argmax and median partial KL, before -> after: KAT Q4pure 461 -> 463, 2.10e-3 ->
+1.70e-3 (max 1.02 -> .29); KAT Q4K 452 -> 454, 5.0e-3 -> 3.3e-3; KAT bartowski 430 -> 429, 1.86e-2 -> 1.88e-2; Nex Q4pure
+451 -> 453, 5.7e-3 -> 4.9e-3 (max 2.38 -> 1.15); Nex Q4K 439 -> 438, 7.3e-3 -> 6.9e-3 (max 2.84 -> .68); Ornith Q4pure 413
+-> 418, 1.32e-3 -> 1.37e-3; Ornith Q4K 403 -> 408, 1.23e-2 -> 1.29e-2; Clover 464 -> 460, 4.9e-3 -> 4.2e-3 (max 1.12 ->
+.41). Against llama.cpp Vulkan the argmax counts went 454 -> 460 (KAT Q4K), 459 -> 454 (Nex Q4pure), 443 -> 446 (Nex Q4K),
+408 -> 411 (Ornith Q4pure), 420 -> 430 (Ornith Q4K) and 466 -> 464 (Clover). The moves are mixed in sign and small
+against llama.cpp's own CPU-vs-Vulkan gap on these files (450 / 491 Nex Q4pure, 411 Ornith Q4pure, 407 Ornith Q4K). Greedy changes: Clover short 6 / 64 -> 64 / 64 (block now equals sequential); Ornith Q4pure
+long 25 / 48 -> 48 / 48. Two short-prompt decodes departed from their old reference at near ties: Nex Q4pure at token 22
+(llama.cpp CPU -1.03 / -1.14, after -1.049 / -1.051; after now matches llama.cpp Vulkan 64 / 64 where it had matched CPU),
+and Nex Q4K at token 43 (no longer BF16's 64 / 64 but 42; the NPU went from -0.48 / -0.96 to -0.72 / -0.67, llama.cpp Q4_K
+on that path gives -0.49 / -0.95). Ornith Q4K long greedy 8 -> 3 / 48 against llama.cpp CPU. The other greedy runs are
+unchanged. Every folder's `open_kernels/` is the rebuilt set; the old set is kept as `open_kernels.prefix-rnd`.
+
+**OPEN-MOE-DQBUF (2026-11-26).** At 8 tokens a visit the expert kernel sits near its weight stream (32 slots: 1.62 ms
+against 1.37 with the core work compiled out), and a 16-token visit halves the stream per token but was core-bound:
+the dequantisation ran once per 8-token sub-tile (32 slots at 16 tokens: 3.13 ms; 2.22 without the dequant; stream
+1.53). `MB_DQBUF` dequantises each k-tile of a 16-row group once into a 1 KB L1 buffer and runs every sub-tile's
+eight macs on it, one accumulator live at a time: 2.34 ms for 32 slots of 16 tokens, 4.6 us a token against 6.3 at 8
+tokens, the same products in the same order (rel_fro against the fp64 reference identical, 3.022e-3). aie2p's native
+`mmul<4, 8, 8>` was slower in both shapes (1.79 against 1.62 ms at 8 tokens; 2.57 against 2.37 with the buffer), and
+the fully unrolled mac loop overflows program memory. The recipe takes 16 tokens a visit and the buffer for measured
+geometries (`MB16_MEASURED`, the Unsloth Qwen3.6-35B-A3B q8 spec); `QWEN36MOE_MB_NT` overrides. Model (Strix Halo,
+two alternating rounds): 1,032 prefill-logit files of a 1,024-token prompt byte-identical; 4,096-token prefill
+14.5 / 14.5 -> 12.6 / 12.5 s, 8,192 28.8 / 29.1 -> 24.7 / 24.6 s (1.16-1.17x); needles PASS.
+
+**OPEN-MOE-PIPE (2026-11-26).** The passes of a layer's MoE are pipelined: two x / y buffer pairs (the manifest's
+globals and a `#2` twin), and while the NPU runs pass i the host scatters pass i - 1's y into the token rows and
+gathers pass i + 1's x. One dispatch is outstanding at a time (the GEMM phase's rule) and every token's row still
+takes its passes' contributions in pass order, so the logits do not change: Qwen3.6-35B-A3B, 1,024-token prompt,
+last-position logits byte-identical with `OFLM_OPEN_MOE_PIPE=0` and 1, same greedy tokens. 4,096-token block
+prefill on the Strix Halo box (busy, load average about 35, two alternating rounds): 43.98 / 39.78 s serial,
+33.99 / 33.48 s piped (1.19-1.29x).
+
+**OPEN-DN-FUSED (2026-11-26).** The block prefill's host delta rule reads and writes a head's S once a token:
+token t + 1's S^T k pass is folded into token t's update pass, every element taking the same operations in the same
+order without contraction, so og and S are bit-identical to the two-pass loop (`dn_bench`, 256 tokens, 32 heads);
+AVX-512 where the CPU has it. The DeltaNet conv's SiLU runs on 16 lanes with a polynomial exp (about 1 ulp from
+`expf`; og relative difference 3e-7). `OFLM_OPEN_DN_UNFUSED=1` keeps both old loops. The CLI's CMake build now
+compiles `block_host.cpp` with `-ffp-contract=off`, as phlegm's bridge build does, so the two compute the same bits.
+Single thread, min of 25 blocks: conv phase 11.1-14.6 -> 4.9-6.5 ms, rule 27.4-34.0 -> 19.9-25.3 ms. In the model
+(Strix Halo, 4,096-token block prefill, alternating): DeltaNet host 1.05 / 1.21 -> 0.86 / 0.77 ms a token, prefill
+24.4 / 26.4 -> 23.8 / 23.0 s. KL gate (8 x 512 against llama.cpp CPU): mean 0.0278, median 0.0085, same top 93.0 %
+(0.0275 / 0.0080 / 93.4 % before). Against llama.cpp Vulkan on the same text (`build-vk`, Mesa RADV, the Strix
+Halo iGPU): mean 0.0241, median 0.0066, same top 93.4 %, PPL 6.254 against 6.239; llama.cpp's own CPU against
+Vulkan there: mean 0.0269, median 0.0077, same top 92.9 %. The NPU sits inside the backends' spread.
+
 ### OPEN-PREFILL-ATTN: the block attention's products on the NPU
 **Applies to:** openflowlm-next (`open_kernels/designs/attn_block/`, `open_kernels/recipes/{qwen36moe,dense}.py`, `src/open_qwen36/{manifest,block_host,core}.cpp`, `utilities/dense-decode-probe/attn_route_check.py`)
-**Test category:** manual (needs the NPU; the harness measurement and the full-model check are the artifact, `tests/test_prefill_attn.py` documents the procedure); the recipe emission and the manifest schema are unit-tested in `tests/test_prefill_attn.py` and `src/open_qwen36/manifest_test.cpp`, the dense host half in `src/open_qwen36/block_host_test.cpp`
+**Test category:** manual (needs the NPU; the harness measurement and the full-model check are the artifact, `tests/test_prefill_attn.py` documents the procedure); the recipe emission and the manifest schema are unit-tested in `tests/test_prefill_attn.py` and `src/open_qwen36/manifest_test.cpp`
 
 The block route's full-attention layers run their attention as two bf16 GEMM
 dispatches per kv head instead of on the host: the scores `Q K^T` (the kv
@@ -5524,39 +10233,42 @@ neither gets no `attn_block` and builds no `ag_*` kernels. A dense
 keeps its `dxB` dispatches; a `prep` the engine does not know is refused. At head dim 128 the
 scores are built 8 columns wide and the values 4, on contexts `ag_s` and `ag_pv`.
 
-A dense block wider than the products' rows (`m` / the group size, 256 tokens;
-the 8-bit route's 1024, OPEN-PREFILL-GEMM8) writes the whole block's K / V rows
-first, then runs the products in sub-blocks against the cache up to each
-sub-block's last token; sub-blocks past the block's real tokens are skipped.
-
 At `rope` the scores take Q as a bf16 hi / lo pair: a second scores dispatch per
 kv head over the same K^T, summed on the host. Without the norm the scores are
 unbounded, and one bf16 rounding of Q puts the products further from the
 sequential route than the `dxB` route is. The decode kernel avoids the same
-error by splitting q (`attn.h`, `attn_q_impl`). P stays a single bf16.
+error by splitting q (`attn.h`, `attn_q_impl`). K2 keeps P as a single bf16.
+Llama's issue212 route also splits P into bf16 high and low parts and runs both
+value products, including the rescale between softmax windows. This needs the
+companion C++ change in open_kernels/upstream-patches/issue212-runtime.patch;
+an older single-P reader is not the validated runtime for the recovered Llama sets.
+
+Dense attention build directories include both the row count M and head width.
+Llama 1B and Qwen3 4B both have M=1024 but different 64/128-wide heads, so a
+directory keyed only by M can overwrite a different image. The AG16 experiment
+keeps 64-wide heads on the regular route because its 16-by-8 output tile cannot
+represent N=64.
+
+A block wider than the products group (256 tokens; GEMM8 uses 1024) writes all K/V rows, then runs attention in 256-token sub-blocks through each sub-block's last token. Sub-blocks past the real tokens are skipped.
 
 **Acceptance criteria (unit):**
 - The 35B emission: the full-attention type carries `attn_block` = `m` 2048, `hd` 256, `l_max` 4096, args `ag_a, ag_b, ag_c`, streams `ag_s<L>` / `ag_pv<L>` for L = 256 .. 4096 by 256 on context `ag`; the builds pass `AG_M`, `AG_K`, `AG_N` (K = hd, N = L for the scores; K = L, N = hd for the values); the globals are sized for the widest window; the linear type carries none (`test_prefill_attn.py`).
 - The parser (`manifest_test.cpp`): `m`, `hd` and `l_max` positive multiples of 256, three args that are declared globals, every window a positive multiple of 256 within `l_max`, `kernels_s` reaching `l_max`, and `kernels_s` / `kernels_pv` covering the same windows; the fixture parses to 16 windows of each on the full type only.
-- The dense emission (`test_prefill_attn.py`): Qwen3-4B's dense type carries `attn_block` with `m` 1024 (4 query heads per kv head x 256), `hd` 128, `l_max` 4096 and `prep` `qknorm_rope`; K2-Horizon 7B and 3.7B carry `m` 1024, `hd` 128 and `prep` `rope`; Llama 3.1 (no q / k norm, not yet measured), HunYuan (the norm after the rotation), Phi-4-mini and Granite (not yet measured) carry no `attn_block` and build no `ag_*` kernels.
-- Under `AG16=1` (`test_prefill_attn.py`): K2-Horizon 7B and 3.7B carry no `attn_block` and build no `ag*` kernels -- that set's 16-row B tile is not one the engine packs (`block_host.cpp` tiles by (64, 32), and the parser reads no `n_tile`).
-- The host half (`block_host_test.cpp`, against `replica_block.py`'s `attention_prep`): at both `prep`s (null qn / kn for `rope`), Q roped and scaled to 1e-4, the block's KV rows within a bf16 ulp, Q's rows past `t_real` zero and the cache rows outside the block untouched, on a block that starts past row 0, holds fewer real tokens than T and rotates part of the head.
+- The dense emission (test_prefill_attn.py): Qwen3-4B carries m=1024, hd=128 and prep=qknorm_rope; K2-Horizon 7B/3.7B carry m=1024, hd=128 and prep=rope. Full-rotary Llama 3.1 8B, Llama 3.2 1B and Llama 3.2 3B carry prep=rope at (m, hd)=(1024,128), (1024,64) and (768,128). Partial-rotary Llama keeps sequential attention. HunYuan, Phi-4-mini and Granite carry no attn_block; Granite's separate flash-attention route remains unchanged.
+- Build-cache acceptance (test_prefill_attn.py): different attention shapes do not share build directories, including Llama 1B versus Qwen3 4B; every emitted score/value shape tiles the design with the regular route and the supported AG16 experiment.
 - The dense parser (`manifest_test.cpp`): the Qwen3-4B fixture's dense `attn_block` parses with `prep` `qknorm_rope`, `hd` 128 and 16 windows on contexts `ag_s` / `ag_pv`; the same fixture with `prep` `rope` parses; a `prep` other than `qknorm_rope` or `rope` is refused; HunYuan's `attn_block` without `prep` is not read.
 
-**Procedure:** as `tests/test_prefill_attn.py` documents -- the harness run at L = 2048 (`make_test.py --L 2048`, the two builds, `compare.py s2048` / `pv2048`, gate rel_fro <= 5e-3) and the full-model checks of `OPEN-PREFILL-BATCH` steps 3 and 4 on a prefix with a full-attention layer, with and without `OFLM_OPEN_ATTN_BLOCK=0`, then `oflm-test --llm` through `oflm serve` with `OFLM_OPEN_GEMM_BLOCK=1`. For a dense family, whatever its `prep`: `utilities/dense-decode-probe/attn_route_check.py` on its whole model (19, 64, 600 and 981 tokens, `--seq` on the short ones) -- the products against its `dxB` route at the argmax of every compared position and the same greedy continuation at every length, and logits corr >= 0.9998, the distance its `dxB` route already keeps from the sequential one, at every length the app sends down the block route (`OFLM_OPEN_GEMM_BLOCK_MIN`, 64 tokens, and longer); a shorter prompt's corr is recorded, not gated. That is the whole bar, with no family excepted: the teacher-forced NLL, KL and top-1 figures some results below record are diagnostics with no threshold, never a pass in place of it. Then `oflm-test --llm` as above.
+**Procedure:** as `tests/test_prefill_attn.py` documents -- the harness run at L = 2048 (`make_test.py --L 2048`, the two builds, `compare.py s2048` / `pv2048`, gate rel_fro <= 5e-3) and the full-model checks of `OPEN-PREFILL-BATCH` steps 3 and 4 on a prefix with a full-attention layer, with and without `OFLM_OPEN_ATTN_BLOCK=0`, then `oflm-test --llm` through `oflm serve` with `OFLM_OPEN_GEMM_BLOCK=1`. For a dense family: `utilities/dense-decode-probe/attn_route_check.py` on its whole model (19, 600 and 981 tokens, `--seq` on the short one) -- the products against its `dxB` route at the argmax of every compared position, the same greedy continuation, and logits corr >= 0.9998, the distance its `dxB` route already keeps from the sequential one; then `oflm-test --llm` as above.
 
 **Result 2026-09-12 (harness, Qwen3.6-35B-A3B shapes):** both products PASS at L = 2048 -- rel_fro 1.1e-7 (scores) and 6.9e-7 (values) against fp64, 0.95 ms per 2.15 GFLOP dispatch (2.2 TFLOPS), the two shapes' `final.xclbin` 72 bytes apart (the UUID). Forty dispatches a block, about 40 ms, for the products `host::attention_block` spent about 2.5 s on at 2582 tokens. **Full model, 2026-09-12 (Qwen3.6-35B-A3B-NPU2, the set with the 32 attention streams, 40 layers, clean box):** the 8-layer prefix on the 19-token prompt agrees with the host attention on argmax 19/19 and top-5 19/19, corr >= 0.99999 per position (max |diff| 4e-2: bf16 products and a bf16 P, not bit-exact by design). The 1020-token prompt: **21.8 s either way** (21 ms/token; the host stage 1.44 -> 1.47 s per block on the NPU path against 1.37 -> 2.13 s on the host -- attention is only a fifth of that stage at this length), the same 8-token greedy continuation. The 2582-token prompt: **66.0 s -> 54.6 s (26 -> 21 ms/token)**, the same 8-token continuation, the host stage flat at 1.23-1.37 s per block where the host attention grew it from 1.37 to 3.81 s; the GEMM column grows 1.33 -> 1.48 s with the attention dispatches and their context switches. The route is now flat per token with length; what remains per block is the per-token MoE dispatches (~2.0 s), the projection GEMMs (~1.45 s) and the host DeltaNet (~1.0 s of the host stage). Logs: `.claude/plans/decode-run/logs/long{1020,2582}_attn{0,1}.log`, `gate_attn_v5.log`. **Through `oflm serve` (2026-09-13, `OFLM_OPEN_GEMM_BLOCK=1`):** `oflm-test --llm` passes (both answers coherent, the follow-up from the prompt cache); the two long prompts prefill in 20.5 s at 972 tokens (from 21.8) and 59.0 s at 2582 (from 71.2), client-side time to first token. **Both engines re-measured paired on a quiet box, 2026-09-13**, the same script and the same two prompts back to back (`.claude/plans/decode-run/logs/serve_closed.log`, `paired_open.log`): open 19.3 s and 56.0 s (19.9 and 21.7 ms/token), decode 8.0 tok/s; stock FLM 1.0.2's closed kernels 11.9 s and 18.5 s (12.2 and 7.2 ms/token), decode 15.4 tok/s -- **1.6x behind at 972 tokens, 3.0x at 2582, 1.9x at decode**. The closed engine is faster than the 2026-09-11 figures recorded elsewhere in this spec (14.3 s, 21.9 s, 12 tok/s), so those were taken under load and every ratio computed against them flatters the open path; use the paired numbers.
 
 **Result 2026-10-04 (dense, Qwen3-8B-NPU2, the qwen3 set exported from `perf/dense-prefill`, quiet box):** against its `dxB` route, every compared position's argmax agrees and the 16-token greedy continuation is identical at 19, 600 and 981 tokens; worst logits corr 0.99991 / 0.99987 / 0.99989. The `dxB` route itself is 0.99989 from the sequential route at 36 layers (0.99998 at an 8-layer prefix), and the products 0.99987: the products sit as close to the sequential route as the route they replace. The 981-token prefill: **33.3 s -> 17.5 s** with the products in per-head order, where each of the 576 dispatches a block paid a hardware-context switch (~2.5 ms), **-> 13.1 s** with all the scores before all the values (byte-identical logits and tokens at 600 and 981 tokens), against 3.1 s for stock FLM 1.0.2 on the same box the day before. The dense route's host stages then read the GEMM outputs as token rows from kept scratch (byte-identical on the products, the `dxB` route and the T = 1 host decode route): **11.6 s**, now 7.4 s of projection GEMMs, 2.4 s of attention and 1.8 s of host stages. **Through `oflm serve` (2026-10-04, `OFLM_OPEN_KERNELS_DIR` on the qwen3 set, the block route on by default):** `oflm-test --llm` passes, 5 of 5 (both answers, both modes, the follow-up from the prompt cache). Plan: `plans/archive/dense-prefill-attn.md`.
-
-**Historical result 2026-10-09 (K2-Horizon-3.7B-NPU2, single-bf16 Q, before the Q split below; converted from IFM's GGUF):** this set **fails** the procedure's correlation gate, and the NLL below does not stand in for it; it is recorded for the diagnosis that led to the Q split. Against the sequential route the products read 0.9988 at 20 tokens and 0.99995 / 0.99991 at 597 / 979 (the `dxB` route 0.99991 at 20), and the greedy continuation changes at the fourth token at 979 (a near-tie, margin not checked). The experiment compared teacher-forced NLL and top-1 agreement over 400 tokens of natural text (`--prefill-logits`, `docs/BUILD.md`), against the fp32 host attention (`OFLM_OPEN_HOST_ATTN=1`): NLL 2.7672 (products), 2.7680 (`dxB`), 2.7675 (host); KL from the host route 9.3e-5 (products) and 5.8e-5 (`dxB`); top-1 agrees 0.997 and 0.995. Qwen3-8B's products against its `dxB` route on the same test: NLL 2.8934 against 2.8927, KL 4.2e-5, top-1 0.992. Per layer, the attention output's relative error against an exact fp32 attention is 0.2-0.6 % for K2 and 0.1-0.6 % for Qwen3-8B, and the kernel reproduces an emulation that rounds Q and P to bf16 to 1e-5: the error is bf16 operand rounding, not a defect, and K2's scores are not larger than Qwen3's. Prefill of 981 / 2000 tokens, best of two runs in each of two sessions under the timing lock (both flagged noisy after the last run; single runs vary up to 40 % on the `dxB` and products routes, so read the ratios): `dxB` 24.3-26.6 / 76.1-77.1 s, products **8.2-8.8 / 18.9-19.2 s**, host attention 11.1-11.2 / 32.0-40.0 s.
 
 **Result 2026-10-09 (dense, K2-Horizon-7B-NPU2, `prep` `rope`, Q split):** `attn_route_check.py --tokens 19,64,600,981 --seq` (prompts of 28, 64, 600 and 981 tokens).
 - **64, 600 and 981 tokens PASS.** Argmax agrees at every compared position, the 16-token continuation is the same, and worst corr against `dxB` is 0.99988 / 0.99995 / 0.99994.
 - **28 tokens:** argmax 28/28 and the same continuation, but corr 0.99958 against `dxB`, under the 0.9998 bar.
   - At this length `dxB` is itself 0.99861 from the sequential route, and the products 0.99831. At 64 tokens both are 0.99979.
   - The app sends no prompt under 64 tokens (`OFLM_OPEN_GEMM_BLOCK_MIN`) down the block route.
-  - So the procedure records this corr and does not gate it: with every argmax and the continuation agreeing, the set **PASSES**.
 - **Without the split** the products were 0.99555 / 0.99953 from the sequential route at 28 / 64 tokens, and both lengths failed the bar.
 - **Splitting P as well** measured no better (0.99893 / 0.99968, with one argmax flip at 64) and costs another values dispatch per head.
 - **Prefill** (`open_qwen36_cli --gemm-block`, the lock's `timing` gate):
@@ -5735,7 +10447,7 @@ that change (level 2) hung the array three times in three runs
 layer types does.
 
 ### OPEN-DECODE-ONE-CONTEXT: the decode layer loop runs in one hardware context
-**Applies to:** openflowlm-next (`open_kernels/designs/layer_x/ux.py` + `xlayer.py`, `open_kernels/recipes/qwen36moe.py` `one_context()` / `merged_image()`)
+**Applies to:** openflowlm-next (`open_kernels/designs/layer_x/ux.py` + `xlayer.py`, `open_kernels/recipes/qwen36moe.py` `one_context()` / `merged_image()`; Gemma 4: `open_kernels/designs/dense/gx.py` + `dxkit.py`, `open_kernels/recipes/gemma4.py`)
 **Test category:** test (the recipe emission, `tests/test_one_context.py`) + manual (the hardware claim below)
 
 For the qwen36moe family (the 35B and the 27B), the export's four layer kernels
@@ -5844,6 +10556,236 @@ median ms: base 46.3-46.6 / 46.4-46.9, ring 44.0-44.1 / 44.2-44.4 (re-checked wi
 against final 41.2-41.3 / 41.4-41.6, and base 46.0 / 46.2 in another unit). Same sitting, not kept: a 24-deep ring 41.0 / 41.6
 against 16-deep 41.2 / 41.4 (with one context); the layer's unused last xn and its drain dropped, 41.1 / 41.4.
 
+### OPEN-DECODE-STREAM-UX: the MoE family's merged layer image streams in dux's issue order, through memtile rings
+**Applies to:** openflowlm-next (`open_kernels/designs/layer_x/ux.py`, `xlayer.py` `linear_sequence_seq` /
+`full_sequence_seq` / `ln2_router` / `router_fill`, `xcommon.py` `moe_sequence` / `ln_router_body2`,
+`open_kernels/designs/router/router_acc2.cc`, `open_kernels/recipes/qwen36moe.py` `stream_knobs()` / `seq_order()` /
+`router_split()`)
+**Verification:** manual (the NPU and the model)
+
+For a qwen36moe kernel geometry in `STREAM_MEASURED_KERNELS` (the 35B-A3B geometry, kernel hash
+`sha256:2a3631c0cf5f`: the reference Qwen3.6-35B-A3B and its GGUFs -- KAT Coder, Ornith, Nex, Clover), the merged
+layer image (OPEN-DECODE-ONE-CONTEXT) shall stream as follows. Every core and helper receives the same bytes in the
+same order on every channel and runs the same calls, so every logit is unchanged; the main-core program is untouched
+(16256 of 16384 B, as before).
+- **Ring (`UX_WRING`, default 16):** each main core's weight fifo runs shim -> a 16-deep ring of 10 KB elements in its
+  column's memtile (channels 0 in, 1 out) -> core, OPEN-DECODE-STREAM's ring.
+- **Order (`UX_SEQ`, default on):** part 0 in the issue order designs/layer_x/dux.py (the dense twin) was measured into:
+  only each core's first weight fill ahead of the entry norm's wait and the xn at once after it; DeltaNet head-major
+  over the cores (round h = heads 8h .. 8h+7, one per core; a head is self-contained, so which core runs it changes
+  no byte) with S for both passes in ONE transfer (the BD's repeat dimension) and post's group h issued as soon as
+  round h's o lands; the full layer's o projection issued as soon as gate | k | v land; both tails' post-attention
+  norm inputs, drains and router W queued with one wait (`ln2_router`). The MoE parts fetch a routed slot's up and
+  gate halves (one stripe apart) as ONE transfer through the BD's iteration dimension, the shared expert's likewise;
+  moeroute2 patches that transfer's base, the up half's offset, as before.
+- **Early weights (`UX_WORDER`, default on):** the MoE parts issue each slot's down fills ahead of the wait on its
+  hidden parts; the linear part issues the out projection's fills right behind the last DeltaNet fill.
+- **Router over two channels (`UX_RSPLIT`, default on):** the router's W (256 x 4 KB) reaches the norm helper as its
+  even elements on `lni` and its odd ones on a second fifo `rin` from shim (6, 0)'s free fill channel; the helper
+  takes each pair in element order through `router_acc2` (`router_acc_impl` twice), the same sums.
+- Every knob is an export variable in the build key (`probe_env`, with the `LX_NULL_GEMV` / `LX_NULL_DN` ablations);
+  `=0` forces a change off, and with all four off the image is byte for byte the previous one. Another geometry of
+  the family (the 27B) builds as before until it is measured.
+
+**Verification (manual):**
+1. Export lx0, lx1, ax0, ax1 (`export_qwen36_kernels.py --model-dir <model> --only lx0,lx1,ax0,ax1 --out <dir>`) and
+   overlay them on a copy of the model's set (its manifest is unchanged apart from the build key). Every core's
+   `.text` fits 16384 B.
+2. Against the previous set, the same CLI (`open_qwen36_cli --max-ctx 4096 --quiet`): the 19 ids of
+   OPEN-DECODE-PIPELINE sequentially with `--prefill-logits --max-tokens 20 --dump-logits` (39 files); the 491-token
+   and 3000-token prompts (`qwen35moe-ref/clover/long.cids`, `long3k.cids`) with `--gemm-block --max-tokens 64
+   --dump-logits` (65 files each): every file byte-identical and every token id the same.
+3. Timing: `--bench-step 20` at a fixed position (`--at-position P`), sets alternated round by round, and real decodes
+   (128 tokens after the 491 / 3000-token prompts, block prefill, `OFLM_OPEN_STEP_TRACE=1`) alternated, with the host
+   load and the other NPU / iGPU clients recorded.
+
+**Result 2026-11-06 (Clover-35B-A3B-Preview-Q4pure-NPU2; Strix Halo; development timing, not a benchmark).**
+- What bounds the walk, before: `--bench-decode 10` at position 601, walk minima lx0 0.909 ms (28.6 MB), ax0 0.811
+  (18.6 MB), lx1 / ax1 0.486 (17.2 MB), lm 10.45 (516 MB, 49 GB/s). A build with the GEMV and DeltaNet arithmetic
+  compiled out and every DMA kept (`LX_NULL_GEMV=1 LX_NULL_DN=1`) walked the same (lx0 0.904 against 0.906, lx1 0.495
+  against 0.492, one round), so the main cores' arithmetic was hidden and the layer was bound by its stream: what
+  waits in front of what, and the instruction stream's transfer issue (~0.7 us each, dux.py's measurement). The ring
+  alone did not move the walk.
+- Gates (2) on every variant -- ring alone, ring + early weights, router split, order, order + router split, and all
+  four (the default): every logit file byte-identical (39 + 65 + 65) and every token the same. The assembled
+  default sets (`open_kernels_stream`, below) pass the same gates on Clover and on KAT Coder V2.5 Dev Q4K.
+- Timing on a loaded box (load 8-35; another process's llama.cpp on the iGPU, so the head ran 14.5-16 ms against
+  10.4 quiet; `dibs run --measure` blocked by a GPU lease): `--bench-step 20` at position 601, sets alternated over
+  8 rounds in two sittings, the default set's submit-ahead step against the previous set's, median of the
+  per-round ratios: 0.872-0.881 (step minimum), 0.894-0.900 (step median); at position 3001 (3 rounds) 0.851 /
+  0.902 (24-deep ring 0.860 / 0.931, no early weights 0.957 / 0.962). Of the parts: order alone 0.959 / 0.953, router split alone 0.999 / 0.983, all but the early weights
+  0.889 / 0.929, a 24-deep ring 0.852 / 0.851 (noise against 16), the default with null compute 0.861 / 0.889 (the
+  arithmetic is still hidden). Real decodes (128 tokens after 491 / 3000 prompt tokens, block prefill, 3 alternated
+  rounds): ms/token 91 / 86 / 96 -> 83 / 89 / 86 and 99 / 101 / 105 -> 93 / 97 / 98; per step, in units of the
+  (unchanged) head's time, part 0 2.97 -> 2.67 at ~500 and 3.66 -> 3.42 at ~3000, part 1 1.68 -> 1.54. Again
+  at load 5-7 (the iGPU client still up; the assembled `open_kernels_stream` against `open_kernels`, 3 rounds):
+  step-trace mean 83.9 / 85.0 / 85.7 -> 78.5 / 77.3 / 76.9 ms at ~500 (per-round 0.898-0.936) and 94.8 / 95.2 / 95.0
+  -> 88.4 / 88.1 / 87.7 at ~3000 (0.923-0.933); part 0 -9 to -12 %, part 1 -7 to -12 %, every pair faster. A
+  quiet-box absolute (no iGPU client; the head at its 10.4 ms) is open. Evidence: `target/npu-dev/decode-stream/` (`ab1/`, `ab2/`, `time1/`, `gates/`), plan
+  `.plans/clover.md` 2026-11-06.
+
+### OPEN-DECODE-STREAM-LX: the split q8 decode and verify images stream as the merged image does
+**Applies to:** `open_kernels/designs/layer_x/xlayer.py` (`weight_ring`, `X_WRING` / `X_WORDER` / `X_SEQ`), `lx.py`,
+`ax.py`, `vlx.py`, `vax.py`, `open_kernels/recipes/qwen36moe.py` (`probe_env`)
+**Verification:** manual (the NPU and the model)
+
+A qwen36moe spec with q8 projection roles keeps the split images (`merged_image()` is false: the main cores have no
+room for the q8 GEMV entries beside the merged image's), so OPEN-DECODE-STREAM-UX did not reach it. The split decode
+images (`lx0`, `lx1`, `ax0`, `ax1`) and the verify images (`vlx*`, `vax*`) shall stream the same way:
+- each main core's weight fifo through a 16-deep ring of 10 KB elements in its column's memtile (`X_WRING`) in the
+  linear images (`lx`, `vlx`); not in the attention images (`X_WRING_AX`, default 0: see the result);
+- the MoE parts' down fills ahead of the wait on the hidden, and the linear part's out-projection fills right behind
+  the last DeltaNet fill (`X_WORDER`);
+- a routed slot's up and gate halves as one transfer, and part 0 of `lx` in `linear_sequence_seq`'s issue order
+  (`X_SEQ`); `ax` part 0 keeps `full_sequence`'s order (`X_SEQ_FULL`, default 0); the verify fronts keep theirs.
+Every core and helper receives the same bytes in the same order and runs the same calls: every logit is unchanged and
+the main-core programs are the same size. Each knob is an export variable in the build key; `=0` builds the images
+as before.
+
+**Acceptance criteria:**
+- Program memory as before (`lx` 16,096 of 16,384 B, `ax` 14,208, `vlx` 15,616, `vax` 14,304).
+- Against the previous set: prefill logits and 32 greedy decode steps byte-identical; `--verify-check` PASS.
+- Decode and the MTP cycle timed against the previous set, alternating.
+
+**Result 2026-11-26 (Strix Halo, Default power mode, load 9-27; `kernels-ring` = `kernels-fa262k` with the eight images
+rebuilt).** Gates: prefill logits of a 1,024-token prompt and 32 greedy steps, 33 files byte-identical, the same
+tokens; `--verify-check 6` PASS; `--spec-mtp 96` SPEC IDENTICAL. Program memory unchanged. Decode, 64 tokens after a
+24-token prompt, three alternating rounds (step-trace minima, ms):
+
+| set | step | lx0 | lx1 | ax0 | ax1 |
+|---|---|---|---|---|---|
+| before | 94.3 / 94.3 / 94.4 | 1.246 | 0.444 | 1.811 | 0.448 |
+| ring and order everywhere | 96.6-99.5 (worse) | 1.120 | 0.406 | 2.18 | 0.409 |
+| ring on the linear images only (the default) | 93.3 / 93.3 / 93.4 | 1.118 | 0.407 | 1.812 | 0.424 |
+
+The ring makes the linear images' dispatches 9-10 % shorter, but `ax0` -- always entered from the `lx` context --
+takes 0.36 ms longer with it (with either issue order), so the attention images keep the plain fifo. The step gains
+1 ms only: `lx0` entered from `ax` costs 2.35 ms against 1.14 ms in place, and with `ax0`, `ln` and `lm` the context
+switches are about 20 ms of the 93 ms step (OPEN-FAMILY-QWEN36MOE-GGUF "What is left"). The MTP cycle is unchanged
+(verify pass 142.3 against 142.6 ms).
+
+### OPEN-DECODE-STREAM-UG: a MoE part's next up | gate fills go out ahead of the wait on the hidden
+**Applies to:** `open_kernels/designs/layer_x/xcommon.py` (`moe_sequence` `early_ug`), `xlayer.py` (`X_WUG`), `ux.py`,
+`vux.py`, `lx.py`, `ax.py`, `vlx.py`, `vax.py`, `open_kernels/recipes/qwen36moe.py` (`probe_env`)
+**Verification:** manual (the NPU and the model)
+
+With the down fills issued early (`X_WORDER`), a routed slot's sequence still stopped on the wait for the slot's hidden
+(each core's rows to DDR, then the whole hidden back to every core) before it issued the next slot's up | gate fills, so
+once slot e's down slice was queued the weight channels idled for the rest of the round trip. With `X_WUG` (default 1,
+with `X_WORDER`) slot e+1's up | gate fills are issued before that wait and slot e+1's hidden drains after it. Each
+channel carries the same bytes in the same order (up | gate, down, up | gate, ...); the throttle's wait in front of slot
+e+1's up | gate is on slot e-1's down, whose hidden was sent a slot earlier, so the stream cannot wait on itself. The
+main-core programs are unchanged; `X_WUG=0` at export builds the images as before.
+
+**Acceptance criteria:**
+- Program memory as before.
+- Against the previous set: prefill and greedy decode logits byte-identical; `--verify-check` PASS; `--spec-mtp` SPEC
+  IDENTICAL.
+- Decode timed against the previous set, alternating.
+
+**Result 2026-11-26 (Strix Halo, Default power mode; `kernels-wug` = the full set exported with `X_WUG=1`).** Gates:
+prefill logits and 31 greedy steps of the 24-token prompt, 56 dump files byte-identical to `kernels-fa262k`;
+`--verify-check 6` PASS (0 of 248,320 logits differ); `--spec-mtp 96` SPEC IDENTICAL. Program memory unchanged (`lx`
+16,256 B of 16,384, `vlx` / `vax` 15,920). Decode, 48 tokens after the 24-token prompt, step-trace minima over three
+alternating rounds (two NOISY measure units: another process at up to 15 cores):
+
+| set | lx1 | ax1 | lx0 | ax0 |
+|---|---|---|---|---|
+| before | 0.410-0.412 | 0.410-0.413 | 1.124-1.130 | 0.866-0.868 |
+| `X_WUG=1` | 0.373-0.377 | 0.373-0.376 | 1.126-1.131 | 0.856-0.874 |
+| `X_WUG=1`, ring 24 | 0.371-0.373 | 0.373-0.375 | 1.114-1.117 | 0.852-0.854 |
+
+The MoE parts are 9 % shorter (40 a step, about 1.5 ms); a 24-deep ring adds nothing measurable, so the ring stays at
+16. The step, timed in a CLEAN measure unit (three alternating rounds, the same 48 tokens): 74.3 / 74.3 / 74.1 ms
+before, 72.8 / 72.8 / 72.4 with `X_WUG` (`lx1` 0.369-0.372 against 0.407-0.410, `ax1` 0.372-0.374 against 0.410):
+1.6 ms a step, 2 %. After a 4,096-token prompt (CLEAN, two alternating rounds, 48 tokens, the same tokens): 93
+ms a step against 94-95 with `X_WUG=0` (`lx1` / `ax1` 0.372-0.374 against 0.409); the phlegm bench's 4k decode
+(10.78 against 11.25 tok/s) is that bench's run-to-run spread, not this change.
+
+### OPEN-LMHEAD-Q6: a GGUF's Q6_K head runs on its own codes
+**Applies to:** `open_kernels/designs/lm_head_q8/lm_head_q8.h` (`LMHEAD_Q6`: `gemv_q6_tile`, `gemv_q6_tile2`),
+`lm_head_q8.py` (`LMHEAD_Q6`, `LMHEAD_SPLIT`), `open_kernels/recipes/qwen36moe.py` (`lmhead_q6_on`, the `lm_head_q6` /
+`lmv6` builds, the GGUF view's `pack.lm_head_q6` and `lm_q6` / `lmv_q6` kernels), `src/open_qwen36/pools.cpp`
+(`q35_lmhead6`), `manifest.cpp` / `.hpp`, `core.cpp`, `gguf_pack_test.cpp`, `manifest_test.cpp`
+**Verification:** `gguf_pack_test` (q35_lmhead6 bit-exact), `test_qwen36moe_gguf.py`; manual (the NPU and the model)
+
+Unsloth's Qwen3.6-35B-A3B GGUF stores the head (`output.weight`, 248,320 x 2,048) as Q6_K. The q8 head requantized
+it per 32-block (8.5 bits a value, 516 MB a decode step, and not the GGUF's values). The kernel set shall also carry a
+head on the Q6_K codes themselves, and the engine shall run it when the GGUF's head tensor is Q6_K:
+- a chunk keeps lm_head_q8's geometry (32 rows x 256 k) at 6,784 B: the rows' super-block scales `d` (f32), the 16
+  sub-block scales (int8), the codes' low nibbles and their top two bits, laid out so a 64-B and a 32-B load rebuild
+  the two signed 64-code halves the q8 tile loads (`q6_block`); the tile scales each 16-k group's integer sum by its
+  sub-block scale and the chunk's result by `d`, both through the q8 tile's hi / lo bf16 split;
+- the dequant costs the core more than the q8 tile (one core a column: 15.5 ms against 10.5), so the head runs two
+  cores a column (`LMHEAD_SPLIT=2`, `QWEN36MOE_LMHEAD_Q6_SPLIT`): the column's stream carries two-band sets in split
+  order (per set, per chunk group, the two bands' call elements), its memtile splits each object over the two cores
+  and joins their results; the pool is packed in that order (`q35_lmhead6`, `groups` = 2, `width` = 2 chunks a call).
+  Four cores a column run as fast in place but their 32-core context costs about 1 ms more to enter a step;
+- the GGUF view names the head `pack.lm_head_q6` with kernels `lm_q6` and `lmv_q6` (the verify pass's two-row head);
+  the engine swaps them in for `lm` / `lmv` and the pool at load when `output.weight` is Q6_K.
+  `OFLM_OPEN_LMHEAD_Q6=0` keeps the q8 head; `QWEN36MOE_LMHEAD_Q6=0` at export leaves the Q6 head out.
+
+**Acceptance criteria:**
+- `q35_lmhead6` reproduces every Q6_K value bit for bit, read back the way the tile reads it.
+- KL against the llama.cpp Vulkan base no worse than the q8 head's (greedy tokens may part from the q8 head's: the
+  q8 head is a requantization, this one the GGUF's values).
+- `--verify-check` PASS (the two-row head bit-identical to the one-row head); `--spec-mtp` SPEC IDENTICAL.
+- Decode timed against the q8 head, alternating.
+
+**Result 2026-11-26 (Strix Halo, Default power mode).** `gguf_pack_test` ok; ctest 10 of 10. KL (8 chunks, 2,040
+positions, against `base_vk_c512`): mean 0.02402 against 0.02408 for the q8 head, median 0.00669 / 0.00660, p95 0.1049
+/ 0.1047, top token 93.43 % / 93.38 %. Greedy tokens of the 24-token prompt: the first 26 the same with either head,
+then they part (48 tokens: two sequences, the same for both Q6 layouts; `OFLM_OPEN_LMHEAD_Q6=0` gives the q8 head's);
+the exported set's logits byte-identical to a hand-assembled one; `--verify-check 6` PASS (0 of 248,320 differ);
+`--spec-mtp 96` SPEC IDENTICAL with either layout; two cores a column's logits byte-identical to four's (56 files). Program memory 4,528 B (`lm_head_q6`) and 4,864 B (`lmv6`).
+
+Timing (head dispatch minimum, ms; in place = `--bench-kernel lm`, in a step = the step trace's `lm` row):
+
+| head | in place | in a decode step |
+|---|---|---|
+| q8 | 9.61-9.67 | 10.17-10.24 |
+| Q6, four cores a column | 7.50-7.52 | 9.99-10.19 |
+| Q6, two cores a column | 7.54 | 8.83-9.14 |
+
+In place the Q6 head reads 421 MB at 56 GB/s. Four cores a column lose the gain in a step (the step stays 72.8-72.9 ms
+against 72.8-73.1, CLEAN, three alternating rounds); two cores a column keep about 1.1-1.3 ms of it (one NOISY unit:
+another process at up to 16 cores for 107 s).
+
+Exported set, 2026-11-27 (`kernels-fa262k` as shipped, `OFLM_OPEN_LMHEAD_Q6` 0 / 1 alternating, three rounds, 48
+tokens of the 24-token prompt; one `--measure` unit, NOISY only for one bash process at one core for 71 s): the step
+71.3 ms with the Q6 head in every round against 72.2-72.4 ms with the q8 head; the `lm` row 8.87-9.05 against
+10.23-10.36. Each head's tokens the same in every round (c5c9f2ad Q6, f0b34bc4 q8).
+
+### OPEN-DECODE-ONE-CONTEXT-Q8: a q8-projection MoE decode token and its verify pass each run in one hardware context
+**Applies to:** `open_kernels/designs/layer_x/ux.py` (`ALL_Q8`), `vux.py`, `open_kernels/recipes/qwen36moe.py`
+(`merged_image`, `merged_verify`, `STREAM_MEASURED_KERNELS`)
+**Verification:** manual (the NPU and the model)
+
+When every projection role (`attn`, `linear`, `linear_out`) streams at q8, both stages of both layer types take ONE
+GEMV entry -- the q8 one -- so ux.py's merged image (OPEN-DECODE-ONE-CONTEXT) shall carry the spec: the merged main
+core is lx's q8 program with the band count and the DeltaNet heads read from RTP words, and the MoE parts take the
+decode shared-expert slot count (`NX_DECODE`). A spec with some roles at q8 and some at q4_1 keeps lx / ax. The
+verify pass shall do the same (`vux.py`: vlx and vax as four streams over one image; the conv glue moves to (2, 4) so
+the attention cores keep (2..5, 3); the linear stream takes the `ptab` argument it never touches). Every core and
+helper runs the calls it ran on the split images in the same order: every logit unchanged. `OPEN_LAYER_MERGED_Q8=0`
+and `OPEN_VERIFY_ONE_CTX=0` at export keep the split images; both are in the build key.
+
+**Acceptance criteria:**
+- The merged main cores fit 16,384 B; prefill logits and 32 greedy steps byte-identical to the split set;
+  `--verify-check` PASS; `--spec-mtp` SPEC IDENTICAL; `phlegm serve` outputs identical in every speculative mode.
+- Decode and the verify pass timed against the split images, alternating.
+
+**Result 2026-11-26 (Unsloth Qwen3.6-35B-A3B UD-Q4_K_S, Strix Halo, Default power mode, load 4-12).**
+- Program memory: `ux` (decode) 16,256 of 16,384 B; `vux` (verify) 15,920.
+- Gates: 33 logit files byte-identical, the same tokens; `--verify-check 20` PASS (two ring wraps); `--spec-mtp 96`
+  SPEC IDENTICAL; `phlegm serve` off / mtp / lookup / auto byte-identical.
+- Decode, step-trace wall, three alternating rounds: split images 94.0 / 94.0 / 94.0 ms, merged 78.9 / 78.9 / 79.0 ms
+  (`ax0` 1.83 -> 0.91 ms: it no longer pays a switch), and with OPEN-DECODE-STREAM-UX's four knobs on (this
+  geometry joins `STREAM_MEASURED_KERNELS`) 73.8 / 73.4 / 73.5 ms. 1.28x in all: 10.6 -> 13.6 tok/s.
+- Verify pass (`--spec-mtp 96`): 142.5 -> 121.8 ms. Per pass: `vlx0` 58.3 ms (1.94 a layer against decode's 1.12:
+  glue, DeltaNet and post run once a row), `vax0` 11.3, `vlx1` 23.3 and `vax1` 7.8 (the experts of two rows,
+  1.9x decode's), the two-row head about 12.5.
+
 ### OPEN-DECODE-ONE-CONTEXT-DENSE: a dense decode token runs in one hardware context
 **Applies to:** openflowlm-next (`open_kernels/designs/dense/dx.py` `DX_ONECTX` / `DX_HEAD`, `open_kernels/recipes/dense.py`
 `one_context()` / `programs()` / `builds()`, `src/open_qwen36/core.cpp` `Core::step_impl`)
@@ -5888,6 +10830,499 @@ argmax and OPEN-DECODE-PIPELINE's run reuse 23.40 / 19.62 / 16.93 / 13.19. Posit
 46.2, final 41.1 / 41.2 ms. Uno sweep: base 1.06x, final 0.95x, all identical. Gates for the CLI change against the
 committed CLI on the final set: 70 + 20 and 2100 + 20 logit files byte-identical, six prompts x 96 identical, ROWS PASS.
 (`utilities/decode-gates/tg_control.py` runs such a unit.)
+
+### OPEN-DECODE-ONE-CONTEXT-QWEN35: the dense composition's decode layer loop runs in one hardware context
+**Applies to:** openflowlm-next (`open_kernels/designs/layer_x/dux.py`, `open_kernels/recipes/qwen35.py` `one_context()` / `merged_image()` / `tail_in_layer()`, `src/open_qwen36/core.cpp`)
+**Verification:** test (the recipe emission, `tests/test_one_context_dense.py`, `tests/test_ternary_hadamard.py`) + manual (the hardware claim below)
+
+For the qwen35 (dense) family, the export's two layer kernels `lx` and `ax` can be two
+instruction streams over ONE image (`dux.py`, the dense twin of the MoE family's merged image),
+and the manifest then points both at one context, `layer`. The layer walk changes hardware
+context zero times instead of at every lx <-> ax boundary (32 times a step on a 64-layer model
+with a full-attention layer every fourth), and the engine's same-context submit-ahead
+(OPEN-DECODE-PIPELINE) now also runs across the type boundary. Where the head is the rotated ternary
+one (OPEN-QUANT-T2's `head_t2`, in the layers' own chunk law, `tail_in_layer()`), the tail is the
+image's THIRD stream (`dux.py` part 2, kernel `lm` in context `layer`): the final norm is the norm
+helper's stage 1 with the final norm's weight, the head is the main cores' first GEMV with
+vocab / 64 / 8 bands (the same `gemv_t2_gy` entry, the same chunk law as `lm_head_t2`, so the same
+logits), and a fourth RTP word stops the main cores after it; the norm helper runs its stages 2 and 3
+on junk elements the tail stream feeds it and drains to a scratch global (`lmact`). A step then never
+leaves the layer context, and the engine queues the tail behind the last layer at submit-ahead level 1
+(same context). `OPEN_LAYER_TAIL=0` at export keeps `ln` and `lm_head_t2` in their own contexts (an
+explicit value is in the build key). Elsewhere `ln` and `lm` keep their own.
+The main cores run lx's dense program with the two numbers that differ between the types (the
+first GEMV's band count, the DeltaNet head count) read from RTP words, so a full-attention layer
+runs the DeltaNet loop zero times. Both og projections must have one shape (asserted). The glue
+core moves to row 4, and attention cores 1.. drain their og elements through one memtile join so
+the image fits the array's 16 shim drains. Every kernel's arithmetic and every DDR byte a layer
+reads or writes are unchanged, so the gate is token-identical.
+
+- **Default:** on for an all-t2 spec (Ternary Bonsai 2 27B, the only dense model measured on it),
+  off for every other dense spec. `OPEN_LAYER_ONE_CTX=1` / `=0` at export forces it on / off; an
+  explicit value is in the build key. Nothing reads it at run time (the engine follows the manifest).
+- **A spec the image cannot carry keeps two contexts** (`merged_image()`): a q8 role (the merged
+  main core holds one GEMV entry), no split norm helper, og projections of different shapes, or a
+  single attention core.
+- **Ordering changes that ride along in the merged streams only** (which core runs what and when,
+  never the arithmetic): the glue starts on the qkv drains instead of waiting for z as well (the
+  MoE stream's order); the attention cores get q as soon as its drains land, walk the cached window
+  before the new token's k and v (`DUX_WINDOW_FIRST`, default on; the softmax state still sees the
+  cached rows then the new row), and the o projection's weights are issued as soon as q/gate/k/v
+  land; DeltaNet heads go to the cores head-major (round h = heads 8h..8h+7, one per core), so the
+  post core runs group h while the cores run head h+1.
+- **The DeltaNet slice count is a third RTP word**, constant but read at run time: with a
+  compile-time count LLVM unrolled pass 1 into one call site per slice (26 on the 27B), about 1 KB.
+- **On a t2 spec every short loop count of the main core is a data word** (`dux.py` RT_COUNTS): the
+  xn / og / xm element count, the w elements per band, and a per-piece table for the two down pieces
+  (K, h elements, w elements per band), in per-core constant buffers initialised in the image and
+  never written by the stream (so, unlike RTP words, no instruction per dispatch). LLVM had unrolled
+  each of those loops into one call site per trip (17 `dense_prep_f32` sites, 16 `gemv_t2_gy`, 9
+  `dense_prep`, 8 `gemv_t2_gms`); now each loop is one call site, and the down pieces are one
+  run-time loop. The same calls in the same order. `vexpN` / `vrecipN` run as loops over their
+  coefficients on that core (`vecmath.h` VECMATH_COMPACT, `dense_act` only). Together: 15280 ->
+  13648 B, timing-neutral.
+- **The down projection's second K piece goes through H/32 on a prep core** (`dux.py` HPREP, t2
+  only; OPEN-HADAMARD): core (7,4), otherwise empty, fed by one fill and drained by one drain on shim
+  (7,0)'s free channels -- 15 fills and 14 drains of 16 each. Piece 1's f32 h goes to it right behind
+  piece 0's x fill; it runs the main cores' integer transform (`dense_hblk`, OPEN-HADAMARD) on each
+  1024 block into its own copy of the piece's per-128 table and writes the whole table (five 4 KB
+  elements, `dense_hout`) into a region of act that is dead by the FFN (the qkv bands, or q | gate);
+  the main cores' x fill for piece 1 copies those elements into place (`dense_prep_f32` with K == 0).
+  The round trip lands inside piece 0's GEMV, so piece 1's transforms leave the critical path. Same
+  arithmetic as on the main cores, so the same table. `DUX_HPREP=0` at export builds without it.
+- **Fewer transfers where the stream is the limit** (the stream issues a DMA transfer every ~0.7 us,
+  measured from the per-core stagger of the timer stamps): one fill reads a DeltaNet head's S for both
+  passes (the BD's repeat dimension) and pass 2 updates a row just before copying it out, which put a
+  DeltaNet round at its byte floor (37 -> 29 us a head); and the xn and og fills are issued before the
+  rest of their GEMV's transfers. Same operations, same bytes.
+- **With the tail on the image, two padding x elements a layer** (one after the xn, one after
+  DeltaNet) keep the x fifo's count even through the body and through the 0/1-trip `rest` loop; with
+  the odd counts the objectfifo transform made the main core 448 B larger.
+- **Known constraint:** the glue core (2,4) is the fullest, at 15584 of 16384 B. The merged main cores
+  are at 15024 with the integer transform and piece 1's table from the prep core (27B Bonsai, 2176 B
+  t2 chunks); the prep core is at 4688.
+- With OPEN-QUANT-T2's unpadded 2176 B chunks the DeltaNet S is read through the same strided tap
+  as `xcommon.dn_sequence` (4 rows a slice at a 2048 B stride), in dux.py's own head-major loop.
+
+**Verification (manual):**
+1. Export with the default (or `OPEN_LAYER_ONE_CTX=1`); every core's `.text` must fit 16384 B. The
+   `lx` and `ax` builds' core ELFs and CDOs must be byte-identical (one image).
+2. Tokens: `open_qwen36_cli --model <Bonsai container> --kernels <set> --ids-file short.ids
+   --max-tokens 33` and `--ids-file prompt512.ids --max-tokens 129 --gemm-block` must reproduce
+   the two-context set's tokens exactly (33/33, 129/129). A change that keeps every operation
+   (which core runs what, how loops are counted) must also keep the logits byte-identical against
+   the previous set: OPEN-HADAMARD's `--dump-logits` procedure, 68 files.
+3. Timing: an interleaved A/B against the two-context set in one quiet window, with
+   `OFLM_OPEN_STEP_TRACE=1`: the per-step decode time and the `ax` dispatch's context-change
+   penalty (gone on one context).
+
+**Result 2026-10-03 (Ternary-Bonsai-2-27B-NPU2, 2560 B t2 chunks, `open_kernels_dux5` = this image +
+the radix-4 FWHT passes in `gemv_q4/wht.h`; agents' `ab.py`, quiet window (`LOCK: CLEAN`), 3
+interleaved rounds of prompt512.ids `--gemm-block` + 128 greedy decode steps).** Both gates pass on
+every build (33/33, 129/129). Decode 291 / 292 / 291 ms/token on the two-context set against
+215 / 216 / 216 on this one (3.44 -> 4.64 tok/s); step trace: `lx` 3.62 -> 2.77 ms and `ax`
+5.13 -> 2.92 ms a dispatch. The steps, each A/B'd in its own clean window: one context with the
+glue and q orders 230 ms/token against 274-300 base; + window first and early o weights 225-227;
++ slice RTP word 224-225; + the post overlap 220-222; + the FWHT passes 215-216.
+
+**Result 2026-10-03, combined (`C:\codeonsai-merge`: unstaged OPEN-QUANT-T2 2176 B chunks +
+the ternary lm head + this image; kernel set `open_kernels_all`, container
+`Ternary-Bonsai-2-27B-NPU2-lmhead`; `LOCK: CLEAN`, 3 interleaved rounds against the Phase 2
+baseline build).** 33/33 and 129/129. Decode 271 / 281 / 281 ms/token (baseline) against
+178 / 179 / 177 (3.69 -> 5.65 tok/s best against best); `lx` 2.53 ms and `ax` 2.66 ms a dispatch,
+`lm` 8.0 ms. The same window without this image (`open_kernels_merge`): 237 / 236.
+
+**Result 2026-10-04, the tail on the image (round 2, kernel set `open_kernels_all` on top of the attention
+and prep changes; container `Ternary-Bonsai-2-27B-NPU2-lmhead`; clean A/B, 3 rounds against the same set
+without the tail).** 169 -> 165 ms/token, step min 165.2-165.5 -> 162.1-162.2; 129/129 on prompt512
+`--gemm-block` and 33/33 on short.ids. The step's `lm_head` field went 8.4-9.1 -> 6.5-7.2 ms. The three
+parts' images are identical apart from build stamps; main core 15536 B with the tail.
+
+**Result 2026-10-05, the data-word counts and the prep core (round 2, `memfit`; kernel set
+`open_kernels_memfit` on top of `open_kernels_a35`; container `Ternary-Bonsai-2-27B-NPU2-lmhead`).**
+Main core 15280 -> 13760 B, prep core 2320 B. Logits byte-identical to `open_kernels_a35` (68 of 68
+`--dump-logits` files), 33/33, 129/129. One clean window each, 3 interleaved rounds of prompt512
+`--gemm-block` + 128 steps: against `open_kernels_a35` 164 / 164 / 164 -> 162 / 162 / 162 ms/token, step
+min 160.6-160.7 -> 159.2-159.3 (the counts alone are timing-neutral; the prep core is -1.4 ms);
+against PR #161 176 / 176 / 176 -> 162 / 162 / 162, step min 171.7-172.0 -> 158.8-159.0 (5.68 -> 6.17
+tok/s). Timer stamps: the down projection's second piece (preps + GEMV) 259 -> 238 us a layer, with no
+wait for its x elements. Splitting the first piece's preps over the main cores (A1(b)) and moving the
+second piece's table to the prep core were built, byte-identical, and timing-neutral; not kept.
+
+### OPEN-DECODE-SPECULATIVE-VERIFY: a verify pass of 2 to 4 positions, bit-identical to decode steps
+**Applies to:** openflowlm-next (`open_kernels/designs/verify/vux.py`, `vdn.h` and `gemv_t4.h`, `open_kernels/recipes/qwen35.py` `verify_image()`, `open_kernels/harness/stream_patch.hpp` `stateslot` / `attnposv`, `src/open_qwen36/core.cpp` `verify()` / `accept()`, `src/open_qwen36/manifest.cpp` `verify.narrow`, `src/open_qwen36/verify_slots.hpp`)
+**Verification:** test (the slot and position bookkeeping and the two stream patches against a fake, `src/open_qwen36/verify_slots_test.cpp`, ctest `OPEN-DECODE-SPECULATIVE-VERIFY`, run by `build.cmd`; the recipe's emission, `tests/test_verify_image.py`) + manual (bit-identity on the NPU, below)
+
+Speculative decode needs a pass that runs the last committed token and up to three drafted ones
+through the model at once and returns every position's logits. For an all-t2 merged-image spec
+(Ternary Bonsai 2 27B, `verify_image()`), the export adds a **verify image**: one more xclbin in its
+own hardware context `verify`, sharing the decode image's weight pools, consts, KV caches and
+DeltaNet state buffers, with one set of instruction streams per pass width: `vlx`, `vax`, `vlm`
+for 4 positions and `vlxN`, `vaxN`, `vlmN` for N = 2, 3 (the manifest's `verify.narrow`). The
+cores are the same for every width and read n from run-time words. `Core::verify(ids, n, argmax)`
+runs n positions from the current position and returns each position's greedy argmax (cli.cpp's
+tie rule: the first maximum over the real vocabulary; `argmax` may be null) and its logits
+(`verify_logits(j)`, copied from the device on first use); `accept(m)` keeps the first m.
+`verify_width()` is 4 (0 when the kernel set has no verify image, or when `OFLM_OPEN_VERIFY=0`).
+n = 1 is a decode step.
+
+- **Every position's logits are bit for bit what `step()` computes at that position.** Each weight
+  chunk is streamed once for all positions: the four-token tile (`gemv_t4.h`) reads four tokens as
+  the four A rows of the 1-wide tile's mmul from an interleaved table, so each token's int32 sums are
+  exact, and runs the 1-wide float epilogue per token in the same order. GEMVs wider than the hidden
+  size run in 2048-wide K slices with their partial y kept on core in fp32 (the chunk order is
+  unchanged; the 1-wide tile stores and reloads y between chunks too). DeltaNet reads each head's S
+  once and computes every position's S' in place with the 1-wide per-column op order (`vdn.h`); the
+  attention cores walk the cached window once for every query, each with its own running max, sum
+  and output (blocks past a query's position are all padding to it and are skipped); the glue runs
+  every position's conv per tile. Preps, SwiGLU, norms and post are the decode image's own
+  expressions; o's 1/sqrt(128) moved to the post core with the same ops.
+- **Width 4.** Four tokens' tables at K = 5120 (42,240 B) fill a main core's table region, which
+  DeltaNet reuses for its half-head block; the main cores' program is 16,320 B of 16,384.
+- **Run-time words.** Every core reads its per-dispatch words (n, band counts) after a barrier the
+  stream sets once they are written (acquire-greater-equal, so each dispatch consumes it); an
+  acquire-equal barrier stays set after the first dispatch and later dispatches read the previous
+  dispatch's words.
+- **No copies on rollback.** A linear layer's state buffer holds width + 1 slots (`verify.slot_bytes`
+  each). Position j reads its conv rows and S from the j-th slot of the pass's map and writes the
+  (j+1)-th; the committed slot is never written. `accept(m)` makes slot map[m] the committed one; the
+  decode stream `lx` and the verify streams address the state through slots (`stateslot`: every DDR
+  patch on the state argument is re-pointed by an instruction patch). An attention layer writes KV
+  rows pos .. pos + n - 1 and position j attends rows [0, pos + j] (`attnposv`: the window fill once,
+  patched for the last position, and per position its row drain, its row read back and its record);
+  rows past the accepted position are dead and are overwritten.
+- **Buffers.** Every layer's act holds width copies of `verify.act_bytes` (position j at j x
+  act_bytes); the verify image's xres, logits and the tail's scratch are their own globals (`vxres`,
+  `vlogits`, `vlmact`). `checkpoint()` / `restore()` / `reset()` and the block prefill route read and
+  write the committed slot.
+
+**Acceptance criteria (test):**
+- After any sequence of 1- to width-position passes, accepts of 1..n and plain steps, the committed
+  slot holds the state after exactly `position()` tokens, and no pass writes the committed slot.
+- `accept` with no pass pending, after a step, or with m > n is refused.
+- `slot_table` decodes every state transfer's slot; `slot_apply` re-points slot s to perm[s] and keeps
+  the offset inside the slot; a transfer past the last slot is refused.
+- `attnv_table` finds one window length, window offset, row drain and record per position, or one
+  shared window (assigned to the last position) with each row drained and read back; a third patch of
+  one position's row is refused; `attnv_apply(pos)` gives position j the values `attn_apply(pos + j)`
+  would.
+- The recipe emits the verify block (width 4, a 4 KB-aligned slot no smaller than the state, one
+  position's act, `narrow` streams for 2 and 3), the nine streams in context `verify`, `stateslot` on
+  `lx` and the `vlx` streams, `attnposv` (with `nq` on the narrow ones) on the `vax` streams;
+  `OPEN_LAYER_VERIFY=0` (in the build key) or a spec without the in-layer ternary head emits none of
+  it and leaves `lx` unpatched.
+
+**Verification (manual):**
+1. Export with the verify image (`verify_image()` true); every core fits 16,384 B of program memory
+   and the nine streams' core ELFs are byte-identical.
+2. `open_qwen36_cli --model <Bonsai lmhead container> --kernels <set> --ids-file short.ids
+   --verify-check 48` and `--ids-file prompt512.ids --gemm-block --verify-check 48`: 48 greedy
+   positions by `step()` from a checkpoint, then the same positions by verify passes of 2, 3 and 4
+   positions in turn, whose draft is right on two passes of three and wrong at a rotating position
+   on the third, with a plain step every fourth pass. Every compared logit row must be
+   byte-identical (memcmp over the whole vocabulary) and every argmax the reference token: the run
+   prints `VERIFY CHECK PASS`.
+3. The decode step unchanged: the decode images are untouched by the verify image; the token gates
+   (33/33 short.ids, 129/129 prompt512 `--gemm-block`) on the verify-capable set.
+4. Cost: `--bench-verify N --verify-n n` under the timing lock gives the n-position pass and the
+   step (n = 1).
+
+**Result 2026-10-08 (`open_kernels_v6`, the two-position image).** `--verify-check 40` PASS on
+short.ids and on prompt512 `--gemm-block`. Cost at ctx ~512 (`--bench-verify 10`, clean, min): a
+2-position pass 190.4-190.8 ms against a step of 158.2-159.9 ms. History:
+`plans/archive/bonsai2-speculative.md`.
+
+**Result 2026-10-12 (`open_kernels_w4h`, container `Ternary-Bonsai-2-27B-NPU2-lmhead`, width 4).**
+Program memory of the nine streams (identical core ELFs): main cores 16,320 of 16,384 B, attention
+core 0 15,440, glue 16,096, norm 4,704, post 5,856. `--verify-check 48` PASS on short.ids and on
+prompt512 `--gemm-block` (n cycling 2, 3, 4; 47 logit rows each, every one memcmp-identical). CLI
+`--spec` on == off on six cases (up to 4.00 tokens a pass on prompt512), and `oflm serve` spec
+0 / 1 / `--spec` on four prompts identical, a sampled request served. Cost at ctx ~512
+(`--bench-verify 10`, minimum, quiet machine: CPU 30% or less before and after each run, rounds
+with a background job or a load spike discarded, three rounds interleaved): step 164.2-165.0 ms;
+2 positions 197.0-199.1 ms (the v6 image 195.7); 3 positions 230.5-231.2 ms; 4 positions
+261.3-261.5 ms. Each added position costs 31-33 ms: per dispatch the linear layer's `vlx` grows
+0.57 ms a position (48 layers, 27 ms), the full layer's `vax` 0.27 ms (16 layers, 4 ms), the tail
+nothing. A 4-position pass is 1.59 times a step. The 2-position pass did not get cheaper than
+v6's (one S read, one window walk and the parallel argmax saved host time, the weight pass
+dominates); per-position cost stays above the 20-25 ms the four-token tile would need.
+History: `plans/archive/bonsai2-speculative.md`.
+
+### OPEN-DECODE-TAPS: the target's residual at declared layers, kept for the drafter
+**Applies to:** open-kernels (`src/open_qwen36/core.cpp` `set_taps()` / `tap_row()` and the hooks in `step_impl`, `step_verify`, `verify_commit`, `restore`, `step_gemm_prompt`, `step_gemm_block`; `src/open_qwen36/tap_ring.hpp`; `cli.cpp` `--taps` / `--taps-out`)
+**Verification:** test (the ring, `src/open_qwen36/taps_test.cpp`, ctest `OPEN-DECODE-TAPS`, run by `build.cmd`) + manual (the three routes on the NPU, below)
+**Tests:** `src/open_qwen36/taps_test.cpp`
+
+A drafter that conditions on the target's hidden states (OPEN-DRAFT-DFLASH2: five taps per position)
+needs the target's residual stream at a few layers for every position the target runs. `Core::set_taps(layers,
+window = 2048)` turns that on: the residual **after** each listed 0-based layer has finished (its attention
+and FFN adds both in), as f32 `[hidden]`, for every position a decode step, a verify pass or a block prefill
+runs. `tap_row(pos)` returns position `pos`'s taps, the listed layers back to back in the order given
+(`tap_width() = tap_count() * hidden` floats), or nullptr. The layer ids are the drafter's
+`target_layer_ids` (Ternary Bonsai 2 27B: 5, 19, 33, 47, 61; llama.cpp stores these as the inputs of
+layers 6, 20, 34, 48, 62, which is the same tensor). The residual is the engine's own, unrotated.
+
+- **A ring of the last `window` positions.** Row p % window holds position p. A position is held once
+  every tap of its pass is written and until a later position takes its row. Nothing is held for a
+  position that was never run, that is older than the window, or whose pass did not finish.
+- **No kernel changes.** Every layer is one dispatch writing `xres` (`vxres` for a verify pass) in
+  place, so a tap is a host copy between two dispatches. A step or verify pass therefore queues no
+  dispatch behind a tap layer (the next layer would overwrite the residual) and waits for it, reads the
+  residual back and copies it out; with taps off the walk is the one it always was and the kernel set is
+  untouched. A decode step keeps its pipeline: only the dispatch after a tap layer waits for that layer.
+- **A verify row is a step's.** Row j of `verify(ids, n)` holds, byte for byte, the taps a `step()` at that
+  position holds (the pass is bit-identical, OPEN-DECODE-SPECULATIVE-VERIFY). `accept(m)` takes back rows
+  m.. of the last verify pass: `tap_row` of those positions is nullptr until a later pass writes them.
+- **Block prefill** writes the taps of the last `min(prompt, window)` positions: both schedules
+  (layer-major `step_gemm_prompt`, block-major `step_block_moe`) copy the layer's output rows after the
+  layer. These come from the bfp16 GEMM route and differ numerically from the decode route's, like its
+  logits do. The dense-family block route (`step_gemm_block_layer`) refuses taps.
+- `reset()` empties the ring. `restore(s)` drops the rows of positions from `s.pos` on and keeps the ones
+  before it, which are the snapshot's only if the history that led here shares the snapshot's prefix:
+  the caller that cannot tell clears them (`clear_taps()`; `Engine::restore` does, when its token
+  history disagrees with the snapshot's, OPEN-DRAFT-DFLASH2-SYNC).
+- **Cost.** Taps off: nothing (a flag test, no kernel change). Taps on: five host waits and copies of
+  20 KB per row per step or verify pass (about 2 ms a pass), and one 20 KB-per-row copy per tap layer in a prefill.
+
+**Acceptance criteria (test, `taps_test.cpp`):**
+- A ring of 3 taps x 6 floats and a window of 8: after 20 one-position passes, positions 12..19 hold
+  exactly the values written, positions 0..11, 20 and -1 hold nothing.
+- A 4-position verify pass then `drop(2)`: positions 20, 21 held, 22, 23 not; a later 3-position pass from
+  22 holds its own rows and the kept ones; `drop(3)` drops nothing; `drop` after a plain step, or twice,
+  changes nothing.
+- A pass begun and never ended holds nothing for its rows and leaves the others; `clear()` empties the ring.
+- `truncate(pos)` drops the rows from `pos` on and keeps the ones before it.
+- A prefill of 20 positions from 5 into a window of 8 writes positions 17..24 and evicts the rows the earlier
+  positions held; a prefill shorter than the window keeps the positions before it.
+- No taps (`configure(0, ...)`) is off and holds nothing.
+
+**Verification (manual):**
+1. **Step vs the engine's own prefix (the capture is the residual).** `open_qwen36_cli --model <Bonsai lmhead
+   container> --kernels <set> --ids-file short.ids --max-tokens 1 --taps dflash2 --taps-out full.bin`, then for
+   each L in 5, 19, 33, 47, 61 the same with `--layers L+1 --residual-out prefix_L.bin` (no `--taps`): the
+   prefix run's residual after every prompt step must equal `full.bin`'s tap for L, byte for byte.
+2. **Step vs verify.** `--ids-file short.ids --verify-check 48 --taps dflash2` and `--ids-file prompt512.ids
+   --gemm-block --verify-check 48 --taps dflash2`: every verify row j before the wrong draft, and every plain
+   step, holds the taps of the reference step at its position (memcmp), and no tap is held for a row accept()
+   dropped. The run prints `VERIFY CHECK PASS` and the tap row count.
+3. **Against llama.cpp (the convention).** Feed the engine a PrismML llama.cpp run's prompt and greedy tokens
+   (`--ids`, `--taps-out`, step route) and compare with the `.taps` dump of the same ids (`tf3.exe`, `DACC_DUMP`):
+   cosine per position and tap above 0.999 for layers 5, 19 and 33; the two deeper taps carry both engines'
+   numerics (a few rows lower, see the result).
+4. **Block prefill.** `--gemm-block --taps dflash2 --taps-out blk.bin` against the step route's on the same ids:
+   report cosine per tap (the prefill route's own drift). A prompt longer than the window (`first_pos` in
+   `blk.bin.txt` = prompt - 2048) checks the slice against llama.cpp's rows.
+5. **Cost.** `--bench-verify N --verify-n n` with and without `--taps dflash2` (interleaved, on a quiet box:
+   no other NPU job, `--taps` the only difference) and prefill of prompt512 and a 2600-token prompt with
+   `--gemm-block` with and without.
+
+**Result 2026-10-12 (`open_kernels_w4h`, container `Ternary-Bonsai-2-27B-NPU2-lmhead`, taps 5, 19, 33, 47, 61).**
+- Step vs the prefix runs (1): byte-identical at all five taps, 20 positions of `short.ids`.
+- Step vs verify (2): `--verify-check 48 --taps dflash2` on `short.ids` and on `prompt512.ids --gemm-block`: 47 logit
+  rows and 47 tap rows each memcmp-identical, 17 verify passes (n = 2..4, wrong drafts at rotating positions),
+  no tap held for a dropped row.
+- llama.cpp (3), PrismML runs of chat_1, reason_1 (200 positions each) and code_1, doc_1 (640 each), step route:
+  per-position cosine at layers 5 / 19 / 33 never below 0.9999 / 0.9999 / 0.9992 (code_1 layer 33: 0.9997); at layers 47 / 61 the mean is
+  0.9998-0.9999 and 0-14 of 640 rows are under 0.999 (worst 0.934 / 0.954, on ordinary tokens whose massive
+  channel 3994 differs by 10-40% between the two engines). The convention is the layer output: the same
+  comparison one layer early is not close.
+- Block prefill (4), layer-major: on `short.ids` cosine against the step route is 0.9999 at every tap; on
+  `prompt512` 0.9999 at layers 5 / 19, then 36, 131 and 117 of 512 rows under 0.999 at layers 33 / 47 / 61 (means
+  0.9996 / 0.9964 / 0.9954, the bfp16 GEMM route's drift, growing with position). A 2600-token prefill holds
+  positions 552..2599 and those rows match llama.cpp's (layer 61 mean 0.9992). Through the D0 drafter reference
+  (k = 7), the drafts from the block route's taps equal the step route's in 70 of 71 positions of prompt512 (first
+  token 71 of 71); the step route's taps against llama.cpp's give 51 of 54 identical drafts on code_1.
+- Cost (5), clean rounds, no other NPU or GPU job, system CPU 28-38%: taps off is the pre-taps CLI (verify of 4 positions
+  251.4 ms vs 251.0-251.6). Taps on adds about 2 ms a pass: verify of 2 +1.8..+3.8 ms (of ~192), of 3 +0.0..+1.2 (of
+  ~225), of 4 +2.0..+2.3 (of ~251), step +0.7..+2.9 (of ~162): about 1%. Prefill of prompt512 and of 2600 tokens: within
+  run-to-run noise (4.43-4.71 s and 25.5-25.8 s, taps on and off interleaved).
+
+### OPEN-DECODE-SPECULATIVE: speculative greedy decode, opt-in and declared per model, with the same output
+**Applies to:** openflowlm-next (`src/open_qwen36/spec.hpp`, `cli.cpp`, `engine.cpp`; `src/include/causal_lm.hpp` `forward_speculative`; `src/common/AutoModel/automodel.cpp` `_spec_*`, `speculative_unavailable` and the decode loops of `_shared_generate` and `modeling_qwen3_5vl.cpp`; `src/src/main.cpp` and `src/include/utils/vm_args.hpp` `--spec`)
+**Verification:** test (the drafter, the accept rule and `spec_availability`, `src/open_qwen36/spec_test.cpp`) + manual (the hardware gate, the speed, and the `--spec` refusal and log line, below)
+**Tests:** `src/open_qwen36/spec_test.cpp` (built and run by `src/open_qwen36/build.cmd`; `ctest -R OPEN-DECODE-SPECULATIVE`)
+
+A greedy request may decode speculatively: each pass feeds the last token plus a draft of up
+to `width - 1` tokens through one verify pass and keeps the draft for as long as it matches
+the greedy choice, plus the one token the pass picks after it. **The output is the same with
+it on and off**, token for token: a wrong draft token only shortens the pass.
+
+- **Opt-in.** Off by default. `open_qwen36_cli --spec` (`--spec-method M`, default `lookup`;
+  `--spec-width N`, default the kernel set's verify width, else 4; `--spec-ref` forces the
+  reference verifier; `--spec-log` prints one line per pass; `--spec-method dflash2` also takes
+  `--draft <drafter container>` and `--draft-kernels <its kernel set>`, and the run's `spec:` lines then
+  give the tokens-per-pass histogram, the drafter's block pass and cache-row times, and the last block
+  pass's breakdown). In the app, `OFLM_OPEN_SPEC=1` or
+  `oflm serve|run --spec` (which sets the variable); `OFLM_OPEN_SPEC_WIDTH` overrides the width
+  (>= 2), `OFLM_OPEN_SPEC_REF=1` forces the reference verifier.
+- **Declared per model.** Speculative decode runs only for a model whose registry entry declares
+  a method (`"speculative": {"method": "lookup"}`, written by `oflm add`,
+  OPEN-REGISTRY-SPECULATIVE) that this build knows and whose kernel set can serve it: `lookup`
+  needs the verify program; `dflash2` needs it too, plus the drafter container the entry's `draft`
+  names, with its own kernel set. `spec::spec_availability(entry, manifest, resolve)` decides, and
+  gives one of three answers: available; unavailable, with the reason (the entry declares no method,
+  no open kernel set was found, the set has no verify program, the drafter is not installed or was
+  trained for another target); or an error for a method this build does not know, or a `dflash2`
+  with no `draft`, naming what is wrong. Without the flag or the variable the field is not read.
+  - `oflm run|serve <model> --spec` checks the model it names before the NPU is touched (the
+    registry entry and the kernel manifest; no weights) and refuses to start unless it is
+    available: `[ERROR] --spec: speculative decode is not available for <tag>: <reason>`, exit 1.
+    A model `oflm serve` loads later for a request follows the variable's rule.
+  - `OFLM_OPEN_SPEC=1` (it may be set for every model): an unavailable model logs
+    `open_qwen36: speculative decode is not available for <model>: <reason>; decoding normally`
+    once when the engine loads, and decodes as it would without the variable. An unknown method
+    refuses the load (`open_qwen36: speculative decode for <model>: unknown speculative method
+    ...`).
+  - `open_qwen36_cli --spec` has no registry; it checks `--spec-method` against the kernel set
+    the same way and exits 2 before loading weights when it is not available.
+- **Greedy requests only.** The app speculates only while the request's sampler is
+  deterministic: `top_k` 1 or `temperature` 0. Anything that samples decodes as before. A
+  speculative pass calls the request's own sampler on each verified position's logits, in
+  order, only as far as plain decode would have, so the tokens -- and the sampler's penalty
+  history -- are what plain decode produces. (The app's greedy pick is an argmax over
+  bf16-rounded logits, not the CLI's f32 argmax; this is why the engine hands logits, not an
+  argmax, to the app.)
+- **The drafter** sits behind `spec::Drafter`: `propose` up to k tokens to follow the token the
+  pass will feed, given every token the engine has fed, and `observe` the tokens a pass kept;
+  `make_drafter(method)` builds the declared one. Method `lookup` is
+  prompt lookup over every token the engine has fed (prompt and output): the longest suffix of
+  length 4 down to 2 that occurred earlier, its most recent earlier occurrence, and the tokens
+  that followed it, cut at the end of the history. No suffix of length >= 2 recurs: no draft,
+  and the pass is a plain step. Method `dflash2` (OPEN-DRAFT-DFLASH2, `dflash2::Proposer`) turns
+  the target's own taps into drafts: it turns the taps on (OPEN-DECODE-TAPS) when the engine loads,
+  brings its cache to the history before every draft (OPEN-DRAFT-DFLASH2-SYNC) and proposes
+  `verify_width() - 1` tokens; it is built by the engine, not by `make_drafter`, because it needs the
+  core. No hook is needed for a new request, a rewind or a restore: the next `propose` repairs the cache.
+- **Nothing is fed that plain decode would not have fed.** A pass ends after EOS and at the
+  request's remaining length (and the context limit), so the engine's context after a request
+  equals plain decode's; tokens a pass produced are handed out before a cancel is honoured.
+- **Declines** (plain decode for the rest of the request): an image in the request (M-RoPE
+  positions), the history out of step with the position, or the KV window too full for a
+  pass. Engines other than the open one never speculate (`causal_lm`'s default declines).
+- **The verifier.** When the kernel set carries a verify program (`Core::verify_width() > 0`,
+  OPEN-DECODE-SPECULATIVE-VERIFY) a pass is one `Core::verify` of up to that many positions,
+  its per-position logits (`verify_logits`) feed the picks, and `accept(m)` keeps the first m.
+  The reference verifier (`OFLM_OPEN_SPEC_REF=1`, `--spec-ref`, or a verify image switched off
+  with `OFLM_OPEN_VERIFY=0`) gives the same semantics on `step()` + `checkpoint()` /
+  `restore()`: the positions run one step at a time with logits, the recurrent state
+  snapshotted first, and a partial accept restores it and replays the kept positions. Exact,
+  and slower than plain decode -- it exists so the loop is correct before the fast path and
+  checkable after it. A pass with no draft is a plain `step()` either way.
+
+**Acceptance criteria** (`spec_test.cpp`, against a fake engine with a recurrent state and
+per-position attention rows):
+- `[5,6,7,8,9,5,6]` drafts `[7,8,9]` (k 3); `[5,6,1,5,6,2,5,6]` drafts `[2,5,6]` (most recent);
+  `[1,5,6,7,2,5,6,8,1,5,6]` drafts `[7,2,5]` (longest suffix beats a more recent shorter one);
+  `[4,9,4]` drafts nothing (a 1-token match); `[3,4,3,4]` drafts `[3,4]` (cut at the end);
+  incremental pushes, `sync()` and a rebuild give the same drafts on a 3000-token sequence.
+- Speculative greedy == plain greedy on 72 requests (widths 2-4, the reference verifier and a
+  native verify/accept), and the engine's position and recurrent state after the request
+  equal plain decode's.
+- A stop token -- including one accepted in the middle of a pass -- and a length cap
+  (N = 1..40) end the pass exactly there, with plain decode's state.
+- A native verify costs one step per position run.
+- `spec_availability`: `{"speculative": {"method": "lookup"}}` with a manifest whose verify
+  width is 2 -> available, method `lookup`; no `speculative` field, or `null` -> unavailable,
+  "the registry entry declares no speculative method"; `{"method": "mtp"}` -> error
+  "unknown speculative method "mtp" (this build knows: lookup, dflash2)"; a `speculative` without a
+  `method` -> error naming `lookup`; `lookup` with a manifest without a verify program ->
+  unavailable, "the kernel set has no verify program, which method "lookup" needs"; no kernel
+  set -> unavailable. The `dflash2` cases are OPEN-REGISTRY-SPECULATIVE's.
+- `make_drafter("lookup")` proposes `[7,8,9]` from fed `[5,6,7,8,9,5]` and next `6`;
+  `make_drafter` of a method this build lacks builds nothing.
+
+**Verification (manual):**
+1. **CLI gate.** `open_qwen36_cli --model <container> --kernels <set> --ids-file <ids> --max-tokens N
+   [--gemm-block]`, once plain and once with `--spec`: the `token <id>` lines identical. Cases:
+   `short.ids` (33 tokens, no `--gemm-block`), `prompt512.ids` (129, `--gemm-block`), and one
+   prompt per class of the prompt-lookup set (`utilities/spec_lookup_sim.py`'s `chat_1`,
+   `code_1`, `doc_4`, `reason_1`, as tokenized there; 128 tokens, `--gemm-block`). The run's
+   `spec:` line gives passes, drafted passes and tokens per pass.
+2. **Serve gate.** `oflm serve <tag> --port 52626` on a scratch `OFLM_MODEL_PATH` (a copy of the
+   container registered with `oflm add`), the same four prompts as chat completions with
+   `temperature 0`, `max_tokens 128`, `think` as the class has it: once plain, once with
+   `OFLM_OPEN_SPEC=1`, once with `--spec`. The message content (and reasoning) identical; the
+   server log prints `speculative decode: T tokens in P passes` per greedy request. A
+   `temperature 0.7` request with it on prints no such line.
+3. **Speed.** The same pairs under the timing lock, alternated, three rounds: decode tok/s
+   per class from the CLI's `decode` line and the server's `usage.decoding_speed_tps`.
+4. **The declaration.** (a) Register the container with `oflm add`: its entry carries
+   `"speculative": {"method": "lookup"}`, and gates 1 and 2 run through that entry. (b)
+   `oflm serve <tag> --spec` for an installed model whose entry has no `speculative` field:
+   it exits 1 before any weight loads, printing `--spec: speculative decode is not available
+   for <tag>: the registry entry declares no speculative method`; `oflm run <tag> --spec` the
+   same. (c) That model with `OFLM_OPEN_SPEC=1` and no flag, on the open engine: the server log
+   has the `speculative decode is not available for <model>: ...; decoding normally` line once
+   at load, a greedy request answers, and no `speculative decode: T tokens` line follows. (d)
+   `open_qwen36_cli --spec-method mtp` exits 2 naming `lookup`; `--spec` against a kernel set
+   without a verify program exits 2 naming the missing verify program.
+5. **Method `dflash2`.** Install the drafter: `oflm add <Bonsai container> --tag <tag> --speculative
+   dflash2 --draft-model <drafter container>` (the container from `q4nx-build --dflash2-drafter`, its kernel
+   set built by `export_qwen36_kernels.py`; OPEN-REGISTRY-SPECULATIVE). (a) CLI gate with `--spec
+   --spec-method dflash2 --draft <drafter container> --draft-kernels <its set> --spec-width N`, N = 2, 3, 4,
+   the six cases of gate 1: tokens identical to the run without `--spec`. The `spec:` lines give the
+   tokens-per-pass histogram, the drafter's block pass and cache-row times. (b) Serve gate 2 through the
+   entry above, with `--spec`: content identical to the plain run; a `temperature 0.7` request does not
+   speculate; `oflm serve <undeclared tag> --spec` is refused as in 4(b), and so is the drafter with its
+   kernel set missing. (c) Speed as gate 3, per class, against `--spec-method lookup` and no speculation, at
+   widths 2 to 4, with the CPU sampled around every run and busy rounds dropped.
+
+**Results** (CLI, 256 tokens, 3 clean rounds, decode tok/s, spec off -> on; the tokens are identical on all six
+CLI cases and the serve prompts, and a `temperature 0.7` request does not speculate). Lookup at width 2 on
+`open_kernels_v6` (2026-10-08): code 5.85 -> 9.19 (1.57x), doc 1.19x, reasoning 1.09x, chat 1.02x. Method
+`dflash2` at width 4 on `open_kernels_w4h` (2026-10-13): chat 6.06 -> 9.43 (1.56x), code 5.59 -> 9.76
+(1.75x), doc 5.61 -> 9.01 (1.61x), reasoning 6.06 -> 9.74 (1.61x); `oflm serve` 1.26x / 1.43x / 1.46x / 1.53x
+on its own prompts. Prompt lookup at width 4 beats it on code (12.84 tok/s, 2.30x). The per-width,
+per-pass and serve tables and the history are in `plans/archive/bonsai2-dflash2.md` and
+`plans/archive/bonsai2-speculative.md`.
+
+### OPEN-REGISTRY-SPECULATIVE: `oflm add` declares a model's speculative method from its kernel set
+**Applies to:** openflowlm-next (`utilities/oflm-add/oflm_add/__init__.py` `speculative_field`, `choose_open_kernels`, `install_draft`, `--speculative`, `--draft-model`; `src/open_qwen36/spec.hpp` `resolve_draft`, `spec_availability`)
+**Verification:** test (`oflm add`'s entry and install, the engine's availability rule)
+**Tests:** `utilities/oflm-add/tests/test_speculative.py`, `src/open_qwen36/spec_test.cpp`
+
+Speculative decode (OPEN-DECODE-SPECULATIVE) has two declarations with two owners. The kernel
+manifest says what the kernels can do: its `verify` block (OPEN-DECODE-SPECULATIVE-VERIFY), and
+later a draft program for a drafter that runs on the NPU. The model's registry entry says which
+drafter the model uses:
+
+```json
+"speculative": {"method": "lookup"}
+```
+
+`oflm add` shall choose the model's open kernel set before it writes the entry, and write
+`{"method": "lookup"}` when that set's manifest has a verify program, and no field otherwise.
+`--speculative <method|none>` overrides the default: `none` writes no field, and a method is
+written only when the kernel set has what it needs (`lookup`: a verify program); otherwise the
+command is refused, naming what is missing, before the registry is written. Re-adding a model
+rewrites its entry, this field included. Later methods -- an MTP head inside the container
+(`{"method": "mtp"}`), a separate draft model -- are further values here, each with what it needs
+from the manifest.
+
+**Method `dflash2`** (OPEN-DRAFT-DFLASH2) is written as `{"method": "dflash2", "draft": "<name>"}`, where
+`<name>` is the directory of the drafter container under the models root (a directory path also
+resolves). `oflm add <model> --speculative dflash2 --draft-model <drafter container dir>` (or
+`--draft-model` alone) shall, before it writes the registry: require the target's kernel set to have a
+verify program; require the drafter to be a drafter container (`config.json` with `model_type` `dflash2`,
+`model.q4nx`) trained for this target (the same `hidden_size` and `vocab_size`, tap layers that exist in
+its `num_hidden_layers`); find the drafter's own open kernel set by its `spec_hash`, like any model's
+(kernels belong to families), and refuse with the `export_qwen36_kernels.py` command when none is
+installed. Then it copies the drafter container beside the model, links the set at
+`<drafter dir>/open_kernels`, and writes the entry. The engine resolves `draft` the same way
+(`spec::resolve_draft`: a directory, else a name beside the model; the kernel set is
+`<drafter dir>/open_kernels`, or `OFLM_OPEN_DRAFT_KERNELS_DIR`), and `spec_availability` answers
+available only when the entry names a `draft`, the container and its dflash2 kernel set are there, the
+kernel set has a verify program, and the drafter's hidden size, vocabulary and tap layers fit the
+target; otherwise unavailable with the reason, so `oflm serve --spec` refuses before loading weights.
+No second registry: the drafter has no model entry of its own.
+
+**Acceptance criteria:**
+- A kernel set with a verify program and no flag: the entry has `"speculative": {"method": "lookup"}`.
+- The same set with `--speculative none`: the entry has no `speculative` field.
+- A kernel set without a verify program and `--speculative lookup`: refused, the message naming
+  the missing verify program, and no registry written.
+- A kernel set without a verify program and no flag: no `speculative` field.
+
 ### OPEN-DECODE-COMPARE: complete, pinned decode references
 
 **Applies to:** `open_kernels/model/make_decode.py`, `decode_reference.py`,
@@ -6042,6 +11477,65 @@ route. With a K2 set, both env vars run and give the same 24 tokens as the defau
 **Result 2026-10-08:** all of the above on Qwen3-8B (the dense-prefill kernel set) and
 K2-Horizon-3.7B (built from IFM's GGUF).
 
+**Gemma 4 (E2B / E4B).** The gemma4e family's four layer kinds (sliding or global, own or shared KV
+cache) are, by default, four instruction streams over one image (`designs/dense/gx.py`), all in
+context `dx`; only `ln` and `lm` keep their own. The walk changed context 16 times a token on four
+images and changes it zero times inside the layers now.
+
+- The main cores run one program for every kind. The counts that differ between kinds (q|k|v bands,
+  og elements and width, up / gate bands, h elements and width, and each width's group and chunk
+  counts) are RTP words each stream writes before its first fill (`recipes/gemma4e.py` `rtp_words`).
+  Each band is the same GEMV call on the same table as before.
+- Every kind uses the image's main cores (`image_cores`: 8 on both). E2B's sliding kinds ran on 4,
+  because their kv projection is 4 bands; on the image cores 0-3 take one k band each and cores 4-7
+  one v band each (`recipes/dense.py` `qkv_segments`). A row's GEMV does not depend on which core
+  runs it, so this is still bit-exact.
+- One attention core set per kind, each compiled exactly as `dx.py` compiles that kind, with its
+  symbols prefixed so the four sets link side by side. Head width, rotation and the shared row are
+  compile-time in attn.h and the attention cores are within 2-3 KB of full, so one core cannot run
+  two kinds. A set waits on its `ain` while the other kinds run.
+- Each set's og fifos are joined in a memory tile and drained as one: four sets of four og drains
+  would take all 16 of the shim's drain channels. Fills: 8 w, lni, x, 4 ain (14). Drains: 8 y, lno,
+  4 og, 2 aout (15).
+- `dx.py`'s attention cores, norm helper and host sequence as of 2026-10-20 live in
+  `designs/dense/dxkit.py`, which only `gx.py` uses; `dx.py` itself is unchanged, so no other family's
+  kernels move. There is no four-context rollback: `dx.py` does not build the E-series kinds.
+- **Program memory:** main cores 9,552 B (E2B), norm helper 7,408 B, attention cores exactly the
+  sizes of the four `dx.py` builds (fullest 14,512 B on E2B, 14,576 B on E4B).
+
+**Verification (manual, Gemma 4):**
+1. Export the four `dx_*` sets (default flavour) beside a copy of the `ln` and `lm_head_q4` sets;
+   `utilities/core_sizes.py` on each build directory.
+2. The four parts must describe one image: their MLIR outside the runtime sequence is identical.
+3. (Done once, 2026-10-19, when the image replaced four contexts.) Bit-exact against the four-context set, same CLI: `open_qwen36_cli --model <model dir> --kernels
+   <set> --pmode performance --layers N --ids 2,105,2364,107,3689,563,506,5279,529,7001,236881,25685,528,886,13315,236761,106,107,105,4368,107
+   --max-tokens 1 --prefill-logits --dump-logits <prefix> --quiet` at N = 6 (both own-cache kinds) and
+   N = 20 (E2B) / 30 (E4B) (both shared kinds), then the full model with `--max-tokens 24`: **max
+   |diff| 0.0** on every dump.
+
+**Result 2026-10-19 (Gemma 4 E2B and E4B, step 1: one context, the per-layer input still on the
+host).** Both PASS: max |diff| 0.0 on all 22 dumps (21 prefill positions and the next token) at 6
+and at 20 (E2B) / 30 (E4B) layers, and on all 25 dumps of the full-depth 24-token greedy run, the
+same tokens. The four parts' images are identical. Built with mlir-aie 1.4.2, about 4-8 minutes a
+part. `oflm serve` on the E2B one-context set (`OFLM_OPEN_KERNELS_DIR`): "The capital of France is
+Paris." and `oflm-test --llm` PASS 5 of 5.
+
+Decode, `--bench-step 15` (the real step) at positions 1 and 512, two alternated rounds on a busy box
+(other agents building; not `dibs run --measure`), median wall ms/token, submit-ahead row. "Before" is
+the four-context set on the bring-up's engine; "after" is the one-context set with the threaded host
+per-layer step (OPEN-FAMILY-GEMMA4), bit-exact against each other:
+
+| | E2B pos 1 | E2B pos 512 | E4B pos 1 | E4B pos 512 |
+|---|---|---|---|---|
+| before | 113.6 / 116.0 | 128.5 / 126.1 | 187.6 / 184.4 | 206.0 / 205.7 |
+| after | 77.1 / 72.2 | 89.2 / 80.7 | 117.3 / 125.1 | 131.1 / 139.0 |
+
+The one context alone (host step still single-threaded) moved E2B at 512 from 124-128 to 104-106 ms and
+E4B from 205-212 to 193-200 ms; the rest is the threaded host step. What remains on the host per token,
+outside the dispatches, is about 8-15 ms (E2B) and 12 ms (E4B), the per-layer input, which also kept
+submit-ahead off; with the per-layer input in the layer program (OPEN-FAMILY-GEMMA4, now the default)
+both go, and decode is about 2x the four-context set's.
+
 ### OPEN-SPEC-VERIFY: a verify pass over a token block, and the rollback to its accepted prefix
 **Applies to:** openflowlm-next (`src/open_qwen36/{block_host,core}.cpp`, `open_kernels/designs/{gemm_q4,moe_batch}/`)
 **Test category:** test + manual -- the host-stage rollback is unit-tested in
@@ -6083,8 +11577,8 @@ of the request.
   the state leave -- **bit for bit** (`memcmp` and `==` on the bf16 rows, not a tolerance) -- and
   at k = t_real the taped block's own final state. The tape carries the block-start state itself,
   so a replay reads nothing the pass has already overwritten.
-- The forward pass and the replay share one per-token delta-rule step, so the two cannot drift
-  apart: the shared step leaves `deltanet_block` exactly where it was on the fixture (og and S
+- The forward pass and the replay run the same delta-rule helpers, so the two cannot drift
+  apart: the shared helpers leave `deltanet_block` exactly where it was on the fixture (og and S
   within 1e-3 of `replica_block.py`, the conv state bit-exact), which is what the k = t_real case
   above also asserts.
 - A tape that does not match the geometry it is replayed against, or a k past the tokens the
@@ -6115,3 +11609,526 @@ step. No kernel and no hardware is involved in any of it, which is the point of 
 **Result 2026-10-12 (the mismatched tape).** The throw criterion is now tested: a tape from a
 block of another `t_real`, and a tape with an oversized per-token array, both throw. Both
 replayed silently under the first version's at-least-this-big size checks.
+
+- `--speculative dflash2 --draft-model D` (and `--draft-model D` alone): the entry has `{"method":
+  "dflash2", "draft": "<D's name>"}`, D's `config.json` and `model.q4nx` are beside the model, and
+  `<D>/open_kernels` resolves to the drafter's kernel set.
+- Refused, no registry written: dflash2 on a kernel set without a verify program; a drafter whose hidden
+  size differs from the target's; a drafter that taps layer 99 of a 64-layer target; a drafter with no
+  installed kernel set (the message carries the build command); `--speculative dflash2` without
+  `--draft-model`; `--draft-model` with `--speculative lookup`; a drafter whose `model_type` is not `dflash2`.
+- `spec_availability` (`spec_test.cpp`): dflash2 with a verify program, a named drafter that is installed with
+  a dflash2 kernel set and a matching hidden size / vocabulary / tap layers -> available, with the resolved
+  directories; no `draft` -> error naming it; a drafter that is not installed -> unavailable, "is not
+  installed"; no verify program, another hidden size, a tap layer past the target's last layer, or a caller
+  with no way to look for a drafter -> unavailable. `resolve_draft` resolves a name beside the models, a
+  directory path, and refuses a container of another model type, a kernel set of another family, and a
+  missing directory, each with its reason.
+
+### OPEN-DRAFT-DFLASH2: the DFlash 2 block drafter runs on the NPU
+**Applies to:** open-kernels (`src/open_qwen36/dflash2.{hpp,cpp}` (`Drafter`, and `Proposer`, its `spec::Drafter`),
+`dflash2_host.{hpp,cpp}`, `engine.cpp`, `cli.cpp` `--draft` / `--spec-method dflash2`,
+`open_kernels/designs/gemv_t2n/`, `open_kernels/recipes/dflash2.py`, `utilities/dflash2_ref.py`)
+**Verification:** manual (the drafts against the reference); the walk and the GEMV tables have their own
+`test` requirements below
+
+The ternary DFlash 2 drafter for Ternary Bonsai 2 (z-lab's design, naklitechie's Bonsai tune, made ternary in
+the 1024-block Hadamard basis by `utilities/dflash2_train.py`) shall run with every matrix on the NPU and the
+rest on the host, borrowing the target's embedding and its rotated t2 lm head (`lmpool`):
+
+- **Injection, once per committed target position p:** the target's residual after its layers
+  `target_layer_ids` (0-based, unrotated), concatenated, through `fc` and `hidden_norm`; then every layer's
+  K = rope(k_norm(Wk g), p) and V = Wv g into the drafter's cache, rounded to f16. Rows older than the
+  sliding window (2048) are dropped.
+- **A draft:** the block [the last committed token, MASK x 7] at positions p0 .. p0 + 7, embedded with the
+  target's embedding; five layers of norm -> conv_proj -> dynamic 2-tap conv (inside the block only) ->
+  q|k|v -> q/k norm, NeoX RoPE (theta 1e7, all 128 dims) -> attention over the cached rows with p0 + t - p <
+  2048 and every block row -> o -> conv -> residual -> norm -> conv_proj -> conv -> gate|up -> silu * up ->
+  down -> conv -> residual; the final norm; the head on the block rows; top-16 per row and the selector
+  lattice; the greedy walk (OPEN-DRAFT-DFLASH2-WALK). The block is always eight rows and a draft of k tokens
+  is the walk's first k.
+- **The matrices** run on `gemv_t2n` (OPEN-GEMV-T2N), one hardware context for the drafter, one instruction
+  stream per shape: fc 5120 x 25600, every layer's K|V for injection at once 10240 x 5120, conv_proj
+  1280 x 5120, q|k|v 6144 x 5120, o 5120 x 4096, gate|up 34816 x 5120, down 5120 x 17408, the head
+  248320 x 5120.
+
+- **In the engine** (method `dflash2` of OPEN-DECODE-SPECULATIVE) the drafter is a second hardware context on the
+  target's device, built when the weights are resident, which also turns the target's taps on
+  (OPEN-DECODE-TAPS; the drafter's `target_layer_ids`, a ring of its window). Each pass the engine hands it the
+  history and the token to feed; `Proposer::propose` brings the cache to that history (OPEN-DRAFT-DFLASH2-SYNC)
+  and returns `verify_width() - 1` tokens from the 8-row block, cut at the first id the tokenizer does not
+  have. A token it cannot embed (outside the real vocabulary) is no anchor: no draft, a plain step. The verify
+  pass decides every token, so the output is the target's, whatever the drafter says.
+
+The drafter needs no exactness: a different numeric only moves acceptance. So the gate is agreement with
+the reference, not byte identity.
+
+**Verification (manual):**
+1. Taps: `tf3.exe` (d01's teacher-forcing tool over PrismML llama.cpp, HIP) with the fine-tuned drafter,
+   `DACC_DUMP` on, over the 20 prompts (dacc's `prompts/*.txt`, 512 tokens each): every position's taps and
+   the target's greedy trajectory.
+2. Reference: `python utilities/dflash2_ref.py drafts --run <run> --drafter <ft.gguf> --target <PQ2_0.gguf>
+   --pids <20> --stride 2 --out ref.jsonl` (an 8-row block per step, the walk's 7 tokens and margins).
+3. NPU: `open_qwen36_cli --model <Bonsai container> --kernels <its set> --layers 1 --draft <drafter container>
+   --draft-kernels <dflash2 set> --draft-run <run> --draft-pids <20> --draft-stride 2 --draft-out npu.jsonl`.
+4. `python utilities/dflash2_ref.py compare --run <run> --npu npu.jsonl --ref ref.jsonl --k 3 7`: at k = 3
+   and k = 7, at least 99% of drafts identical in all k tokens once near-ties are excepted (a selector
+   margin under 0.1 at the first differing row, or a top-16 boundary swap), and teacher-forced tokens per
+   pass within 2% of the reference's.
+5. Time one pass (k = 7, the 8-row block): `--draft-bench N`, with nothing else heavy running (CPU under 15% and
+   no other NPU process: another session's NPU context or CPU job moves every number by 2-20x).
+6. In the engine: OPEN-DECODE-SPECULATIVE's verification item 5 (tokens identical to spec off at widths 2-4, the
+   speed per class). `--draft-run` (with `--draft-pids`) selects the gate above; `--draft <dir>` with `--spec
+   --spec-method dflash2` drafts for a real decode.
+
+**Result 2026-10-12/13.** Against the reference (fine-tuned t2 drafter, llama.cpp taps): k = 3 99.60% of 2495
+drafts identical (100% excluding near-ties), k = 7 98.40% (99.76%), tokens per pass within 0.06%; the shipped
+FT-3 weights 373/373 on three prompts. A drafter pass is 42 ms on a quiet box (matrices 30.3 of it, the 248k head
+11.3) plus 6 ms to put 8 committed rows into the cache. In the engine: 47 ms and 7 ms at a short context, 69 ms
+and 7 ms at a full window (host attention), the prompt's rows going in once at ~0.85 ms a row. Per-pass
+breakdown, the DMA-floor analysis and the end-to-end tables: `plans/archive/bonsai2-dflash2.md`.
+
+### OPEN-DRAFT-DFLASH2-WALK: the selector walk picks the draft path
+**Applies to:** openflowlm-next (`src/open_qwen36/dflash2_host.cpp` `walk`)
+**Verification:** test
+**Tests:** `src/open_qwen36/dflash2_test.cpp` (`walk_tests`, `top16_tests`)
+
+The lattice of a draft holds, per draft row i, the head's top 16 candidates (descending, the lower id first
+on a tie) and score[i][p][s] = next[cand_s] . (prev[pred_p] * gate_i) + logit[cand_s], where row 0's only
+predecessor is the anchor. The walk shall be common/speculative.cpp's greedy one (beam 1, p_min 0): row 0
+reads predecessor column 0, row i reads the column of the slot row i - 1 chose, the highest score wins and
+the lowest slot on a tie, one token per row.
+
+**Acceptance criteria:**
+- A larger score in another predecessor column of row 0 is not read; row 1 reads column s0, the slot row 0
+  chose, whatever column 0 holds.
+- Two equal best scores in a row: the lower slot wins.
+- The margins along the walk are the winner's score minus the best other slot's in the column read.
+- top16 returns the 16 largest values descending, the lower id first on a tie.
+
+### OPEN-DRAFT-DFLASH2-SYNC: the drafter's cache follows the engine's history
+**Applies to:** openflowlm-next (`src/open_qwen36/dflash2_host.hpp` `plan_sync`, `dflash2.cpp` `Proposer`, `core.cpp` and `engine.cpp` `restore`)
+**Verification:** test (`plan_sync`) + manual (the end-to-end gates of OPEN-DECODE-SPECULATIVE, item 5)
+**Tests:** `src/open_qwen36/dflash2_test.cpp` (`sync_tests`)
+
+Before every draft whose anchor token sits at position P = (tokens fed), the drafter's cache shall hold, for
+the positions [max(0, P - 2048), P) of the history, the taps the target wrote at each, and nothing else.
+`plan_sync(cached, base, fed, window, has_taps)` decides from the token ids the cache holds: keep the longest
+prefix that still equals `fed`; take the taps of the positions after it from the target (`Core::tap_row`),
+at most a window's worth; a position whose taps the target has lost (a prompt longer than its tap ring, an
+image prompt, a rewind past the ring) restarts the cache after it; with no taps for the last position and
+nothing cached there is no draft and the pass is a plain step. So nothing has to tell the drafter about a
+new request, a prompt cache `restore`, a sampled stretch it did not draft in, or a rejected draft: the next
+`propose` repairs the cache from the history. Rows go in by 64, eight to a cache dispatch pair.
+
+**Acceptance criteria (`dflash2_test.cpp`):** an empty cache takes every position; a cache that is the
+history takes only the new rows; one that is up to date takes none; a different token at 60 rewinds it
+to 60; a request that rewound below the cache drops the rest; a 5000-token history injects the last 2048
+only, restarting a cache that ended before the window and extending one inside it; a position the target
+lost restarts the cache after it, unless the cache already covers it; no taps for the last position with
+nothing cached, or an empty history, gives no draft; a cache that begins late is extended from its end.
+
+### OPEN-GEMV-T2N: eight rows through a ternary GEMV, on the host's tables
+**Applies to:** openflowlm-next (`open_kernels/designs/gemv_t2n/`, `src/open_qwen36/dflash2_host.cpp`
+`build_records`, `build_tables`, `reduce_y`)
+**Verification:** test (the host tables and the y layout, against a CPU model of the kernel's contract) and
+manual (the kernel on the NPU)
+**Tests:** `src/open_qwen36/dflash2_test.cpp` (`table_tests`)
+
+`gemv_t2n` shall compute Y[8, N] = X[8, K] W[N, K]^T on the t2 pool (OPEN-QUANT-T2's 2176 B chunks in
+std_perm band order) for every shape the drafter has, on one xclbin: eight cores, each with its own weight
+stream (lm_head_t2's dataflow), work split into items of (64-row bands, a K slice of at most 8 k-tiles) by
+`t2n_plan.plan`, which both the design and the manifest use. The host builds, per (k-tile, 128-group, token
+quad), int16 values at one shift for the quad, each token's integer group sum and the shift; the
+mmul<4, 8, 8, int16, uint8>'s four rows are the quad's tokens, field j's product is 4^j sum(x code), and
+(C_j >> 2j) - sum(x) is the product with (code - 1), exact in int32. Items over different K slices of a band
+are partial sums the host adds.
+
+**Acceptance criteria:**
+- Tables built from x [8][K] and fed through the kernel's contract on the CPU, then `reduce_y`, give
+  W x within 1e-4 of each row's magnitude (fp64 reference), rows of different scales included, with K split
+  into slices and bands over items.
+
+**Verification (manual):** `designs/gemv_t2n/make_test.py --n N --k K` (random ternary weights, eight rows at
+scales up to e^+-3 apart), `run_kernel.exe test/run.cfg`, `make_test.py --compare`: cosine above 0.99999 on
+every row against the fp64 product of the table's own values, at every shape the drafter runs.
+
+### OPEN-CONVERT-DFLASH2: the engine reads the ternary DFlash 2 drafter from its GGUF
+**Applies to:** open-kernels (`src/open_qwen36/dflash2_pack.{hpp,cpp}`, `dflash2.cpp` `Drafter::Drafter` / `pack` / `load_weights`)
+**Verification:** test
+**Tests:** `src/open_qwen36/dflash2_pack_test.cpp` (set `DFLASH2_GGUF` to also check the published drafter)
+
+Changed 2026-12-06: q4nx is retired; the engine loads the published PrismML GGUF
+(`Cyronius/Qwen3.8-27B-DFlash2-Bonsai2-ternary`, arch `dflash`, PQ2_0 projections with `prism.hadamard`
+folded, all drafter signs +1) directly. Each PQ2_0 projection goes straight into gemv_t2n's 2176 B t2 chunks in
+std_perm band order: the 2-bit codes keep their value law ((code - 1) * scale), the fp16 block scale rounds to
+bf16; a code of 3 is refused. The config comes from the GGUF's `dflash.*` keys; `target_layer_ids` is one less
+than `dflash.target_layers`. The target's 5120-wide `prism.hadamard` signs (from the target GGUF) fold into the
+output norm and the selector gate's columns; a drafter with signs other than +1 is refused.
+
+**Acceptance criteria:**
+- Every element of a packed PQ2_0 tensor reads back from the pool as (code - 1) * bf16(scale), and within 0.4%
+  of the fp16 value (synthetic 128 x 1024, and the published drafter's `blk.0.attn_k` / `attn_conv_proj`).
+- Bonsai 2's 5120-wide signs are read from its GGUF header (2,639 negative); the drafter's are all +1.
+
+**Result 2026-10-12:** `make_test.py --n 6144 --k 5120` (10 items over 3 K slices): cosine 1.000000000, maxrel
+2.55e-6, the argmax of every row equal; one core program of 4,240 of 16,384 B serves all eight shapes (the eight
+xclbins differ only in build stamps). **Not done, and why:** four cores a column (the weight stream split over
+them in the memtile) would make the kernel DMA-bound instead of compute-bound, but a round's fill
+[group][k-tile][band][4,352 B] is five loops against the shim's four (and its inner run must stay under 1,023
+32-bit words), so it needs either a drafter-specific pack order or a K split across the column's cores with an
+on-chip sum.
+
+
+
+### Linux GGUF development evidence (2026-10-24)
+
+[GGUF prefill validation](gguf-prefill-linux.md) owns the local Strix Halo
+results for explicit f32-scale projection GEMMs, the Q8-repacked head, and
+KV-sliced decode. The experimental knobs are opt-in, with distinct build
+identities. Source CPU/model gates, retained failures, compiler budgets and raw
+paired-survey paths are recorded there. This evidence does not promote a route
+or establish ArtLite parity; published reports still require the benchmark
+spec's clean release and provenance gates.
+
+
+### OPEN-PREFILL-ATTN-FA-LLAMA: preserve paired probabilities
+
+An opt-in Llama GGUF flash route shall declare `attn_fa.psplit=true` and build
+every attention stream with AF_PSPLIT=1. Both the online denominator and PV
+shall consume the BF16 high and low probability parts. A supporting runtime
+shall refuse an enabled Llama flash route without that declaration; it shall
+also refuse an unavailable window rather than take an unsupported CPU path.
+This preserves the existing Llama probability contract while allowing the
+internal flash implementation to change. The low plane is core-local and does
+not add a hardware buffer argument. Other families retain their existing default.
+Full independent arithmetic, model, window and paired timing gates apply;
+[Linux GGUF development evidence](gguf-prefill-linux.md) retains the rejected
+single-probability experiments and current paired-probability validation.
+
+### OPEN-PREFILL-BFP-HILO-PROBE: explicit compensated input ABI
+
+Development-only Q4 Llama experiments may tag a block projection step
+`fmt: "bfp16_hilo"`. The input is T*K*9/4 bytes of high/residual BFP panels,
+with global order `[K64][T/8][K8][hi,lo]`; output is F32 `[N,T]`. This is
+not the old bfp16 weight/c-tiled-output route. Input twins need the larger
+allocation; staged, block-major and generic GEMM uploads all honor the tag.
+The current host packer accepts bounded finite activations |x|<=1e20, T%32=0
+and K%64=0. It raises exponents on positive mantissa rollover and is tested
+against an independent scalar encoder under three CPU rounding modes.
+
+Sequential/tail use, DIT reinterpretation and split/padded/GLU metadata are
+refused. Old runtimes reject the new format. Existing default manifests and
+local version7 DIT retain their previous contracts. Experimental image assembly
+checks every projection's CDO ELF/init/enable payloads before sharing a context.
+See [the source audit](artlite-prefill-code-audit.md) and
+[owning experimental report](gguf-prefill-linux.md) for numerical/model gates,
+failed variants and timing limitations. No default or parity promotion.
+
+### OPEN-GGUF-DENSE
+
+P5 S6 loads tokenizer and chat-template metadata from a directory containing
+one published GGUF when `tokenizer.json` is absent. Existing tokenizer-file
+directories retain their path. See [the tokenizer contract and offline gates](gguf-tokenizer.md)
+for supported metadata, pinned sources, independent reference limitations and
+publisher disagreements. This tokenizer stage does not establish NPU model
+support; faithful dense carriage and hardware gates remain separate work.
+
+P5 S0's per-tensor selector and compile-only V1 resource evidence are recorded
+in [the dense fit probe](dense-tensor-fit.md), including padded-q8 carriage and
+the pre-existing shim-drain planning discrepancy.
+
+P5 S1's code-preserving Q4_K packer, GGUF int8 projection carriage, family-neutral
+view switches and independent offline checks are recorded in
+[the dense carriage report](dense-gguf-s1.md). Mixed-file runtime export stays
+refused until S2 supplies per-layer variant dispatch and q8 block prefill. The
+runtime patch is on the PR 209 + Nanbeige lineage; hardware gates remain open.
+
+### OPEN-TURBO-PREFILL
+
+`run` and `serve` accept an explicit boolean `--turbo`. This opts into a
+complete lower-precision companion kernel bundle at `DIR/turbo/` where DIR is
+`--kernels`. Missing or unsupported bundles fail; there is no precision fallback.
+The selected bundle's `turbo.json` requires schema_version1, experimental:true,
+precision:bfp16-hh, arithmetic:"HH only; low limbs ignored", and SHA256 bindings
+for base_manifest_sha256 and turbo_manifest_sha256. Auto retains layer-major scheduling when supported; explicit block is retained.
+The bridge must confirm a batched route; sequential and mock are incompatible. The existing base selection
+remains the default. Server mode applies this choice to the resident engine.
+
+The initial HH-only Llama1B GEMM keeps the explicit bfp16_hilo host ABI and
+ordinary F32[N,T] output, but omits HL/LH terms. Source Q4 weights, attention
+probability precision and decode remain as in the selected image. Its resource
+and numerical/model gates are separate from compensated BFP. The turbo profile
+is declared before measurements: median cosine >=.9990, at most5pp argmax drop,
+NLL <=sequential*1.01; strict remains .9999/1pp/*1.005. Record CPU||route KL.
+See utilities/gguf-prefill/README.md and the active performance plan for commands
+and actual hardware evidence; the interface alone is not a speed or quality claim.
+
+### IMAGE-FLUX2-GGUF: the FLUX.2 [klein] DiT from a published GGUF
+**Applies to:** phlegm (`open_kernels/klein_gguf.py`, `open_kernels/flux2_native_generate.py`, `phlegm-core/src/image.rs`)
+**Verification:** test
+**Tests:** `specs/open-engine/tests/test_klein_gguf.py`
+
+With `--transformer-gguf FILE` (config `transformer_gguf`), the native FLUX.2
+runner shall read the DiT from the GGUF and the text encoder, VAE and tokenizer
+from the diffusers checkpoint, because no GGUF of those exists. BFL names map to
+diffusers names, fused q|k|v splits in q, k, v order, the geometry comes from the
+tensor shapes, and the final adaLN halves swap when the file is in BFL's
+(scale, shift) order (detected against the checkpoint's own tensor, locally or by
+an HTTP range read, else assumed BFL with a warning). The packed-weight cache is
+`packed_gguf_<stem>/`, fingerprinted with the file's identity and the modulation
+order. Ported from OFLM c2a9e094.
+
+**Acceptance criteria:**
+- F32, F16, BF16, Q8_0, Q4_0 and Q4_1 decode to the stored values in HF layout.
+- Fused q|k|v tensors split into q, k, v per stream; single-block and norm names map.
+- A K-quant tensor is refused with "K-quant" in the error.
+- `bfl_modulation=True` swaps the halves of `norm_out.linear.weight` only.
+- The geometry read from tensor shapes matches the transformer config keys.
+
+### IMAGE-FLUX2-GGUF-FETCH: one command installs klein from a GGUF repo
+**Applies to:** phlegm (`open_kernels/klein_fetch.py`)
+**Verification:** manual
+
+`klein_fetch.py --out DIR --kernels SET` takes the best DiT quant from the repo
+(default `Atomic-Germ/FLUX.2-Klein-4B-OpenFLM-GGUF`, Q8_0 first), fetches or links
+the checkpoint parts its README's `base_model` names, records the modulation
+order, and writes a `phlegm image` config.
+
+**Verification (manual):** run it with `--gguf` and `--checkpoint` (or without, to
+download); the config it writes passes `phlegm image --config` and gives a
+coherent 512 image. Done 2026-11-14 on Windows (see the sub-spec).
+
+### IMAGE-FLUX2-WINDOWS: the flux2 backend on native Windows
+**Applies to:** phlegm (`phlegm-core/src/image.rs`, `open_kernels/flux2_native_generate.py`, `open_kernels/harness/npu_host.py`)
+**Verification:** manual
+
+On Windows, `phlegm image` and `phlegm serve-images` with `backend=flux2` shall run
+the runner directly (no bash), with the environment a PowerShell `env_script`
+leaves behind. The prompt reaches the runner byte for byte. The runner's default
+dispatch is one hardware context from the configuration's full ELF.
+
+**Verification (manual):** `phlegm image` with a prompt holding `"`, `;`, `$HOME`,
+`&` and `%PATH%` arrives unchanged in `summary.json`; `serve-images` answers
+`/v1/models`, a 1024 generation, 512 and 1024 edits with 200, and
+`guidance_scale` or an unsupported size with 400. Done 2026-11-14.
+
+### OPEN-ONBOARD-ONE-COMMAND
+
+**Test category:** manual on Windows and Linux.
+
+A checkpoint with a supported family recipe can be derived, validated, built and registered with one command. Run `python utilities/build-new-spec.py --spec qwen3-4b --dry-run` on Windows to inspect the plan without building. Select a checkpoint via `--repo` or `--gguf`, then run the same tool under the NPU lease.
+
+- `RC=0, spec ready` reports an existing compatible set or a completed gate, build and registration. Decode with the resulting kernel set through Phlegm.
+- If the recipe rejects the shape, the command names the constraint and saves the generated spec in `open_kernels/recipes/candidates/`.
+- `NOT_AUTOMATED` identifies the operation that needs a manual fixture or design change.
+
+### OPEN-BERT-FUSED: BERT encoders in one NPU dispatch
+
+**Applies to:** open-kernels (`open_kernels/designs/bert_fused`, `npu_offload/bert_fused`,
+`utilities/bert-embeddings`), phlegm
+**Verification:** test for the packer and CPU model; manual for the hardware gates
+
+A BERT embedding GGUF of width 384, 768 or 1024 (heads of 32 or 64, FFN of four times the width, Q8_0)
+runs all its layers in one NPU dispatch: 256 tokens a dispatch at width 384 and 128 at the larger widths,
+and longer inputs to 512 tokens as slots. The host does tokenization, the embedding gather, pooling and the unit norm.
+The width-768 graph also runs gte-multilingual-base for inputs to 2,048 tokens (16 slots) and
+nomic-embed-text-v1.5 for inputs to 512 tokens (its Q8_0 GGUF is the shipped source):
+rotary positions on Q and K from a table the host sends, and a gated FFN (SiLU or GELU gate). Their
+prompts, reduced dimensions and GTE's sparse output work as on the GEMM route, which keeps their longer
+tiers. The pack script accepts a Q8_0, F16 or F32 GGUF for this route. Design, formats and measurements: [bert_fused](../../open_kernels/designs/bert_fused/README.md).
+Evidence: [the BERT audit](bert-embeddings-production-bar.md).
+
+**Acceptance criteria:**
+- Row scales are bf16-exact, codes are int8, and a row's sum of |codes| is under 2^15.
+- Activation codes are two int8 digits of a 16-bit code within half a step of `x / 2^e`.
+- A weight packet holds the byte of `(kb, k, n)` at `kb * 64 + k * 8 + n`, the bias at 3072 and the scale at 3328.
+- Each text occupies whole cores; the spare rows of its last core have their own segment and zero states.
+- A core's rotary table holds, per chunk of 8 frequencies, cos, sin and -sin as bf16 high and low parts
+  `[token][8]`; high plus low is within 2^-15 of the value. A row's position is its index in its text, and
+  spare rows use position 0.
+- A gated FFN group's weight pairs are in the order gate, up, down.
+- In the wide slot graphs a control element holds its slot's segment IDs, and each K/V place holds its
+  eight keys' segment IDs at the byte after its head.
+
+**Verification (manual, NPU):**
+- `check.py --packed PACKED --cases CASES` reports cosine to the publisher vectors of at least 0.995
+  (MiniLM measured 0.99899 minimum, BGE-small 0.99966) and `packed_vs_single_max_abs_difference` of 0.
+  Nomic (`--pooling nomic`) measured 0.99531 from the Q8_0 GGUF and 0.99658 from the F16 GGUF at inputs
+  to 512 tokens; GTE (`--pooling cls`) measured 0.99869. On 8 and 16 slots GTE measured 0.99889 and
+  0.99892; Nomic measured 0.99637 on 8 slots from the F16 GGUF and is not served on 16 slots.
+- Through the worker, for Nomic and GTE: text input with the prompt gives the vectors of the same token
+  IDs bit for bit; a reduced `dimensions` request has cosine of at least 0.995 to the publisher's reduced
+  vector; GTE `return_sparse` has cosine of at least 0.99 to the publisher's sparse vector (measured
+  0.9980 minimum) and is the same alone or in a batch.
+- Through `phlegm serve`: the same cosine gate at 64, 128 and 256 tokens (and 257, 384 and 512 for
+  BGE-small), an identical vector for a repeated short request after a full-context request, and HTTP 400
+  above the model's limit.
+### OPEN-PREFILL-BATCHED: a model does not ship with one-token prefill
+**Applies to:** openflowlm-next (every `OPEN-FAMILY-*` model; `open_kernels/recipes/`, `src/open_qwen36/`)
+**Verification:** manual (needs the NPU and the model's kernel set)
+
+A model added to the open engine shall prefill a prompt in token blocks (the block route of
+`OPEN-PREFILL-BATCH`, or another route that dispatches once per block), not one token per full pass. A
+model whose prefill still runs one token at a time is not finished: it does not go into a release
+or a PR to upstream, whatever else it passes. The reason is cost. Shipping it only creates a
+follow-up, and a long prompt (a tool conversation, a document) then takes as long as that many decode steps.
+
+**Acceptance criteria:**
+- A prompt of at least 512 tokens served through `oflm serve` reports `usage.prefill_speed_tps` at
+  least 3 times the same request's decode rate. One-token prefill measures about 1 times; 3 times is a floor that
+  separates the two routes, not a speed target.
+- The engine's load log names the batched prefill route the model uses, or the model's report
+  says which route and why.
+
+**Verification (manual):**
+1. Install the model with `oflm-add` into a scratch root and `oflm serve` it under `dibs run npu`.
+2. Send one request with a prompt of at least 512 tokens and `max_tokens` 64. Read `usage.prefill_speed_tps`
+   and the decode rate from the response and the server log. Discard the first three requests of a fresh
+   server; they read fast.
+3. Pass when the prefill rate is at least 3 times the decode rate. Record both rates in the model's report.
+
+**Known gaps, 2026-11-13** (each blocked by batched-prefill kernel work): Hy-MT2 1.8B, Gemma 3 1B (the
+one-kv-head attention record and the padded widths), and the Gemma 4 12B as main ships it (two contexts on
+`dx.py`; its prefill runs one token at a time). Gemma 4 E2B / E4B left this list on 2026-10-20
+(`OPEN-PREFILL-G4`: 8.6-13x).
+
+### OPEN-PREFILL-G4: Gemma 4 E2B / E4B prefill in blocks
+**Applies to:** openflowlm-next (`open_kernels/recipes/gemma4e.py`, `src/open_qwen36/` `block_host.cpp`, `core.cpp`, `manifest.cpp`)
+**Verification:** test (the recipe emission, the manifest checks and the host attention) and manual (the route on the NPU)
+
+A Gemma 4 E-series kernel set carries a block prefill route per layer kind (`gemm_block` of kind `gemma4`, T = 256 tokens),
+and the engine prefills a prompt of 64 tokens or more through it. Per layer, in this order: the entry norm; the
+input projection as one GEMM (q|k|v on a layer with its own cache, q alone on a KV-shared one); attention on the
+host; the o GEMM; the sandwich norms and residuals; the gate and up GEMMs, GELU-tanh and the down GEMM; then the
+per-layer input (E2B / E4B: the gate GEMM, GELU against this layer's input, the projection GEMM, its norm and
+residual) and the layer scalar. Every GEMM is the unchanged `gemm_q4_prefill` over the layer's decode pool, so the
+whole block stays in one `gemm` hardware context; the per-layer inputs of the block come from one host matrix
+product over the model projection (a bf16 weight, never re-quantized). The host attention is the model's: q and k
+RMS-normed with their weights, v without one; the first `rot/2` pairs `(i, i + hd/2)` rotated by the kind's table;
+scores unscaled; causal, and cut to the 512-row window on the sliding kinds; K and V cached as bf16 rows `[k | v]`
+in the decode layout, so decode continues from a block-prefilled cache; a KV-shared layer reads its source layer's
+rows.
+
+**Acceptance criteria:**
+- The recipe emits for every kind seven steps, each weight one contiguous run of
+  pool ops of exactly N x K x 5/8 bytes, a build and a kernel per GEMM shape, the same route in the `gguf` view,
+  and nothing of the decode manifest changes (`tests/test_gemma4_block_prefill.py`).
+- The manifest reader refuses a route whose shared kind has a k / v width, whose position table has another
+  rotary width, that lacks a step, or whose per-layer input width disagrees (`manifest_test.cpp`).
+- `host::gemma4_attention` equals a naive double-precision walk of the same definition, with cached rows, a
+  window, a shared layer and a partial rotation (`block_host_test.cpp`, `max |diff| < 2e-4`).
+- Block against one-token route on a prompt of a few hundred tokens: correlation >= 0.999 at every position, the
+  same argmax except near ties, the same greedy tokens (manual).
+- A prompt of at least 512 tokens served through `oflm serve` reports `usage.prefill_speed_tps` at least 3 times
+  its decode rate (`OPEN-PREFILL-BATCHED`), and `oflm-test --llm` passes 5 of 5 (manual).
+
+**Verification (manual):** on the Gemma 4 E-series installs, export the set (the `gemm_n*_k*` shapes come with
+the export), point `open_qwen36_cli --model <dir with model.gguf> --kernels <set>` at a prompt of a few hundred
+ids twice, with `OFLM_OPEN_GEMM_BLOCK=0` and with `--gemm-block`, both `--prefill-logits --dump-logits`, score
+them with `python utilities/cmp_prefill_logits.py <seq prefix> <block prefix> --vocab <real vocab>`, then
+`OPEN-PREFILL-BATCHED`'s procedure.
+
+**Result 2026-10-20 (Strix, E2B and E4B GGUF installs, host attention; other agents were on the box, so the ratio inside one request is the figure):**
+E2B, 300 tokens, block against the one-token route: argmax 300/300, top-5 set 293/300, correlation median
+0.99997, one position (263) at 0.9938 with the same argmax and a top-2 margin of 8.9; the 24 greedy tokens are
+identical. Through `oflm serve` (`max_tokens` 64, first three requests discarded; prefill / decode tok/s): E2B
+469 tokens 160 / 14.1 (**11.3x**), 869 tokens 138-144 / 12.8-13.5 (10.7x), 3219 tokens 143-144 / 11.4-11.6
+(12.5x), 6419 tokens 121-122 / 9.0-9.2 (13.4x); E4B 469 tokens 89 / 10.0-10.3 (**8.8x**), 869 tokens 85-86 /
+9.8-10.0 (8.6x). The one-token route on the same installs: E2B 18-21 tok/s prefill against 11-13 decode
+(1.4-1.6x), E4B 7-9 against 6 (1.2-1.5x). `oflm-test --llm` passes 5 of 5 on E2B and on E4B. One 256-token
+block at 1k tokens on E2B takes 1.5-1.7 s: GEMMs 0.87 s, norms, GELU and residuals 0.21-0.24 s, GEMM input and
+output tiling and transposes 0.15 s, host attention 0.11 s (first block) to 0.31 s (fourth).
+E4B, 300 tokens, block against the one-token route: argmax 300/300, top-5 set 286/300, correlation median
+0.99999, minimum 0.99955, the 24 greedy tokens identical. The 12B (five steps, K = V global layers, layer scalar on the host)
+through `oflm serve`: 473 tokens 41.7-42.8 / 2.5-3.5 tok/s (12-17x), 873 tokens 38.7-39.8 / 2.5-2.8 (14-15x);
+`oflm-test --llm` 5 of 5. Its logits gate, on a real 341-token English paragraph (the first probe, a templated
+prompt, made the one-token route loop on one token): argmax agrees at 335 of 340 positions (the first miss is at
+position 28), correlation median 0.99987 (minimum 0.961 at position 319), mean next-token NLL 6.797 for the one-token
+route and 6.771 for the block route (-0.026 nats/token, mean |per-position difference| 0.078); the greedy tokens agree
+at step 0 and differ from step 1, where the one-token route repeats one token. Block against one-token after the first
+1 / 6 / 12 / 24 layers: correlation median 0.999994 / 0.999982 / 0.999961 / 0.999968, minimum 0.99997 / 0.99996 /
+0.99988 / 0.9886, so no layer breaks the route; a few positions drift in the deeper layers. The E2B results of
+`OPEN-SERVE-TOOL-FOLLOWUP` replace the earlier open question about the stream-mode re-prefill.
+The NPU attention (`OPEN-PREFILL-ATTN-WIDE`, `fa_wide`, `OFLM_OPEN_ATTN_WIDE=1`; the host's is the default until its
+accuracy gate passes), E2B, `open_qwen36_cli`, 256-token blocks: at 1000 tokens host attention takes 1.60-1.69 s a
+block (152 tok/s over the prompt) and fa_wide 1.74-1.79 s (142 tok/s); at 4000 tokens the host's blocks grow from
+1.74 s to 2.54 s (4000 tokens in 32.2 s, 124 tok/s) while fa_wide's stay at 1.66-1.86 s (28.2 s, 142 tok/s). Its attention stage is flat
+at about 0.23 s against the host's 0.37 s to 1.09 s, but the GEMM column rises by 0.29 s a block (the two extra
+hardware-context switches), so it pays above about 2.5k tokens. Through `oflm serve` at 6419 tokens (prefill /
+decode tok/s): E2B host 119.8-128.2 / 8.8-9.2, fa_wide 128.4-129.6 / 10.5-11.0; E4B 82.1 / 6.9-7.1 either way.
+The first block costs the same as the others in the CLI (1.69 s against 1.60-1.66 s) and the first 469-token
+request through serve matches the second (2.97 s against 2.92 s), so there is no per-request warm-up.
+One 31019-token prompt through `oflm serve` on E2B (host attention, 4096-token chunks): prefill 30.9 tok/s (1002.7 s),
+decode 3.6 tok/s, **8.6x**. The host attention is quadratic (the per-block attention time grew about 0.29 s per 1000
+tokens of context at 4k and the 32k prompt took 17 minutes), so the NPU attention is what a long prompt needs.
+Gate for choosing fa_wide automatically (`OFLM_OPEN_ATTN_WIDE=auto`: the host's up to 4096 tokens, fa_wide past them; the
+12B stays on the host's), host attention against fa_wide on 5200 tokens of prose, `open_qwen36_cli --gemm-block`: E4B
+next-token NLL 3.4541 against 3.4538 (-0.009 %), argmax agreement 98.08 % (5099 of 5199), correlation median 0.99983,
+minimum 0.9587; E2B NLL 3.9282 against 3.9326 (+0.110 %), argmax agreement **97.69 %** (5079 of 5199, under the 98 % bar),
+correlation median 0.99973, minimum 0.9385. E2B is 0.31 points under the 98 % argmax bar; it is accepted: the first misses
+are at positions 4 and 7 (early near-ties), the NLL difference (+0.11 %) is far under the 0.5 % bar, E4B passes, and the
+comparison is route against route, so each route's own error against the model counts twice. `auto` is therefore the
+default on the E-series (the 12B stays on the host's attention); `OFLM_OPEN_ATTN_WIDE=1` forces fa_wide and any other
+value (`0`) the host's. fa_wide's gain over the host's attention at long prompts is 1.13x at 4.5k tokens and 1.63x at
+8k (Att's data). The CLI prefill times of this gate include writing the logits of every position and are not speeds.
+With `auto` on (a refreshed set, the load log names "the host up to 4096 tokens, fa_wide on the NPU past them"),
+`oflm-test --llm` passes 5 of 5 on E2B and on E4B, and the same 31019-token E2B prompt through `oflm serve` prefills at
+**138.0 tok/s** (224.8 s) and decodes at 3.06 tok/s, a ratio of **45x**, against the host's attention on the same box
+40.8 tok/s (760 s; 30.9 tok/s on the earlier, busier run), so 3.4x faster than the host's attention.
+
+### OPEN-GEMMA4E-KVBFP: Gemma 4 E-series global caches in 8 bits, scored in bfp16
+**Applies to:** open-kernels (`open_kernels/designs/attn/kvbfp.py`, `attn_kvbfp.h`, `attn_bfp*.cc`, `designs/dense/dxkit.py`,
+`recipes/gemma4e.py`, `harness/stream_patch.hpp`, `src/open_qwen36/` `kvbfp_host.hpp`, `core.cpp`, `manifest.cpp`, `block_host.cpp`)
+**Verification:** test (the format, the engine's reader and writer) and manual (the kernels on the NPU, the model gates)
+
+A set exported with `G4E_KVBFP=1` keeps the global kinds' K / V cache as records of int8 mantissas over one
+exponent per K row and one per V row of a kv head (`[K x HD | Ek Ev 0 x6 | V x HD | 0 x8]`), 8 tokens a block, each
+8x8 operand one 64-byte chunk (`kvbfp.py` is the reference). The decode kernels write the record and score blocks
+with the bfp16 8x8x8 multiply: q in the log2 domain, an integer row maximum, P times 2^(Ev - 133) quantized per
+block of 8 keys, V's mantissas as integers. The manifest marks the kernel `kv_format: bfp8` and the layer state
+`format: bfp8`; the engine patches the record's drain into its block and the window in whole blocks through the
+one holding `pos`, and the host block attention reads and writes the same records (no second copy of the cache).
+`G4E_KVBFP=0` (the default) exports the bf16 cache.
+
+**Acceptance criteria:**
+- The record round-trips each value within half a step, block-8 quantization equals the NPU conversion
+  (`bfp16_host`), the tiling puts each operand in one chunk, and the scorer's arithmetic stays within cosine
+  0.9995 of exact attention (`tests/test_gemma4e_kvbfp.py`).
+- The engine's `kvbfp::put` writes the bytes `kvbfp.py` writes, and `kvbfp::get` reads the values `kvbfp.kv`
+  reads (`tests/test_gemma4e_kvbfp.py`, compiled with the host compiler).
+- On one NPU core (`kvbfp_check.py` on `kvbfp_probe.py`): the record bit-exact, the q tiles within 2^-6, the
+  attention cosine >= 0.9999 against the scorer's arithmetic and >= 0.999 against exact attention (manual).
+- Model gates against the bf16 set: greedy tokens identical or diverging at a near tie; logits close at 2K and 32K;
+  the 32K needle (manual).
+
+**Verification (manual):** `python build_design.py designs/attn/kvbfp_probe.py <dir>` then
+`python designs/attn/kvbfp_check.py <dir> --norms <E2B q/k norms .npz> --pos 37` (pos 32-39 with the default 5
+blocks): prints PASS. For the model, export with `G4E_KVBFP=1`, run `open_qwen36_cli --gemm-block` on the 27, 2,098,
+8,018 and 32,018-token prompts against the bf16 set, compare tokens and `--dump-logits`, and run the 32K needle
+through `phlegm serve`. Results are in `plans/gemma4e-production-bar.md`.
+
+### OPEN-SERVE-TOOL-FOLLOWUP: a tool round trip prefills only what is new
+**Applies to:** openflowlm-next (`src/server/tool_messages.hpp`, `src/common/AutoModel/modeling_gemma4e.cpp`)
+**Verification:** test (the follow-up prompt, `src/server/tool_messages_test.cpp`) and manual (the cache on the NPU)
+
+The follow-up request of a tool exchange (the assistant's call, then the tool's reply) renders a prompt that begins
+with the tokens the model generated for the call, so the engine keeps its cache and prefills only the reply and the
+new generation prompt. The Gemma 4 template writes tool calls with unquoted keys, which minja's capability probe
+does not recognize; the polyfills it then applies moved the call out of the model turn into a JSON blob after the
+response, and the cache never matched. Gemma 4's chat template is applied with the polyfills off and the call's
+string arguments deserialized (`tool_messages::gemma4_template_options`, `deserialize_tool_arguments`), as
+`Gemma4_12B` already did.
+
+**Acceptance criteria:**
+- Rendering `[user, assistant tool_calls (string arguments), tool]` through the Gemma 4 template with the server's
+  rewriting contains `<|tool_call>call:get_price{item:<|"|>widget<|"|>}<tool_call|>` before
+  `<|tool_response>response:get_price{price:18}<tool_response|>`; the same render with minja's default options does not
+  (`tool_messages_test`, check "the follow-up prompt keeps the assistant's tool call").
+- Through `oflm serve` on E2B, `oflm-test --tools` passes 16 of 16 and the log shows no "System prompt changed" for
+  the follow-ups (manual).
+
+**Result 2026-10-20 (E2B, block route):** before, every follow-up re-prefilled 409-412 tokens in 3.6-4.8 s (111-122
+tok/s; 6 cache misses in a run, the first difference at the first generated token: cached `<|tool_call>` 48,
+prompt `<|tool_response>` 50); after, it prefills 12 tokens and the first token arrives in 0.5-1.4 s, with no
+cache miss; `oflm-test --tools` 16 of 16 both times.

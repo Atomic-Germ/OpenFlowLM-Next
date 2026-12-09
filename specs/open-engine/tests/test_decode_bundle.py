@@ -73,8 +73,8 @@ def test_export_cfg_reads_export_paths_not_working_builds(bundle, tmp_path):
     root, current, _ = bundle
     m = load(root, current)
     cfg = build_cfg(m, 1, 1, tmp_path, tmp_path, 8, kernel_dir=root)
-    assert f'xclbin dx {root}/dx/final.xclbin' in cfg
-    assert f'kernelx dx dx {root}/dx/insts.bin' in cfg
+    assert f'xclbin dx {root.as_posix()}/dx/final.xclbin' in cfg
+    assert f'kernelx dx dx {root.as_posix()}/dx/insts.bin' in cfg
     assert 'unrelated-working-build' not in cfg
 
 
@@ -102,6 +102,11 @@ def test_export_symlink_cannot_read_outside_bundle(bundle, tmp_path):
     binary = root / 'dx/insts.bin'
     outside = tmp_path / 'external.bin'
     binary.rename(outside)
-    binary.symlink_to(outside)
+    try:
+        binary.symlink_to(outside)
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) == 1314:
+            pytest.skip('Windows symlink privilege is unavailable')
+        raise
     with pytest.raises(ValueError, match='escapes'):
         load(root, current)

@@ -335,7 +335,10 @@ if(NOT OFLM_USE_HRX)
         "${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/core.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/block_host.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/engine.cpp"
-        "${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/vision/vit.cpp")
+        "${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/vision/vit.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/dflash2.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/dflash2_host.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/dflash2_pack.cpp")
 endif()
 
 # ———————————————————————————————————————————————
@@ -387,7 +390,7 @@ if(NOT OFLM_USE_HRX)
     # compile error at best and as the wrong tokenizer at worst. Scoping it to
     # these fourteen files means nothing else in the tree can even see them.
     set_source_files_properties(${OPEN_NPUE_SOURCES} PROPERTIES
-        INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/open_npue")
+        INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/open_npue;${CMAKE_CURRENT_SOURCE_DIR}/../npu_offload/gemm_rtp")
 
     # /arch:AVX2 IS LOAD-BEARING AND IS LOST IN SILENCE.
     #
@@ -661,13 +664,20 @@ if(NOT OFLM_USE_HRX)
         endif()
     endif()
     # Block host stages and their host-attention / argmax helpers use AVX2 and
-    # FMA intrinsics. Keep the flags on that translation unit only.
+    # FMA intrinsics. Enable them only for the host kernels that use them.
     if(MSVC)
         set_source_files_properties(
             "${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/block_host.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/core.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/dflash2_host.cpp"
             PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     else()
-        set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/block_host.cpp" PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-ffp-contract=off")
+        set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/block_host.cpp"
+            PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-ffp-contract=off")
+        set_source_files_properties(
+            "${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/core.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/dflash2_host.cpp"
+            PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
     endif()
 endif()
 

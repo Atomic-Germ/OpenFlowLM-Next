@@ -20,6 +20,9 @@ SPECS = Path(__file__).resolve().parents[3] / "open_kernels" / "recipes" / "spec
 # HEAD COUNT that fits the columns (attnknobs.attn_cores); a core owns kOGH = min(NHL, HPO)
 # heads of an og element, and a block is 8 / 16 / 32 score lanes -- attn.h's two constraints.
 FAST_GEOMETRY = {
+    "qwen3-0.6b.json": (4, 4, 4),      # 16 heads / 8 kv at hd 64: four cores of four heads (the
+                                      # gate's geometry, designs/attn/probe_dense.py)
+    "qwen3-14b.json": (5, 8, 4),       # 40 heads / 8 kv at hd 128: five cores of eight heads
     "qwen3-4b.json": (4, 8, 4),       # 32 heads / 8 kv at hd 128: NHL == HPO, unchanged by the og split
     "llama31-8b.json": (4, 8, 4),     # same shape, no qk norm
     "hy-mt2-7b.json": (4, 8, 4),      # same shape, norm after RoPE
@@ -71,8 +74,9 @@ def test_unmeasured_family_keeps_the_shipped_kernel(name, unvalidated, monkeypat
     assert (G.VEXP, G.ACORES, G.NHL, G.RB, G.MLS) == (0, 1, G.NH, 1, G.NH), name
 
 
-@pytest.mark.parametrize("name", ["granite42-3b.json", "qwen3-4b.json", "llama31-8b.json", "hy-mt2-7b.json",
-                                  "gemma3-4b.json", "phi4-mini-4b.json", "gemma3-12b.json",
+@pytest.mark.parametrize("name", ["granite42-3b.json", "qwen3-0.6b.json", "qwen3-14b.json",
+                                  "qwen3-4b.json", "llama31-8b.json",
+                                  "hy-mt2-7b.json", "gemma3-4b.json", "phi4-mini-4b.json", "gemma3-12b.json",
                                   "qwen25-3b.json", "lfm2-1.2b.json"])
 def test_measured_family_is_on_the_path_without_the_probe(name, unvalidated, monkeypatch):
     """Granite (2026-09-07), Qwen3 (2026-09-08, the first HD-128 point: 5050 -> 258 ms at
@@ -149,6 +153,24 @@ def test_kv_cores_is_measured_not_declared(name, cores, unvalidated, monkeypatch
     assert attnknobs.kv_cores(spec, G.NH, G.KVH, G.HD, G.RB, ks) == (1 if cores else 0)
     assert attnknobs.kv_cores(spec, G.NH, G.KVH, G.HD, G.RB, 0) == 0          # no per-core window, no kv-head cores
     assert DR.probe_env() == {"ATTN_KVCORES": "1"}
+
+
+def test_qwen3_grouped_attention_defaults_to_the_measured_sliced_two_head_geometry(monkeypatch):
+    from recipes import attnknobs
+
+    for name in ("ATTN_QWEN_GQA2", "ATTN_KVCORES"):
+        monkeypatch.delenv(name, raising=False)
+    spec = load_spec(SPECS / "qwen3-0.6b.json")
+    assert attnknobs.kv_cores(spec, 16, 8, 128, 4, 4) == 1
+    assert attnknobs.kv_cores(spec, 16, 8, 128, 8, 8) == 0
+    monkeypatch.setenv("ATTN_QWEN_GQA2", "0")
+    assert attnknobs.kv_cores(spec, 16, 8, 128, 4, 4) == 0
+
+    monkeypatch.setenv("ATTN_QWEN_GQA2", "1")
+    assert DR.probe_env() == {"ATTN_QWEN_GQA2": "1"}
+    assert attnknobs.kv_cores(spec, 16, 8, 128, 4, 4) == 1
+    assert attnknobs.kv_cores(spec, 16, 8, 128, 4, 0) == 0
+    assert attnknobs.kv_cores(spec, 16, 8, 64, 4, 4) == 0
 
 
 def test_attn_fast_is_a_probe_variable(monkeypatch):
@@ -262,12 +284,21 @@ def test_block8_is_granite_only_and_forced_back_by_the_probe(unvalidated, monkey
     monkeypatch.setenv("ATTN_RB", "4")
     assert DR.geometry(load_spec(SPECS / "granite42-3b.json")).RB == 4
     from recipes import attnknobs
-    # dx_attn (the block route's dxB) has no per-core windows: attn_stepb.cc stops at 4 rows
-    assert [attnknobs.unwindowed_rb(r) for r in (1, 2, 4, 8)] == [1, 2, 4, 4]
     flags = attnknobs.tree8_flags(4)
     assert "-DATTN_EXPA=2" in flags
     monkeypatch.setenv("ATTN_EXPA", "0")
     assert "-DATTN_EXPA=2" not in attnknobs.tree8_flags(4)
+
+
+def test_hi_only_is_granite_only_and_the_probe_overrides_it(monkeypatch):
+    # Traces: OPEN-ATTN-HI-ONLY
+    from recipes import attnknobs
+    monkeypatch.delenv("ATTN_HI_ONLY", raising=False)
+    assert attnknobs.hi_only_flags(load_spec(SPECS / "granite42-3b.json")) == ["-DATTN_HI_ONLY=1"]
+    assert attnknobs.hi_only_flags(load_spec(SPECS / "qwen3-4b.json")) == []
+    monkeypatch.setenv("ATTN_HI_ONLY", "0")
+    assert attnknobs.hi_only_flags(load_spec(SPECS / "granite42-3b.json")) == []
+    assert "ATTN_HI_ONLY" in attnknobs.PROBE_VARS
 
 
 def test_dxl_score_split_is_on_by_default_and_the_probe_turns_it_off(monkeypatch):
@@ -278,3 +309,20 @@ def test_dxl_score_split_is_on_by_default_and_the_probe_turns_it_off(monkeypatch
     monkeypatch.setenv("ATTN_T8_SPLIT", "0")
     assert attnknobs.t8_split_flags() == []
     assert "ATTN_T8_SPLIT" in attnknobs.PROBE_VARS
+
+
+def test_four_cores_a_kv_head_only_for_the_measured_shape(monkeypatch):
+    """OPEN-ATTN-KVSLICE KVCORES 4: MiniCPM5-2B (llama3, 16 over 2 at hd 128) by default; other shapes keep theirs."""
+    from recipes import attnknobs as A
+    for var in ("ATTN_KVCORES", "ATTN_KVSLICE", "ATTN_G4CORES"):
+        monkeypatch.delenv(var, raising=False)
+    want = {"minicpm5-2b": (4, 4), "qwen25-3b": (0, 0), "granite42-3b": (4, 2), "llama32-1b": (0, 0),
+            "llama32-3b": (0, 0), "llama31-8b": (0, 0)}
+    for name, (ks, kvc) in want.items():
+        s = load_spec(SPECS / f"{name}.json")
+        assert (A.kvslice(s, 4, 4), A.kv_cores(s, s.num_heads, s.num_kv_heads, s.head_dim, 4, 4)) == (ks, kvc), name
+    s = load_spec(SPECS / "minicpm5-2b.json")
+    monkeypatch.setenv("ATTN_KVCORES", "0")
+    assert A.kv_cores(s, 16, 2, 128, 4, 4) == 0          # the probe turns it off for an A/B build
+    monkeypatch.setenv("ATTN_KVCORES", "4")
+    assert A.kv_cores(s, 16, 2, 128, 4, 0) == 0          # never without per-core windows

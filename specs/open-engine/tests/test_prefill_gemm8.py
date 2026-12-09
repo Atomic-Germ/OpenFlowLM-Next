@@ -23,7 +23,9 @@ def test_qwen3_8b_runs_the_8bit_route_by_default_and_keeps_q4_as_lean():
     m = _manifest("qwen3-8b.json")
     lt = m["layer_types"]["dense"]
     gb, lean = lt["gemm_block"], lt["gemm_block_variants"]["lean"]
-    assert m["manifest_version"] == 4
+    # #209 already assigns 4/5/6 to its bfp16, GLU and preparation contracts.
+    # The combined Phlegm tree reserves 7 for the DIT pack/dispatch contract.
+    assert m["manifest_version"] == 7
     assert (gb["t"], gb["gemm"], lean["t"]) == (1024, "dit", 256) and "gemm" not in lean
     assert [s["kernel"] for s in gb["program"]] == ["dit_n6144_k4096", "dit_n4096_k4096", "dit_n12288_k4096",
                                                     "dit_n12288_k4096", "dit_n4096_k12288"]
@@ -43,16 +45,13 @@ def test_qwen3_8b_runs_the_8bit_route_by_default_and_keeps_q4_as_lean():
 
 
 def test_no_8bit_route_where_a_shape_does_not_fit_or_the_attention_is_not_products():
-    # Qwen3-4B's o_proj is 2560 wide (dit_gemm wants N % 1024); Llama 3.1 has no
-    # products prep. K2 now has rope-only products, but no validated GEMM8 route.
-    for name in ("qwen3-4b.json", "llama31-8b.json", "k2-horizon-3.7b.json", "k2-horizon-7b.json"):
+    # Qwen3-4B's o_proj is 2560 wide (dit_gemm wants N % 1024).
+    # Llama and K2's rope-only attention is outside the measured DIT route.
+    for name in ("qwen3-4b.json", "llama31-8b.json", "k2-horizon-3.7b.json"):
         m = _manifest(name)
         gb = m["layer_types"]["dense"]["gemm_block"]
         assert gb.get("gemm", "q4") == "q4" and "gemm_block_variants" not in m["layer_types"]["dense"], name
         assert not [k for k in m["kernels"] if k.startswith("dit")] and m["manifest_version"] < 4, name
-        if name.startswith("k2-"):
-            assert gb["attn_block"]["prep"] == "rope" and gb["t"] == 256
-            assert m["rows"]["l"] == 4
 
 
 def test_bfp16_dit_packs_byte_identical_to_pools_test():

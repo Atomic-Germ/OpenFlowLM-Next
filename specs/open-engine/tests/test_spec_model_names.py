@@ -24,6 +24,9 @@ SPECS = Path(__file__).resolve().parents[3] / "open_kernels" / "recipes" / "spec
 # A few specs are named after something other than their size (a distilled
 # fine-tune, a MoE's parameter count); they are listed with what they must say.
 EXPECTED = {
+    "qwen3-0.6b": "Qwen3-0.6B-NPU2",
+    "llama32-3b": "Llama-3.2-3B-NPU2",
+    "llama32-1b": "Llama-3.2-1B-NPU2",
     "qwen35-0.8b": "Qwen3.5-0.8B-NPU2",
     "qwen35-2b": "Qwen3.5-2B-NPU2",
     "qwen35-4b": "Qwen3.5-4B-NPU2",
@@ -41,17 +44,18 @@ EXPECTED = {
     "qwen25-3b": "Qwen2.5-3B-Instruct-NPU2",
     "qwen3-4b": "Qwen3-4B-NPU2",
     "qwen3-8b": "Qwen3-8B-NPU2",
-    "qwen3-0.6b": "Qwen3-0.6B-NPU2",
+    "bonsai2-27b": "Ternary-Bonsai-2-27B-NPU2-lmhead",   # the published container's own name
     "qwen3-1.7b": "Qwen3-1.7B-NPU2",
     "lfm2-2.6b": "LFM2-2.6B-NPU2",
     "llama32-1b": "Llama-3.2-1B-NPU2",
     "llama32-3b": "Llama-3.2-3B-NPU2",
     "nanbeige41-3b": "Nanbeige4.1-3B-NPU2",
     "qwen3-14b": "Qwen3-14B-NPU2",
+    "nanbeige43-33b": "Nanbeige4.3-33B-Q4pure-NPU2",   # our pure Q4_0 GGUF from BF16 (OPEN-FAMILY-NANBEIGE)
     "llama3-8b": "Llama-3-8B-NPU2",
-    "qwen3vl-4b": "Qwen3-VL-4B-Instruct-NPU2",
-    "qwen3vl-8b": "Qwen3-VL-8B-Instruct-NPU2",
-    "gemma-4-12b-it-npu2": "gemma-4-12B-it-NPU2",
+    "qwen25-it-1.5b": "Qwen2.5-1.5B-Instruct-GGUF-NPU2",
+    "gemma4-e4b": "Gemma4-E4B-IT-NPU2",      # the directory FLM's catalogue keeps this model's kernels in
+    "gemma4-e2b": "Gemma4-E2B-IT-NPU2",
 }
 
 

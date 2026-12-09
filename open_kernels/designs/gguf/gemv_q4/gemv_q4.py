@@ -70,7 +70,7 @@ def _codes_to_int8(v: np.ndarray, rows0: int, cols0: int) -> np.ndarray:
 
 def q4_chunk_bytes(raw: np.ndarray, r0: int, c0: int, gguf_type: str = "Q4_1") -> np.ndarray:
     """One 6144 B f32-scale q4 chunk covering rows r0..r0+31, cols c0..c0+255."""
-    from .gguf_pool import unpack_q4, CH_Q4, Q4_1_BYTES
+    from gguf_pool import unpack_q4, CH_Q4, Q4_1_BYTES
     q = unpack_q4(raw, gguf_type)[2]
     out = np.empty(CH_Q4, np.uint8)
     out[0:1024] = (_widened_f32(raw, r0, c0, slice(0, 2))
@@ -108,7 +108,7 @@ def pack_q4_pool(raw: np.ndarray, rs: int, gguf_type: str = "Q4_1") -> np.ndarra
     Scales widen EXACTLY fp16 -> f32; Q4_0 gets the exact ``-8*d`` min.
     Codes are permuted only. No requantization.
     """
-    from .gguf_pool import chunk_geometry, pack_q4_pool as _base_pack_q4_pool
+    from gguf_pool import chunk_geometry, pack_q4_pool as _base_pack_q4_pool
     assert raw.shape[-1] == (Q4_1_BYTES if gguf_type == "Q4_1" else Q4_0_BYTES)
     n, nb, _ = raw.shape
     k = nb * 32
@@ -132,7 +132,7 @@ def pack_q8_pool(raw: np.ndarray, rs: int) -> np.ndarray:
     """GGUF Q8_0 raw blocks uint8[n, nb, 34] -> pool chunk bytes uint8[nch*9216]
     in the q4 band law (expert / dense-GEMV shapes use this when a q8 tensor
     rides the standard band order)."""
-    from .gguf_pool import chunk_geometry
+    from gguf_pool import chunk_geometry
     n, nb, _ = raw.shape
     k = nb * 32
     _, _, rows0, cols0 = chunk_geometry(n, k, rs)
@@ -145,7 +145,7 @@ def pack_q8_pool(raw: np.ndarray, rs: int) -> np.ndarray:
 
 def q8_chunk_bytes(raw: np.ndarray, r0: int, c0: int) -> np.ndarray:
     """One 9216 B f32-scale q8 chunk covering rows r0..r0+31, cols c0..c0+255."""
-    from .gguf_pool import unpack_q8_0
+    from gguf_pool import unpack_q8_0
     v = unpack_q8_0(raw)[1]
     out = np.empty(9216, np.uint8)
     out[0:1024] = _chunk_d32(raw, r0, c0)

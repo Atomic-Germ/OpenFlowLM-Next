@@ -51,11 +51,9 @@ def test_an_unvalidated_hidden_is_refused_by_the_first_template_that_cannot_take
 
 
 def test_an_unvalidated_gemv_k_is_refused():
-    # the refusal, not the set: spelling the set out fails on every new validated
-    # point (10496 entered it with Nanbeige4.1-3B), which is a test that has to be
-    # edited by whoever adds a size -- exactly what utilities/op-gate.py avoids
-    with pytest.raises(OpRangeError, match=r"gemv_q4: K=7168 is outside the validated set \{"):
-        require("gemv_q4", K=7168)
+    """PR #245 validated 13312. The catalogue still refuses the unvalidated K=12800."""
+    with pytest.raises(OpRangeError, match=r"gemv_q4: K=12800 is outside the validated set \{768, 1024, "):
+        require("gemv_q4", K=12800)
 
 
 def test_unknown_template_and_parameter():

@@ -33,7 +33,9 @@
 // Elements: the attention core's fifo element is ONE cache-row half, E_A = KVH * HD bf16
 // bytes (1 KB for the 27B, 2 KB for Qwen3-4B). So a q / k / v / gate element of fp32 heads
 // carries kHPE = KVH/2 heads, an og element kHPO = KVH heads, and a cache row is two elements
-// (K_t, V_t). meta = two elements: [qn bf16[HD] @0 | kn @HD*2 | sinks bf16[NH] @4*HD, only
+// (K_t, V_t). With ONE kv head (ATTN_KVH 1) a row half cannot hold an fp32 head, so the
+// element is the whole cache row [K_t | V_t] = HD * 4 bytes: one head per q / k / v element,
+// one element per cached row. meta = two elements: [qn bf16[HD] @0 | kn @HD*2 | sinks bf16[NH] @4*HD, only
 // with ATTN_SINK] (per layer) and the position
 // record [int32 pos @0 | int32 nf @4 | cos f32[ROT/2] @512 | sin f32[ROT/2] @512 + 2*ROT]
 // (ptab row pos; nf = the number of cache rows streamed). pb (int32[4]) = [pos, nf, rows seen]:
@@ -78,15 +80,18 @@
 #ifndef ATTN_SINK
 #define ATTN_SINK 0          // 1: a learned per-head logit joins the softmax denominator with no
 #endif                       // value vector behind it, so a head can attend to nothing (GPT-OSS)
-#ifndef ATTN_ROPE_IL
-#define ATTN_ROPE_IL 0       // 1: rope pairs INTERLEAVED dims (2i, 2i + 1) -- llama.cpp's NORM
-#endif                       // layout, which the llama-family GGUF archs use -- instead of the
-                             // half-split (i, i + ROT/2) every other family's rotation is.
-                             // The cs table is pair-ordered ([cos ROT/2 | sin ROT/2]) under both
-                             // laws, so nothing else in the design changes.
 #ifndef ATTN_PTAB_SPLIT
 #define ATTN_PTAB_SPLIT 0    // 1: the position record is wider than a fifo element, so cos / sin
 #endif                       // arrive in a second one (Qwen2.5-3B: a 1024 B record, 512 B elements)
+#ifndef ATTN_PTAB_CS_OFF
+#define ATTN_PTAB_CS_OFF 512 // the record offset of [cos | sin]; an element boundary when 512 would straddle two
+#endif
+#ifndef ATTN_KV_SHARED
+#define ATTN_KV_SHARED 0     // 1: a KV-shared layer at one kv head reads this position's row back as one element
+#endif
+#ifndef ATTN_NORM_SHARED
+#define ATTN_NORM_SHARED 0   // 1: the q/k norms and the v norm share one noinline 1/rms (Gemma 4 E-series program memory)
+#endif
 #ifndef ATTN_VEXP
 #define ATTN_VEXP 0          // 1: batch the online-softmax exponentials over heads (see attn_row_impl)
 #endif
@@ -97,6 +102,12 @@
 #define ATTN_ABL 3           // PROBE ONLY: 1 = score only, 2 = score + softmax, 3 = the real thing.
 #endif
 
+#ifndef ATTN_G5_MMUL
+#define ATTN_G5_MMUL 0       // the block scorers (G5 in dx, TREE8 in dxl) as bf16 8x8x4 mmuls, S^T = K . Q^T; needs ATTN_HI_ONLY 1
+#endif
+#ifndef ATTN_HI_ONLY
+#define ATTN_HI_ONLY 0       // 1: bf16 q and p (lo halves zero; the G5 kernel skips them); 2: bf16 p only. Either takes ATTN_EXPA 3's exp
+#endif
 #ifndef ATTN_RB
 #define ATTN_RB 1            // cached rows per kernel call (see attn_rowb_impl); 1 = one row, as before
 #endif
@@ -151,10 +162,45 @@
 // exactly as reduce_add does (i with i + half, halving), so every score is the same sum
 // in the same order: bit-identical. On with the block-only path; 0 = the path every other
 // family compiles, byte for byte.
-#define ATTN_TREE ATTN_BLOCK_ONLY
+#define ATTN_TREE (ATTN_BLOCK_ONLY && ATTN_NHL == 4)
 #endif
 #if ATTN_BLOCK_ONLY && (ATTN_RB < 2 || !ATTN_VEXP)
 #error "attn.h: ATTN_BLOCK_ONLY needs the block kernel (ATTN_RB > 1) on the vector-softmax path (ATTN_VEXP)"
+#endif
+#ifndef ATTN_BLOCK_WIN
+// 1: the block-only walk in the order the merged dense layer image streams it
+// (designs/layer_x/dux.py, whose attention cores take the cached window BEFORE the new
+// position's k and v, so the window streams while the main cores are still on gate | k | v).
+// ATTN_BLOCK_ONLY's peeled last block cannot run in that order: its fifo rows sit in front
+// of k and v in the stream, while its final slot needs the k'/v' they produce. Here instead
+//   * the window is whole blocks of kRB rows: the host streams kRB * max(1, ceil(pos / kRB))
+//     rows (stream_patch::attn_apply, manifest `rb_win`), the ones at or past `pos` padding
+//     that attn_stepb masks -- and at position 0 that one block is all padding and skipped;
+//   * the new position's row is a block of its own (attn_stepb_nr): the new row in the final
+//     slot, the slots before it masked.
+// The single-row kernel is not built. 0 = the path every other family compiles.
+#define ATTN_BLOCK_WIN 0
+#endif
+#if ATTN_BLOCK_WIN && (ATTN_RB < 2 || !ATTN_VEXP || ATTN_BLOCK_ONLY)
+#error "attn.h: ATTN_BLOCK_WIN needs the block kernel (ATTN_RB > 1) on the vector-softmax path, and not ATTN_BLOCK_ONLY"
+#endif
+#ifndef ATTN_KVS_BLOCK_ONLY
+// 1 (with ATTN_KVS): the KVSLICE walk's last rows go through the block kernel as well, so the
+// single-row kernel (attn_row_impl) is not built. The padded tail element (attn_tailw) is one
+// block whose slots past its real rows are masked, and the new position's row (attn_step_new) is
+// a block of its own with every slot after the first masked (ATTN_BLOCK_WIN's attn_stepb_nr form).
+// A masked slot points at a real row of the same call -- the block's first, or the new row -- so
+// whatever the cache holds past `pos` is never read. The masked scores are -1e30 like the padding
+// LANES, so they never win the max, and their weight is the exponential's value at its -87 clamp
+// (~1e-38: far below one ulp of l and o). Not bit-identical to the one-row path: a block takes its
+// max and its exponentials over the block. 0 = what every family compiles.
+#define ATTN_KVS_BLOCK_ONLY 0
+#endif
+#ifndef ATTN_KVS_FUSE
+// 1 (with ATTN_KVS_BLOCK_ONLY): the tail element's real rows and the new row share ONE block, the new row in
+// the last slot and the slots between masked -- ATTN_BLOCK_ONLY's peeled last block -- so the KVSLICE walk
+// groups rows as the broadcast walk does and its logits match it (and the verify image's) bit for bit.
+#define ATTN_KVS_FUSE 0
 #endif
 #ifndef ATTN_NHL
 #define ATTN_NHL ATTN_NH     // heads THIS core owns; < ATTN_NH splits attention over several cores
@@ -185,12 +231,20 @@ static constexpr unsigned kQW = kNH * kHD;   // q, stored PRE-SPLIT: [hi bf16[QW
 #else
 #define ATTN_QT float
 #endif
+#if ATTN_KVH == 1
+static constexpr unsigned kEA = kHD * 4;      // one fifo element: a whole KV cache row, one fp32 head
+static constexpr unsigned kHPE = 1;
+static constexpr unsigned kHPO = 2;
+static_assert(kHD % kV == 0 && kRot % kV == 0 && kRot <= kHD && kNH % kHPO == 0,
+              "attn.h: HD a multiple of 32, rotary dim a multiple of 32 within HD, an even head count");
+#else
 static constexpr unsigned kEA = kKVH * kHD * 2;   // one fifo element: half a KV cache row
 static constexpr unsigned kHPE = kKVH / 2;    // fp32 heads per element
 static constexpr unsigned kHPO = kKVH;        // bf16 og heads per element
 static_assert(kHD % kV == 0 && kRot % kV == 0 && kRot <= kHD && kKVH % 2 == 0 && kNH % kKVH == 0 &&
               kNH % kHPO == 0 && kKVH % kHPE == 0,
               "attn.h: HD a multiple of 32, rotary dim a multiple of 32 within HD, an even kv-head count that divides NH");
+#endif
 // ATTN_SCALE replaces 1/sqrt(HD) outright: Gemma 4 scores with 1.0 (its q_norm / k_norm carry
 // the scale), at head dims 256 AND 512. A power of two, so it takes the scale-in-q path below.
 #ifdef ATTN_SCALE
@@ -236,7 +290,38 @@ static constexpr unsigned kMLU = ((kNHL + kVE - 1) / kVE) * kVE;
 #ifndef ATTN_EXPA
 #define ATTN_EXPA 0          // 1: exp with each Horner step's constant folded into the accumulator (not bit-identical to vexpN)
 #endif
-#if ATTN_EXPA
+#if ATTN_EXPA == 3 || (ATTN_EXPA == 2 && ATTN_HI_ONLY)
+// bf16-p precision (~2^-10); fp32 magic-number rounding avoids float-to-int's saturation-mode writes
+template <unsigned N>
+__attribute__((noinline)) inline vfN<N> attn_expa(vfN<N> x) {
+  constexpr float kMagic = 12582912.0f;
+  x = aie::max(x, aie::broadcast<float, N>(-87.0f));
+  const vfN<N> t = fmulN<N>(x, aie::broadcast<float, N>(1.44269504f));
+  accN<N> r;
+  r.from_vector(t);
+  r = aie::add(r, aie::broadcast<float, N>(kMagic));
+  const vfN<N> tv = r.template to_vector<float>();
+  const aie::vector<int32_t, N> n = aie::sub(tv.template cast_to<int32_t>(), aie::broadcast<int32_t, N>(0x4B400000));
+  accN<N> nf;
+  nf.from_vector(tv);
+  nf = aie::sub(nf, aie::broadcast<float, N>(kMagic));
+  accN<N> fa;
+  fa.from_vector(t);
+  fa = aie::sub(fa, nf.template to_vector<float>());
+  const vbN<N> f = fa.template to_vector<bfloat16>();
+  constexpr float c[5] = {9.68571144e-3f, 5.59220257e-2f, 2.40218655e-1f, 6.93121036e-1f, 1.00000015f};
+  vbN<N> p = aie::broadcast<bfloat16, N>((bfloat16)c[0]);
+  accN<N> acc;
+  AIE_LOOP_UNROLL_FULL
+  for (unsigned i = 1; i < 5; ++i) {
+    acc.from_vector(aie::broadcast<float, N>(c[i]));
+    acc = aie::mac(acc, p, f);
+    if (i < 4) p = acc.template to_vector<bfloat16>();
+  }
+  return aie::add(acc.template to_vector<float>().template cast_to<int32_t>(), aie::upshift(n, 23)).template cast_to<float>();
+}
+#define ATTN_EXPN attn_expa
+#elif ATTN_EXPA
 template <unsigned N>
 __attribute__((noinline)) inline vfN<N> attn_expa(vfN<N> x) {
   x = aie::max(x, aie::broadcast<float, N>(-87.0f));
@@ -338,11 +423,18 @@ static inline unsigned attn_kvb(int h0) {
 #endif
 }
 #endif
+#if ATTN_KVS_BLOCK_ONLY && !ATTN_KVS
+#error "attn.h: ATTN_KVS_BLOCK_ONLY is the KVSLICE walk's (ATTN_KVS)"
+#endif
 #ifndef ATTN_G5
 #define ATTN_G5 0            // 1: the block kernel for 5 heads a core on ONE kv head (Granite at 8 cores): K and V rows shared
 #endif
 #if ATTN_G5 && !(ATTN_KVS && ATTN_NHL <= 5 && ATTN_NHL <= ATTN_NH / ATTN_KVH && ATTN_EXP32 && !ATTN_TREE8)
 #error "attn.h ATTN_G5: up to 5 heads a core, all on one kv head of a KVSLICE window, with ATTN_EXP32 and without ATTN_TREE8"
+#endif
+// phlegm: the ATTN_TREE8 block scorer postdates ATTN_QLOCAL's upstream base and still indexes q by global head
+#if ATTN_QLOCAL && ATTN_TREE8
+#error "attn.h ATTN_QLOCAL: the ATTN_TREE8 scorer indexes q by global head"
 #endif
 // The head offset is a kernel ARGUMENT only when attention is actually split.
 // Leaving an unused one in the signature is not free: it perturbs codegen, and
@@ -428,13 +520,22 @@ static inline void attn_meta_impl(const uint8_t *__restrict m0, const uint8_t *_
 #endif
   // cos[ROT/2] then sin[ROT/2], one contiguous 4 * ROT block at record offset 512. On a
   // family whose element is narrower than the record that block sits in a later element,
-  // which the design hands over as m2 (the recipe checks it does not straddle two).
-#if ATTN_PTAB_SPLIT
-  const float *c = (const float *)(m2 + 512 % kEA);
+  // which the design hands over as m2 (the recipe checks it does not straddle two) -- except
+  // with one kv head, where the block runs from m1 into m2.
+#if ATTN_PTAB_SPLIT && ATTN_KVH == 1
+  static_assert(kEA % 128 == 0 && 512 + 4 * kRot <= 2 * kEA, "attn.h: the record is two elements");
+  for (unsigned j = 0; j < kRot; j += kV) {
+    const unsigned o = 512 + 4 * j;    // a 32-lane vector never crosses the element boundary
+    aie::store_v(cs + j, aie::load_v<kV>((const float *)(o < kEA ? m1 + o : m2 + (o - kEA))));
+  }
 #else
-  const float *c = (const float *)(m1 + 512);
+#if ATTN_PTAB_SPLIT
+  const float *c = (const float *)(m2 + ATTN_PTAB_CS_OFF % kEA);
+#else
+  const float *c = (const float *)(m1 + ATTN_PTAB_CS_OFF);
 #endif
   for (unsigned j = 0; j < kRot; j += kV) aie::store_v(cs + j, aie::load_v<kV>(c + j));
+#endif
   const int32_t *p = (const int32_t *)m1;
   pb[0] = p[0];
   pb[1] = p[1];
@@ -449,6 +550,11 @@ static inline void attn_meta_impl(const uint8_t *__restrict m0, const uint8_t *_
   // divide with its sign correction -- pb[0] is a row count and never negative.
   // pb[1] (the unpadded nf) and pb[5] are unused here: nothing counts single rows.
   pb[4] = (int32_t)((uint32_t)p[0] / kRB);
+#elif ATTN_BLOCK_WIN
+  // The window's blocks: ceil(pos / kRB), and one all-padding block at position 0 (a fill
+  // cannot be empty). The host streams exactly kRB times this many rows.
+  const uint32_t nb = ((uint32_t)p[0] + kRB - 1u) / kRB;
+  pb[4] = (int32_t)(nb ? nb : 1u);
 #elif ATTN_RB > 1
   // How the nf streamed rows divide into whole blocks and a remainder. When the
   // window carries a dummy row -- only at position 0, where nf is 1 and pos is 0 --
@@ -458,9 +564,37 @@ static inline void attn_meta_impl(const uint8_t *__restrict m0, const uint8_t *_
   pb[5] = p[1] - pb[4] * (int32_t)kRB;
 #if ATTN_KVS
   pb[6] = pb[5] > 0;           // the window is padded to whole blocks, so the remainder rows share one more element
+#if ATTN_KVS_FUSE
+  pb[7] = pb[6] ? 0 : 1;       // no tail element: the new row's block runs on its own
+#endif
 #endif
 #endif
 }
+
+#if ATTN_NORM_SHARED
+// 1 / rms over one head, norm_rope's arithmetic step for step: the q/k norms and the v norm
+// share this one copy, which is what keeps Gemma 4's E-series attention cores inside program memory
+__attribute__((noinline)) inline float head_rms_inv(const float *__restrict x) {
+  accf32 ss = aie::zeros<accfloat, kV>();
+  for (unsigned j = 0; j < kHD; j += kV) {
+    v32b h, l;
+    split32(aie::load_v<kV>(x + j), h, l);
+    ss = aie::mac(ss, h, h);
+    ss = aie::mac(ss, h, l);
+    ss = aie::mac(ss, h, l);
+  }
+#if ATTN_INTFP
+  const float ms = smul_rn(aie::reduce_add(ss.template to_vector<float>()), 1.0f / kHD) + ATTN_EPS;
+  const float hx = smul_rn(0.5f, ms);
+  float inv = aie::invsqrt(ms);
+  inv = smul_rn(inv, 1.5f - smul_rn(smul_rn(hx, inv), inv));
+  inv = smul_rn(inv, 1.5f - smul_rn(smul_rn(hx, inv), inv));
+  return inv;
+#else
+  return srsqrt(aie::reduce_add(ss.template to_vector<float>()) * (1.0f / kHD) + ATTN_EPS);
+#endif
+}
+#endif
 
 // x (fp32[HD]) -> [rms_HD * w] -> rope over [0, ROT) -> dst (fp32[HD]); with ATTN_QKNORM_POST
 // the * w moves after the rotation.
@@ -468,6 +602,21 @@ __attribute__((noinline)) inline void norm_rope(const float *__restrict x, const
                              const float *__restrict cs, float *__restrict dst) {
 #if !ATTN_QKNORM
   for (unsigned j = 0; j < kHD; j += kV) aie::store_v(dst + j, aie::load_v<kV>(x + j));
+#elif ATTN_NORM_SHARED
+  const float inv = head_rms_inv(x);
+  const bfloat16 ih = (bfloat16)inv;
+  const bfloat16 il = (bfloat16)(inv - (float)ih);
+  for (unsigned j = 0; j < kHD; j += kV) {
+    accf32 t = aie::zeros<accfloat, kV>();
+    t = mac_vs(t, aie::load_v<kV>(x + j), ih, il);
+#if ATTN_QKNORM_POST
+    aie::store_v(dst + j, t.template to_vector<float>());
+#else
+    accf32 u = aie::zeros<accfloat, kV>();
+    u = mac_vv(u, t.template to_vector<float>(), aie::load_v<kV>(w + j));
+    aie::store_v(dst + j, u.template to_vector<float>());
+#endif
+  }
 #else
   accf32 ss = aie::zeros<accfloat, kV>();
   for (unsigned j = 0; j < kHD; j += kV) {
@@ -501,35 +650,13 @@ __attribute__((noinline)) inline void norm_rope(const float *__restrict x, const
 #endif
   }
 #endif
-  // rope on dims [0, ROT). Two pairing laws, one table:
-  //   half-split (default): pairs (a = dst[j], b = dst[j + ROT/2]) -- Qwen / NEOX style.
-  //   interleaved (ATTN_ROPE_IL): pairs (a = dst[2j], b = dst[2j + 1]) -- llama.cpp's NORM
-  //     layout, which the llama-family GGUF archs rotate with. cs is pair-ordered either way
-  //     ([cos ROT/2 | sin ROT/2]: pair i reads cs[i] / cs[ROT/2 + i]), so the position table
-  //     (pools.cpp's ptab records) is identical under both laws and only the pairing changes.
-  // Half-split steps 32 pair-vectors, then a 16-lane tail when ROT/2 is not a multiple of 32
-  // (Phi-3 rotates 96 of 128 dims: 48 pairs).
+  // rope on dims [0, ROT): pairs (a = dst[j], b = dst[j + ROT/2]); cs = [cos ROT/2 | sin ROT/2].
+  // 32 pairs a step, then a 16-lane tail when ROT/2 is not a multiple of 32 (Phi-3 rotates
+  // 96 of 128 dims: 48 pairs).
   // ATTN_ROPE_PAIR moves the PARTNER, not the count: Gemma 4's proportional RoPE turns only
   // ROT/2 = 64 pairs of a 512-dim head, but pairs dim j with j + HD/2 = 256, because HF
   // rotates the whole head with inv_freq zero past the first 64 (identity there). So ROT/2
   // pairs are rotated, kPair apart, and the record still holds only ROT/2 cos / sin.
-#if ATTN_ROPE_IL
-  // A 32-lane window [2j, 2j + 32) holds 16 pairs. interleave_unzip splits it into the window's
-  // even and odd lanes -- the (a, b) partners, ordered by pair index, so the (then identical)
-  // complex multiply runs on the same cos / sin rows -- and interleave_zip re-lays the two
-  // rotated halves into the window's interleaved order. All v16f: the native shuffle width.
-  constexpr unsigned kHalf = kRot / 2;
-  static_assert(kRot % 32 == 0, "ATTN_ROPE_IL rotates in 16-pair windows");
-  for (unsigned j = 0; j < kHalf; j += 16) {
-    const v16f x0 = aie::load_v<16>(dst + 2 * j), x1 = aie::load_v<16>(dst + 2 * j + 16);
-    const auto ab = aie::interleave_unzip(x0, x1, 1);
-    const v16f c = aie::load_v<16>(cs + j), s = aie::load_v<16>(cs + kHalf + j);
-    const auto eh = aie::interleave_zip(fsubN<16>(fmulN<16>(ab.first, c), fmulN<16>(ab.second, s)),
-                                        faddN<16>(fmulN<16>(ab.second, c), fmulN<16>(ab.first, s)), 1);
-    aie::store_v(dst + 2 * j, eh.first);
-    aie::store_v(dst + 2 * j + 16, eh.second);
-  }
-#else
   constexpr unsigned kHalf = kRot / 2, kHalfV = kHalf - kHalf % kV;
 #ifdef ATTN_ROPE_PAIR
   constexpr unsigned kPair = ATTN_ROPE_PAIR;
@@ -555,7 +682,6 @@ __attribute__((noinline)) inline void norm_rope(const float *__restrict x, const
     aie::store_v(dst + kHalfV, fsubN<16>(fmulN<16>(a, c), fmulN<16>(b, s)));
     aie::store_v(dst + kPair + kHalfV, faddN<16>(fmulN<16>(b, c), fmulN<16>(a, s)));
   }
-#endif
 #endif
 #if ATTN_QKNORM_POST
   // the whole head, not just [0, ROT): the unrotated tail is scaled too
@@ -607,13 +733,25 @@ static inline void attn_q_impl(const float *__restrict qe ATTN_BIAS_PARM, const 
 #else
   const float *__restrict qsrc = qe;
 #endif
+#if ATTN_QLOCAL && ATTN_NHL < ATTN_KVH / 2
+  // A core owns fewer heads than one q element carries (Gemma 4's local layers on 8 cores: 2 of
+  // 4): e is the first of them inside the element, and they land at local heads 0 .. kNHL.
+  static_assert(kHPE % kNHL == 0, "attn.h ATTN_QLOCAL: a core's heads must tile a q element");
+#define ATTN_QN kNHL
+#define ATTN_QSRC(i) ((unsigned)e + (i))
+#define ATTN_QDST(i) (i)
+#else
+#define ATTN_QN kHPE
+#define ATTN_QSRC(i) (i)
+#define ATTN_QDST(i) ((unsigned)e * kHPE + (i))
+#endif
 #if !ATTN_VEXP
-  for (unsigned i = 0; i < kHPE; ++i) norm_rope(qsrc + i * kHD, qn, cs, qs + ((unsigned)e * kHPE + i) * kHD);
+  for (unsigned i = 0; i < ATTN_QN; ++i) norm_rope(qsrc + ATTN_QSRC(i) * kHD, qn, cs, qs + ATTN_QDST(i) * kHD);
 #else
   alignas(128) float t[kHD];
-  for (unsigned i = 0; i < kHPE; ++i) {
-    norm_rope(qsrc + i * kHD, qn, cs, t);
-    bfloat16 *qh = qs + ((unsigned)e * kHPE + i) * kHD;
+  for (unsigned i = 0; i < ATTN_QN; ++i) {
+    norm_rope(qsrc + ATTN_QSRC(i) * kHD, qn, cs, t);
+    bfloat16 *qh = qs + ATTN_QDST(i) * kHD;
     for (unsigned j = 0; j < kHD; j += kV) {
       vbN<kV> h, l;
       splitN<kV>(aie::load_v<kV>(t + j), h, l);
@@ -632,6 +770,14 @@ static inline void attn_q_impl(const float *__restrict qe ATTN_BIAS_PARM, const 
     }
   }
 #endif
+#if ATTN_HI_ONLY == 1
+  // a zero lo half makes every scorer's hi + lo sum the hi product alone, so dx and dxl stay bit-identical
+  for (unsigned i = 0; i < ATTN_QN; ++i)
+    for (unsigned j = 0; j < kHD; j += kV) aie::store_v(qs + ATTN_QDST(i) * kHD + kQW + j, aie::zeros<bfloat16, kV>());
+#endif
+#undef ATTN_QN
+#undef ATTN_QSRC
+#undef ATTN_QDST
 }
 // k element e -> bf16 kout (the cache row half); v element e -> bf16 vout
 static inline void attn_k_impl(const float *__restrict ke ATTN_BIAS_PARM, const bfloat16 *__restrict kn,
@@ -655,6 +801,9 @@ static inline void attn_k_impl(const float *__restrict ke ATTN_BIAS_PARM, const 
 // straight into the bf16 cache row. The same reduction and reciprocal norm_rope uses, so the
 // v row and the k row of one head are normalised by identical arithmetic.
 static inline void rms_to_bf16_hd(const float *__restrict x, bfloat16 *__restrict dst) {
+#if ATTN_NORM_SHARED
+  const float inv = head_rms_inv(x);
+#else
   accf32 ss = aie::zeros<accfloat, kV>();
   for (unsigned j = 0; j < kHD; j += kV) {
     v32b h, l;
@@ -671,6 +820,7 @@ static inline void rms_to_bf16_hd(const float *__restrict x, bfloat16 *__restric
   inv = smul_rn(inv, 1.5f - smul_rn(smul_rn(hx, inv), inv));
 #else
   const float inv = srsqrt(aie::reduce_add(ss.template to_vector<float>()) * (1.0f / kHD) + ATTN_EPS);
+#endif
 #endif
   const bfloat16 ih = (bfloat16)inv;
   const bfloat16 il = (bfloat16)(inv - (float)ih);
@@ -817,7 +967,11 @@ __attribute__((noinline)) inline void attn_row_impl(const bfloat16 *__restrict K
     aie::store_v(al + v, t1);
     splitN<kVE>(b, t0, t1);
     aie::store_v(bh + v, t0);
+#if ATTN_HI_ONLY
+    aie::store_v(bl + v, aie::zeros<bfloat16, kVE>());
+#else
     aie::store_v(bl + v, t1);
+#endif
     aie::store_v(grew_i + v, aie::select(aie::zeros<int32_t, kVE>(),
                                          aie::broadcast<int32_t, kVE>(1), grew));
   }
@@ -932,6 +1086,15 @@ __attribute__((noinline)) inline void attn_row_impl(const bfloat16 *__restrict K
 #if ATTN_BLOCK_ONLY
 #define ATTN_NV_PARM , unsigned nv
 #define ATTN_NV_ARG , nv
+#elif ATTN_KVS_BLOCK_ONLY
+// slots [m_lo, kRB) of the block are padding: a tail element's rows past `pos`, or every slot after the new row
+#define ATTN_NV_PARM , unsigned m_lo
+#define ATTN_NV_ARG , m_lo
+#elif ATTN_BLOCK_WIN
+// slots [m_lo, m_hi) of the block are padding: a window block's tail past `pos` (m_hi = kRB),
+// or every slot before the new row in its own block (m_lo = 0, m_hi = kRB - 1)
+#define ATTN_NV_PARM , unsigned m_lo, unsigned m_hi
+#define ATTN_NV_ARG , m_lo, m_hi
 #else
 #define ATTN_NV_PARM
 #define ATTN_NV_ARG
@@ -963,13 +1126,53 @@ static inline __attribute__((always_inline)) v32f attn_score2(const bfloat16 *__
   ATTN_UNROLL_HD
   for (unsigned j = 0; j < kHD; j += kV) {
     const vbN<kV> kj = aie::load_v<kV>(k + j);
+#if ATTN_HI_ONLY == 1
+    a0 = aie::mac(a0, aie::load_v<kV>(qa + j), kj);
+    b0 = aie::mac(b0, aie::load_v<kV>(qb + j), kj);
+#else
     a0 = aie::mac(a0, aie::load_v<kV>(qa + j), kj);
     a1 = aie::mac(a1, aie::load_v<kV>(qa + kQW + j), kj);
     b0 = aie::mac(b0, aie::load_v<kV>(qb + j), kj);
     b1 = aie::mac(b1, aie::load_v<kV>(qb + kQW + j), kj);
+#endif
   }
+#if ATTN_HI_ONLY == 1
+  return attn_tree2(a0.template to_vector<float>(), b0.template to_vector<float>(), 16);
+#else
   return attn_tree2(aie::add(a0, a1).template to_vector<float>(), aie::add(b0, b1).template to_vector<float>(), 16);
+#endif
 }
+#ifndef ATTN_T8_MMUL_U
+#define ATTN_T8_MMUL_U 1     // PROBE: dxl's mmul chunk loop unroll count
+#endif
+#ifndef ATTN_T8_MMUL_FIX2
+#define ATTN_T8_MMUL_FIX2 0  // PROBE: two mmul sets a group always, a fixed trip count
+#endif
+#if ATTN_TREE8 && ATTN_G5_MMUL
+static_assert(kRB == 8 && kNHL == 8 && ATTN_HI_ONLY == 1, "attn.h ATTN_G5_MMUL on TREE8: 8-row blocks, 8 heads, bf16 q");
+// Q^T by [group of 4 heads][kv head set][8-dim chunk][dim][4 heads]; a set's columns of the other kv head are zero
+alignas(64) static bfloat16 attn_qt8[2 * 2 * 8 * 32];
+static unsigned attn_t8_ko[2][2], attn_t8_two[2];
+static inline void attn_t8_qt(const bfloat16 *__restrict q0, const unsigned *t8ko) {
+  for (unsigned g = 0; g < 2; ++g) {
+    const unsigned k0 = t8ko[4 * g];
+    unsigned k1 = k0;
+    for (unsigned j = 1; j < 4; ++j)
+      if (t8ko[4 * g + j] != k0) k1 = t8ko[4 * g + j];
+    attn_t8_ko[g][0] = k0;
+    attn_t8_ko[g][1] = k1;
+    attn_t8_two[g] = k1 != k0;
+    for (unsigned s = 0; s < 2; ++s)
+      for (unsigned c = 0; c < 8; ++c)
+        for (unsigned d = 0; d < 8; ++d)
+          for (unsigned j = 0; j < 4; ++j) {
+            const unsigned h = 4 * g + j;
+            const bool in = t8ko[h] == attn_t8_ko[g][s] && (s == 0 || attn_t8_two[g]);
+            attn_qt8[((g * 2 + s) * 8 + c) * 32 + d * 4 + j] = in ? q0[h * kHD + c * 8 + d] : (bfloat16)0.0f;
+          }
+  }
+}
+#endif
 #if ATTN_TREE8
 // attn_score2 for two heads that may sit on different kv heads: each takes its own K row.
 static inline __attribute__((always_inline)) v32f attn_score2g(const bfloat16 *__restrict ka, const bfloat16 *__restrict kb,
@@ -981,9 +1184,13 @@ static inline __attribute__((always_inline)) v32f attn_score2g(const bfloat16 *_
     const vbN<kV> kja = aie::load_v<kV>(ka + j);
     const vbN<kV> kjb = aie::load_v<kV>(kb + j);
     a0 = aie::mac(a0, aie::load_v<kV>(qa + j), kja);
+#if ATTN_HI_ONLY != 1
     a1 = aie::mac(a1, aie::load_v<kV>(qa + kQW + j), kja);
+#endif
     b0 = aie::mac(b0, aie::load_v<kV>(qb + j), kjb);
+#if ATTN_HI_ONLY != 1
     b1 = aie::mac(b1, aie::load_v<kV>(qb + kQW + j), kjb);
+#endif
   }
   return attn_tree2(aie::add(a0, a1).template to_vector<float>(), aie::add(b0, b1).template to_vector<float>(), 16);
 }
@@ -1027,8 +1234,102 @@ static inline __attribute__((always_inline)) void attn_pv(float *__restrict o,
 #if ATTN_G5
 // TREE8's tree over head pairs of one K row (a missing head repeats the last): each sum pairs lanes as reduce_add does
 static constexpr unsigned attn_g5_h(unsigned i) { return i < kNHL ? i : kNHL - 1; }
+#ifndef ATTN_G5_JT
+// 1 (2 heads a core: MiniCPM5-2B on 4 cores a kv head): the block's scores as ONE tree across its rows. Each
+// row's loop iteration is only its dot products and the tree's first level (lanes i and i + 16, attn_score2m); the
+// levels after it pair two ROWS' vectors instead of a row with itself, so the block runs 2 + 1 + 1 + 1 of them
+// (RB 4) rather than 4 a row. Every (row, head) is still summed i + 16, i + 8, i + 4, i + 2, i + 1: the same
+// scores to the bit (decode logits byte-identical to the unrolled G5 scorer at P=4352). The row loop is not
+// unrolled: at RB 4 the unrolled one kept 16 accumulators live and spilled ~180 of them a block (attn_rowb_impl,
+// 2026-11-17 disassembly). ATTN_G5_JT_U unrolls it by that many rows (same scores; MiniCPM5-2B takes 4 at RB 8,
+// attnknobs G5_RB8_DEFAULTS).
+#define ATTN_G5_JT 0
+#endif
+#if ATTN_G5_JT
+static_assert(kNHL == 2 && kNL == 8 && (kRB == 4 || kRB == 8), "attn.h ATTN_G5_JT: 2 heads a core, RB 4 or 8");
+// attn_score2 with each chain STARTED by a multiply rather than a mac into zeros (0 + x is x exactly, so the
+// same sums). In a rolled row loop llvm-aie (Peano 21.0.0.2026080301) miscompiles the mac-into-zeros form: the
+// scores came out wrong (decode gate cos 0.37 at P=4352) whether or not q was hoisted, the loop was a zero-overhead
+// one or the K rows were indexed or strided; the fully unrolled loop and this form are right, byte for byte.
+static inline __attribute__((always_inline)) v32f attn_score2m(const bfloat16 *__restrict k,
+                                                                const bfloat16 *__restrict qa,
+                                                                const bfloat16 *__restrict qb) {
+  const vbN<kV> k0 = aie::load_v<kV>(k);
+  accf32 a0 = aie::mul(aie::load_v<kV>(qa), k0), a1 = aie::mul(aie::load_v<kV>(qa + kQW), k0);
+  accf32 b0 = aie::mul(aie::load_v<kV>(qb), k0), b1 = aie::mul(aie::load_v<kV>(qb + kQW), k0);
+  ATTN_UNROLL_HD
+  for (unsigned j = kV; j < kHD; j += kV) {
+    const vbN<kV> kj = aie::load_v<kV>(k + j);
+    a0 = aie::mac(a0, aie::load_v<kV>(qa + j), kj);
+    a1 = aie::mac(a1, aie::load_v<kV>(qa + kQW + j), kj);
+    b0 = aie::mac(b0, aie::load_v<kV>(qb + j), kj);
+    b1 = aie::mac(b1, aie::load_v<kV>(qb + kQW + j), kj);
+  }
+  return attn_tree2(aie::add(a0, a1).template to_vector<float>(), aie::add(b0, b1).template to_vector<float>(), 16);
+}
+// [row][head] dense, 2 * kRB lanes -> sv's [row][kNL = 8], the padding lanes -1e30 (what the select below writes)
+static inline __attribute__((always_inline)) void attn_g5_spread(const vfN<2 * kRB> &s, float *__restrict sv) {
+  constexpr unsigned N = 2 * kRB;
+  const vfN<N> pad = aie::broadcast<float, N>(-1e30f);
+  const auto [a0, a1] = aie::interleave_zip(s, pad, 2);    // 4 lanes a row
+  const auto [b0, b1] = aie::interleave_zip(a0, pad, 4);   // 8 lanes a row
+  const auto [b2, b3] = aie::interleave_zip(a1, pad, 4);
+  aie::store_v(sv, b0);
+  aie::store_v(sv + N, b1);
+  aie::store_v(sv + 2 * N, b2);
+  aie::store_v(sv + 3 * N, b3);
+}
+#endif
+#if ATTN_G5_MMUL
+static_assert(kRB == 8 && kNHL <= 4 && ATTN_HI_ONLY == 1, "attn.h ATTN_G5_MMUL: 8-row blocks, up to 4 heads, bf16 q");
+alignas(64) static bfloat16 attn_qt[8 * 32];     // Q^T by 8-dim chunk: [dim][4 head slots], rebuilt at a token's first block
+static inline void attn_g5_qt(const bfloat16 *__restrict q0) {
+  for (unsigned c = 0; c < 8; ++c)
+    for (unsigned d = 0; d < 8; ++d)
+      for (unsigned j = 0; j < 4; ++j)
+        attn_qt[c * 32 + d * 4 + j] = j < kNHL ? q0[j * kHD + c * 8 + d] : (bfloat16)0.0f;
+}
+#endif
 static inline __attribute__((always_inline)) void attn_g5_score(const bfloat16 *const *__restrict Kb, const bfloat16 *__restrict q0,
                                                                unsigned kvl, float *__restrict sv) {
+#if ATTN_G5_MMUL
+  aie::mmul<8, 8, 4, bfloat16, bfloat16> mm;
+  const unsigned ko = kvl * kHD;
+  AIE_LOOP_UNROLL_FULL
+  for (unsigned c = 0; c < 8; ++c) {
+    const unsigned o = ko + c * 8;
+    const vbN<64> a = aie::concat(aie::load_v<8>(Kb[0] + o), aie::load_v<8>(Kb[1] + o), aie::load_v<8>(Kb[2] + o),
+                                  aie::load_v<8>(Kb[3] + o), aie::load_v<8>(Kb[4] + o), aie::load_v<8>(Kb[5] + o),
+                                  aie::load_v<8>(Kb[6] + o), aie::load_v<8>(Kb[7] + o));
+    if (c == 0) mm.mul(a, aie::load_v<32>(attn_qt));
+    else mm.mac(a, aie::load_v<32>(attn_qt + c * 32));
+  }
+  const v32f s = mm.template to_vector<float>();   // [row][head slot]
+  const v32f neg = aie::broadcast<float, 32>(-1e30f);
+  const auto [lo, hi] = aie::interleave_zip(s, neg, 4);  // [row][8 lanes], slots 4.. padding
+  constexpr uint32_t kRow = 0xffu & ~((1u << kNHL) - 1u);
+  const auto pad = aie::mask<32>::from_uint32(kRow | kRow << 8 | kRow << 16 | kRow << 24);
+  aie::store_v(sv, aie::select(lo, neg, pad));
+  aie::store_v(sv + 32, aie::select(hi, neg, pad));
+#elif ATTN_G5_JT
+  alignas(128) float z[kRB * 32];                // level 1 a row: [head 0: 16 | head 1: 16]
+#ifdef ATTN_G5_JT_U
+  ATTN_PRAGMA(clang loop unroll_count(ATTN_G5_JT_U))
+#else
+  _Pragma("clang loop unroll(disable)")
+#endif
+  for (unsigned r = 0; r < kRB; ++r)
+    aie::store_v(z + r * 32, attn_score2m(Kb[r] + kvl * kHD, q0, q0 + kHD));
+  v32f w[kRB / 2];                               // level 2: [row 2i: h0, h1 | row 2i + 1: h0, h1], 8 lanes each
+  AIE_LOOP_UNROLL_FULL
+  for (unsigned i = 0; i < kRB / 2; ++i)
+    w[i] = attn_tree2(aie::load_v<32>(z + 2 * i * 32), aie::load_v<32>(z + (2 * i + 1) * 32), 8);
+#if ATTN_RB == 4
+  attn_g5_spread(attn_tree1<16>(attn_tree1<32>(attn_tree2(w[0], w[1], 4), 2), 1), sv);
+#else
+  attn_g5_spread(attn_tree1<32>(attn_tree2(attn_tree2(w[0], w[1], 4), attn_tree2(w[2], w[3], 4), 2), 1), sv);
+#endif
+#else
   const auto pad = aie::mask<kNL>::from_uint32(0xffu & ~((1u << kNHL) - 1u));
 #if ATTN_T8_UNROLL == 2
   _Pragma("clang loop unroll_count(2)")
@@ -1054,6 +1355,7 @@ static inline __attribute__((always_inline)) void attn_g5_score(const bfloat16 *
     const vfN<kNL> s = attn_tree1<16>(attn_tree1<32>(attn_tree2(w0, w1, 4), 2), 1);
     aie::store_v(sv + r * kNL, aie::select(s, aie::broadcast<float, kNL>(-1e30f), pad));
   }
+#endif
 }
 #ifndef ATTN_G5_PVROLL
 #define ATTN_G5_PVROLL 1     // one head-dim slice at a time: five accumulators live, not ten (the unrolled pair spills)
@@ -1076,7 +1378,9 @@ static inline __attribute__((always_inline)) void attn_g5_pv(const bfloat16 *con
       }
     }
   }
-#if ATTN_G5_PVROLL
+#if ATTN_G5_PVROLL == 2
+  _Pragma("clang loop unroll_count(2)")   // two head-dim slices an iteration: 2 * kNHL chains (MiniCPM5: 4)
+#elif ATTN_G5_PVROLL
   _Pragma("clang loop unroll(disable)")
 #else
   ATTN_UNROLL_HD
@@ -1091,7 +1395,9 @@ static inline __attribute__((always_inline)) void attn_g5_pv(const bfloat16 *con
       AIE_LOOP_UNROLL_FULL
       for (unsigned hl = 0; hl < kNHL; ++hl) {
         acc[hl] = aie::mac(acc[hl], vj, ph[r * kNL + hl]);
+#if !ATTN_HI_ONLY
         acc[hl] = aie::mac(acc[hl], vj, pl[r * kNL + hl]);
+#endif
       }
     }
     AIE_LOOP_UNROLL_FULL
@@ -1115,14 +1421,32 @@ __attribute__((noinline)) inline void attn_rowb_impl(const bfloat16 *const *__re
   // i + step within an item, halving, which is what aie::reduce_add does inside one
   // vector: the same additions in the same order, so the same scores to the bit. One
   // vector add per level per pair instead of five serial steps per (row, head).
-  static_assert(kNHL == 4 && kNL == 8 && (kRB == 2 || kRB == 4) && (kNH / kKVH) % kNHL == 0,
-                "attn.h ATTN_TREE: written for 4 heads a core sharing one kv head, RB 2 or 4");
+  // Each level-1 pair (heads 2hp, 2hp + 1 of the core) shares ONE kv head: the core's first
+  // head is a multiple of kNHL = 4 and a kv head spans an even number of q heads, so a pair
+  // never straddles two. When a kv head spans a multiple of 4 (the 35B: 8) the whole core
+  // shares one; Ternary Bonsai 2 (6 q heads a kv head) has cores whose two pairs read
+  // different ones, so the kv head is taken per pair there.
+  static_assert(kNHL == 4 && kNL == 8 && (kRB == 2 || kRB == 4) && (kNH / kKVH) % 2 == 0,
+                "attn.h ATTN_TREE: written for 4 heads a core, pairs sharing a kv head, RB 2 or 4");
   {
     const unsigned hb = kSplit ? (unsigned)h0 : 0u;
+#if (ATTN_NH / ATTN_KVH) % ATTN_NHL == 0
+#if ATTN_KVS
+    const unsigned kvh = hb / (kNH / kKVH) - attn_kvb(h0);   // the core's own slice of the window
+#else
     const unsigned kvh = hb / (kNH / kKVH);         // one kv head for all of the core's heads
+#endif
+#endif
     const bfloat16 *q0 = qs + ATTN_QH(hb, 0u) * kHD;
     v32f z[2 * kRB];                                // level 1: [row r: heads 0,1 | heads 2,3]
     for (unsigned hp = 0; hp < 2; ++hp) {
+#if (ATTN_NH / ATTN_KVH) % ATTN_NHL != 0
+#if ATTN_KVS
+      const unsigned kvh = (hb + 2 * hp) / (kNH / kKVH) - attn_kvb(h0);
+#else
+      const unsigned kvh = (hb + 2 * hp) / (kNH / kKVH);   // this pair's kv head
+#endif
+#endif
       AIE_LOOP_UNROLL_FULL
       for (unsigned r = 0; r < kRB; ++r)
         z[2 * r + hp] = attn_score2(Kb[r] + kvh * kHD, q0 + 2 * hp * kHD, q0 + (2 * hp + 1) * kHD);
@@ -1155,7 +1479,39 @@ __attribute__((noinline)) inline void attn_rowb_impl(const bfloat16 *const *__re
     unsigned t8ko[8];                               // each head's K slice offset in a window row, the same for every row
     AIE_LOOP_UNROLL_FULL
     for (unsigned h = 0; h < 8; ++h) t8ko[h] = ATTN_T8_KV(hb + h) * kHD;
-#if ATTN_T8_SPLIT
+#if ATTN_G5_MMUL
+    // one mmul set per kv head, other columns zero: each head gets dx's exact sums, which keeps dxl bit-identical to dx
+    if (reinterpret_cast<const int32_t *>(ml)[0] == static_cast<int32_t>(0xF149F2CAu)) attn_t8_qt(q0, t8ko);
+    v32f sg[2];
+    AIE_LOOP_UNROLL_FULL
+    for (unsigned g = 0; g < 2; ++g) {
+      aie::mmul<8, 8, 4, bfloat16, bfloat16> mm;
+#if ATTN_T8_MMUL_FIX2
+      constexpr unsigned two = 1;                   // a one-kv-head group's second set has zero Q^T: it adds exact zeros
+#else
+      const unsigned two = attn_t8_two[g];
+#endif
+#if ATTN_T8_MMUL_U > 1
+      ATTN_PRAGMA(clang loop unroll_count(ATTN_T8_MMUL_U))
+#else
+      _Pragma("clang loop unroll(disable)")         // unrolled, dxl's core overflows its 16 KB of program memory
+#endif
+      for (unsigned c = 0; c < 8; ++c)
+        for (unsigned s = 0; s < 1 + two; ++s) {
+          const unsigned o = attn_t8_ko[g][s] + c * 8;
+          const vbN<64> a = aie::concat(aie::load_v<8>(Kb[0] + o), aie::load_v<8>(Kb[1] + o), aie::load_v<8>(Kb[2] + o),
+                                        aie::load_v<8>(Kb[3] + o), aie::load_v<8>(Kb[4] + o), aie::load_v<8>(Kb[5] + o),
+                                        aie::load_v<8>(Kb[6] + o), aie::load_v<8>(Kb[7] + o));
+          const vbN<32> b = aie::load_v<32>(attn_qt8 + ((g * 2 + s) * 8 + c) * 32);
+          if (c == 0 && s == 0) mm.mul(a, b);
+          else mm.mac(a, b);
+        }
+      sg[g] = mm.template to_vector<float>();       // [row][4 heads of the group]
+    }
+    const auto [lo, hi] = aie::interleave_zip(sg[0], sg[1], 4);   // [row][heads 0..7]
+    aie::store_v(sv, lo);
+    aie::store_v(sv + 32, hi);
+#elif ATTN_T8_SPLIT
     // few live values per pass lets the compiler unroll rows: 4,000 B of program for the one-pass loop, 5,056 B here
     alignas(128) static float t8z[kRB * 4 * 32];
     ATTN_PRAGMA(clang loop unroll_count(ATTN_T8_SPLIT_U1))
@@ -1191,7 +1547,11 @@ __attribute__((noinline)) inline void attn_rowb_impl(const bfloat16 *const *__re
 #undef ATTN_T8_KV
   }
 #elif ATTN_G5
-  attn_g5_score(Kb, qs + (unsigned)h0 * kHD, attn_kvh((unsigned)h0) - attn_kvb(h0), sv);
+#if ATTN_G5_MMUL
+  // the token's first block: m is still attn_init's -1e30 (compared as bits: scalar float is a software call here)
+  if (reinterpret_cast<const int32_t *>(ml)[0] == static_cast<int32_t>(0xF149F2CAu)) attn_g5_qt(qs + ATTN_QH((unsigned)h0, 0u) * kHD);
+#endif
+  attn_g5_score(Kb, qs + ATTN_QH((unsigned)h0, 0u) * kHD, attn_kvh((unsigned)h0) - attn_kvb(h0), sv);
 #else
 #if ATTN_NHL < 8
   // the padding lanes [kNHL, kNL) of every row: -1e30 never wins a max and exponentiates to 0
@@ -1241,6 +1601,40 @@ __attribute__((noinline)) inline void attn_rowb_impl(const bfloat16 *const *__re
   // row. Taken only on the last call of a token, and at kRB 2 it is one compare.
   for (unsigned r = nv; r + 1 < kRB; ++r)
     aie::store_v(sv + r * kNL, aie::broadcast<float, kNL>(-1e30f));
+#elif ATTN_KVS_BLOCK_ONLY
+  // The padding slots [m_lo, kRB), -1e30 as the padding lanes are, by one select over the block's scores
+  // (ATTN_BLOCK_WIN's store loop below crashed llvm-aie in copyPhysReg on this kernel, 2026-11-17).
+#if ATTN_KVS_FUSE
+  // bit 8 of m_lo: the new row sits in the last slot, so only slots [m_lo, kRB - 1) are padding
+  if (m_lo & 0x100u) {
+    const unsigned b = (m_lo & 0xffu) * kNL, e = (kRB - 1u) * kNL;
+    aie::mask<kPV> mk;
+#if ATTN_RB * (ATTN_NHL >= 8 ? ATTN_NHL : 8) <= 32      // kPV
+    mk = aie::mask<kPV>::from_uint32((uint32_t)(((1ull << e) - 1ull) & ~((1ull << b) - 1ull)));
+#else
+    mk = aie::mask<kPV>::from_uint64(((1ull << e) - 1ull) & ~((1ull << b) - 1ull));
+#endif
+    aie::store_v(sv, aie::select(aie::load_v<kPV>(sv), aie::broadcast<float, kPV>(-1e30f), mk));
+  } else
+#endif
+  if (m_lo < kRB) {
+    const unsigned b = m_lo * kNL;
+    aie::mask<kPV> mk;
+#if ATTN_RB * (ATTN_NHL >= 8 ? ATTN_NHL : 8) <= 32      // kPV
+    mk = aie::mask<kPV>::from_uint32((uint32_t)(~((1ull << b) - 1ull)));
+#else
+    mk = aie::mask<kPV>::from_uint64(~((1ull << b) - 1ull));
+#endif
+    aie::store_v(sv, aie::select(aie::load_v<kPV>(sv), aie::broadcast<float, kPV>(-1e30f), mk));
+  }
+#elif ATTN_BLOCK_WIN
+  // The padding slots, masked as above (ATTN_BLOCK_ONLY): -1e30 never wins the max and
+  // exponentiates to zero. Every block that reaches here holds at least one real row (the
+  // all-padding window block at position 0 is skipped by attn_stepb), so the max is real and
+  // a padding slot's weight is an exact zero; its K / V are cache rows at or past `pos`
+  // (written by an earlier token or zeroed at allocation) or the new row itself, never NaN.
+  for (unsigned r = m_lo; r < m_hi; ++r)
+    aie::store_v(sv + r * kNL, aie::broadcast<float, kNL>(-1e30f));
 #endif
 
 #if ATTN_ABL < 2
@@ -1248,9 +1642,22 @@ __attribute__((noinline)) inline void attn_rowb_impl(const bfloat16 *const *__re
   return;
 #endif
   // the block's max per head, then one update of (m, l) for the whole block
+#if ATTN_G5_JT
+  // the same maximum as a tree over the rows (max is exact, so the order does not change it)
+  vfN<kNL> mx[kRB];
+  AIE_LOOP_UNROLL_FULL
+  for (unsigned r = 0; r < kRB; ++r) mx[r] = aie::load_v<kNL>(sv + r * kNL);
+  AIE_LOOP_UNROLL_FULL
+  for (unsigned w = 1; w < kRB; w *= 2) {
+    AIE_LOOP_UNROLL_FULL
+    for (unsigned r = 0; r + w < kRB; r += 2 * w) mx[r] = aie::max(mx[r], mx[r + w]);
+  }
+  vfN<kNL> smax = mx[0];
+#else
   vfN<kNL> smax = aie::load_v<kNL>(sv);
   AIE_LOOP_UNROLL_FULL
   for (unsigned r = 1; r < kRB; ++r) smax = aie::max(smax, aie::load_v<kNL>(sv + r * kNL));
+#endif
   const vfN<kNL> m = aie::load_v<kNL>(ml);
   const vfN<kNL> mn = aie::max(m, smax);
   AIE_LOOP_UNROLL_FULL
@@ -1268,6 +1675,9 @@ __attribute__((noinline)) inline void attn_rowb_impl(const bfloat16 *const *__re
   const vfN<kPV> pv = ATTN_EXPN<kPV>(aie::select(fsubN<kPV>(aie::load_v<kPV>(sv), aie::load_v<kPV>(mnv)), eup,
                                              aie::mask<kPV>::from_uint32(((1u << kNHL) - 1u) << kNHL)));
   const vfN<kNL> e = aie::shuffle_down(pv, kNHL).template extract<kNL>(0);
+#elif ATTN_EXP32
+  // a block narrower than the one routine (Gemma 4 at 2 heads a core, RB 2: 16 lanes) rides on it too
+  const vfN<kPV> pv = attn_vexp<kPV>(fsubN<kPV>(aie::load_v<kPV>(sv), aie::load_v<kPV>(mnv)));
 #else
   const vfN<kPV> pv = ATTN_EXPN<kPV>(fsubN<kPV>(aie::load_v<kPV>(sv), aie::load_v<kPV>(mnv)));
 #endif
@@ -1275,7 +1685,11 @@ __attribute__((noinline)) inline void attn_rowb_impl(const bfloat16 *const *__re
   vbN<kPV> t0, t1;
   splitN<kPV>(pv, t0, t1);
   aie::store_v(ph, t0);
+#if ATTN_HI_ONLY
+  aie::store_v(pl, aie::zeros<bfloat16, kPV>());
+#else
   aie::store_v(pl, t1);
+#endif
 
   // a = exp(m - mn): one of (m - mn) and (smax - mn) is zero, so one exp gives both
 #if !ATTN_TREE && !ATTN_TREE8 && !ATTN_G5
@@ -1348,7 +1762,9 @@ __attribute__((noinline)) inline void attn_rowb_impl(const bfloat16 *const *__re
       for (unsigned r = 0; r < kRB; ++r) {
         const vbN<kV> vj = aie::load_v<kV>(Vb[r] + kvh * kHD + j);
         acc = aie::mac(acc, vj, ph[r * kNL + hl]);
+#if !ATTN_HI_ONLY
         acc = aie::mac(acc, vj, pl[r * kNL + hl]);
+#endif
       }
       aie::store_v(o + j, acc.template to_vector<float>());
     }

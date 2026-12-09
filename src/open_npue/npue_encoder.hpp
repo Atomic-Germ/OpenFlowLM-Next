@@ -39,7 +39,10 @@
 
 #pragma once
 
+#include "nomic_rope.hpp"
+
 #include <algorithm>
+#include <span>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -341,6 +344,27 @@ struct AnyTokenizer {
     return wordpiece ? wordpiece->vocab_size() : xlmr->vocab_size();
   }
 
+  npue::Encoded encode_token_ids(const std::vector<int32_t> &ids, size_t index,
+                                  int64_t sequence) const {
+    if (ids.size() > static_cast<size_t>(sequence))
+      throw npue::InputTooLong(index, ids.size(), sequence);
+    const auto vocab = vocab_size();
+    if (ids.empty() || std::any_of(ids.begin(), ids.end(), [vocab](int32_t id) {
+          return id < 0 || static_cast<size_t>(id) >= vocab;
+        }))
+      throw std::invalid_argument("input " + std::to_string(index) +
+                                  " must contain valid model token IDs");
+    const auto pad = wordpiece ? wordpiece->pad_id : xlmr->pad_id;
+    npue::Encoded encoded;
+    encoded.n_tokens = encoded.n_tokens_full = static_cast<int32_t>(ids.size());
+    encoded.input_ids = ids;
+    encoded.input_ids.resize(sequence, pad);
+    encoded.attention_mask.assign(ids.size(), 1);
+    encoded.attention_mask.resize(sequence, 0);
+    encoded.token_type_ids.assign(sequence, 0);
+    return encoded;
+  }
+
   npue::Encoded encode(const std::string &text, int max_len) const {
     if (wordpiece) return wordpiece->encode(text, max_len);
     // XLM-R Unigram. XlmrTokenizer::encode() returns the FULL <s>...</s>
@@ -422,7 +446,7 @@ inline AnyTokenizer load_tokenizer(npue::File &model,
 // because it is encoder policy, not device mechanics.
 struct StreamEntry {
   std::string op, file;
-  int64_t batch = 0, slot = 0, M = 0, K = 0, N = 0;
+  int64_t batch = 0, slot = 0, M = 0, K = 0, N = 0, output_n = 0;
 };
 
 inline std::vector<StreamEntry> parse_streams(const std::string &json) {
@@ -458,6 +482,7 @@ inline std::vector<StreamEntry> parse_streams(const std::string &json) {
     e.M = int_field(ob, cb, "M");
     e.K = int_field(ob, cb, "K");
     e.N = int_field(ob, cb, "N");
+    e.output_n = int_field(ob, cb, "output_n");
     if (!e.op.empty()) out.push_back(e);
     p = cb + 1;
   }
@@ -905,7 +930,7 @@ inline const float *npu_dispatch(npu::Design &d, std::mutex *npu_mu, bool set_in
                           size_t islot, size_t slot_a, size_t wslot,
                           size_t slot_c, size_t a_elems, size_t c_bytes,
                           double &t0, double &t_in, double &t_disp,
-                          double &t_out) {
+                          double &t_out, bool upload = true, bool readback = true) {
   // The encoders' own `lap`, which uses no member state -- charge the elapsed
   // time to a bucket and return the new mark.
   auto lap = [](double from, double &bucket) {
@@ -920,17 +945,18 @@ inline const float *npu_dispatch(npu::Design &d, std::mutex *npu_mu, bool set_in
     d.bind(0, slot_a);
     d.bind(1, wslot);
     d.bind(2, slot_c);
-    d.sync_to_device(0, a_elems * d.info().a_elem_bytes);
+    if (upload) d.sync_to_device(0, a_elems * d.info().a_elem_bytes);
     t0 = lap(t0, t_in);
     d.dispatch_only();
     t0 = lap(t0, t_disp);
+    if (!readback) return nullptr;
     d.sync_from_device(2, c_bytes);
     t0 = lap(t0, t_out);
     return static_cast<const float *>(d.slot_ptr(2, slot_c));
   }
   // The operand crosses the bus addressed by SLOT, so no bind is involved and
   // no lock is needed.
-  d.sync_slot_to_device(0, slot_a, a_elems * d.info().a_elem_bytes);
+  if (upload) d.sync_slot_to_device(0, slot_a, a_elems * d.info().a_elem_bytes);
   t0 = lap(t0, t_in);
   npu::Dispatch h;
   {
@@ -946,6 +972,7 @@ inline const float *npu_dispatch(npu::Design &d, std::mutex *npu_mu, bool set_in
   }
   d.wait(h);
   t0 = lap(t0, t_disp);
+  if (!readback) return nullptr;
   d.sync_slot_from_device(2, slot_c, c_bytes);
   t0 = lap(t0, t_out);
   return static_cast<const float *>(d.slot_ptr(2, slot_c));
@@ -1372,6 +1399,38 @@ struct Encoder {
 
   // Staged once: the mask, in the form softmax consumes.
   std::vector<float> add_mask;   // [batch, g_seq]
+  // The embedding service only consumes occupied rows. Other callers leave
+  // this empty and retain the full-query behavior.
+  std::vector<int64_t> active_queries;
+  int64_t query_count(int64_t input) const {
+    return active_queries.empty() ? g_seq : active_queries[input];
+  }
+  // Keep the final partial AVX row intact. The suffix consists only of
+  // masked keys; it cannot contribute meaningful weight to an occupied row.
+  int64_t key_span(int64_t input) const {
+    return std::min<int64_t>(g_seq, (query_count(input) + 7) & ~int64_t(7));
+  }
+
+  // Packed host scores have one [query_count, key_span] matrix per head.
+  // The fixed-stride layout still serves the device softmax and full requests.
+  std::vector<int64_t> score_offsets;
+  void prepare_score_storage(std::vector<float>& scores) {
+    if (active_queries.empty()) {
+      score_offsets.clear();
+      scores.resize(batch * g_heads * g_seq * g_seq);
+      return;
+    }
+    score_offsets.resize(batch + 1);
+    score_offsets[0] = 0;
+    for (int64_t b = 0; b < batch; ++b)
+      score_offsets[b + 1] = score_offsets[b] + g_heads * query_count(b) * key_span(b);
+    scores.resize(score_offsets.back());
+  }
+
+  int64_t score_plane(int64_t input, int64_t head) const {
+    if (score_offsets.empty()) return (input * g_heads + head) * g_seq * g_seq;
+    return score_offsets[input] + head * query_count(input) * key_span(input);
+  }
 
   // Unified gemm_rtp mode (tasks/0032): all four GEMM refs above point at ONE
   // design; each op is an instruction-stream slot bound before dispatch. The
@@ -1409,6 +1468,10 @@ struct Encoder {
   // pipeline's NPU work.
   std::mutex *npu_mu = nullptr;
   size_t slot_a = 0, slot_c = 0;
+  size_t gate_input = 0, gate_output = 0;
+  std::array<size_t, 2> norm_state{};
+  size_t norm_zero = 0;
+  std::vector<size_t> norm_parameters;
 
   int64_t batch = 0, rows = 0;   // rows = batch * g_seq, from the design's M
   Pool *pool = nullptr;
@@ -1445,6 +1508,12 @@ struct Encoder {
   // MB of allocate-and-touch per encode at batch 128, and ~280 MB at
   // bge-large's width. resize() after the first call is a no-op.
   std::vector<float> qkvbuf, ctx, proj, up, down, scores;
+  std::function<void(const std::vector<float>&, const std::vector<float>&,
+                     std::vector<float>&, int64_t)> attention_probe;
+  std::function<void(const xrt::bo&, const std::vector<float>&, const xrt::bo&, int64_t)>
+      device_attention;
+  size_t rotary_slot = 0, prepared_qkv = 0;
+  std::vector<size_t> qkv_bias_slots;
   // arch=2 only: swiglu_cpu()'s output, [rows][g_ffn] -- a separate buffer
   // from `up` because an in-place version of this compaction is NOT safe
   // under threading (see swiglu_cpu's own comment). Empty/unused for every
@@ -1460,6 +1529,39 @@ struct Encoder {
   // duplicating it for a second arch would be the actual mistake.
   std::vector<float> rope_cos, rope_sin;
   bool rope_ready = false;
+  bool nomic_dynamic_rope = false;
+  using RotaryTable = std::pair<std::vector<float>, std::vector<float>>;
+  std::map<int64_t, RotaryTable> rotary_tables;
+  std::vector<const RotaryTable*> rotary_by_input;
+
+  void prepare_dynamic_nomic_rope() {
+    rotary_by_input.clear();
+    rotary_tables.clear();
+    const char* opt = std::getenv("NPUE_NOMIC_DYNAMIC_ROPE");
+    if (!(nomic_dynamic_rope || (opt && std::string(opt) == "1")) ||
+        g_rope_theta != 1000.0 ||
+        model.config_string("arch") != "nomic_bert_rope_swiglu")
+      return;
+    constexpr int64_t original_context = 2048;
+    if (add_mask.size() != static_cast<size_t>(batch * g_seq))
+      throw std::runtime_error("Nomic rotary mask shape disagrees with the batch");
+    rotary_by_input.resize(batch, nullptr);
+    for (int64_t b = 0; b < batch; ++b) {
+      const auto begin = add_mask.begin() + b * g_seq;
+      const int64_t context = std::count(begin, begin + g_seq, 0.0f);
+      if (context <= original_context) continue;
+      auto [table, added] = rotary_tables.try_emplace(context);
+      rotary_by_input[b] = &table->second;
+      if (added) {
+        auto &[cosine, sine] = table->second;
+        cosine.resize(g_seq * g_head_dim);
+        sine.resize(g_seq * g_head_dim);
+        const auto theta = npue::npu::nomic_v15_rope_base(context);
+        npue::gemma_rope_tables(g_seq, g_head_dim, theta, cosine.data(), sine.data());
+      }
+    }
+    if (rotary_tables.empty()) rotary_by_input.clear();
+  }
 
   // Device-resident weights, one slot per layer per design, plus the bias
   // pointers straight into the mapped file. Filled by stage_all().
@@ -1499,7 +1601,9 @@ struct Encoder {
   // (narrow-to-bf16 instead of quantise, no scale) -- one flag, two datapaths,
   // so --no-fuse-ffn A/Bs whichever one the loaded container actually uses.
   bool fuse_ffn_epilogue = true;
+  double t_rope = 0.0;
   double t_hostln = 0.0, t_hostsm = 0.0, t_hostgelu = 0.0;
+  double t_device_norm = 0.0, t_device_qkv = 0.0;
 
 
   // Where the time goes. A single number for the whole encode says "slow";
@@ -1531,9 +1635,56 @@ struct Encoder {
     // from everything printed beside it (tasks/0086).
     t_qk = t_av = 0.0;
     t_npu = t_attn = 0.0;
-    t_hostln = t_hostsm = t_hostgelu = 0.0;
+    t_hostln = t_hostsm = t_hostgelu = t_rope = 0.0;
+    t_device_norm = t_device_qkv = 0.0;
     t_conv = t_in = t_disp = t_out = t_bias = 0.0;
     n_dispatch = 0;
+  }
+
+  void stage_gate_buffers() {
+    gate_output = ffn_up.stage_alloc(2, ffn_up.info().buffer_bytes[2]);
+    gate_input = ffn_down.stage_alias(0, 2, gate_output);
+  }
+
+  void stage_norm_buffers() {
+    const size_t bytes = size_t(qkv.info().M) * g_hidden * sizeof(float);
+    for (auto &state : norm_state) state = qkv.stage_alloc(2, bytes);
+  }
+
+  void stage_attention_buffers() {
+    const size_t capacity = qkv.info().M;
+    rotary_slot = qkv.stage_alloc(0, capacity * g_head_dim * sizeof(float));
+    prepared_qkv = qkv.stage_alloc(2, capacity * 3 * g_hidden * sizeof(uint16_t));
+  }
+
+  size_t stage_norm_parameters() {
+    const size_t cores = qkv.norm_cores_per_column();
+    std::vector<float> packed(3 * cores * g_hidden);
+    const auto stage_site = [&](const float *bias, size_t index) {
+      const float *parts[] = {bias, h_gamma[index], h_beta[index]};
+      for (size_t p = 0; p < 3; ++p)
+        for (size_t c = 0; c < cores; ++c)
+          std::copy_n(parts[p], g_hidden, packed.data() + (p * cores + c) * g_hidden);
+      norm_parameters.push_back(qkv.stage(1, packed.data(), packed.size() * sizeof(float)));
+    };
+    const std::vector<float> zero_bias(g_hidden);
+    stage_site(zero_bias.data(), 0);
+    for (size_t layer = 0; layer < size_t(g_layers); ++layer) {
+      stage_site(b_ao[layer], 1 + 2 * layer);
+      stage_site(b_fd[layer], 2 + 2 * layer);
+    }
+    const std::vector<uint16_t> zeros(size_t(qkv.info().M) * g_hidden);
+    norm_zero = qkv.stage(2, zeros.data(), zeros.size() * sizeof(uint16_t));
+    return norm_parameters.size() * packed.size() * sizeof(float);
+  }
+
+  void run_device_norm(size_t parameters, size_t site, size_t projection) {
+    const double start = now_s();
+    std::unique_lock<std::mutex> lock;
+    if (npu_mu) lock = std::unique_lock<std::mutex>(*npu_mu);
+    qkv.dispatch_norm(batch, projection, norm_state[site], norm_parameters[parameters],
+                      norm_state[1 - site], slot_a);
+    t_device_norm += now_s() - start;
   }
 
   // Move every weight onto the device once. Returns the bytes staged, so the
@@ -1545,7 +1696,7 @@ struct Encoder {
                    std::vector<size_t> &slots,
                    std::vector<const float *> &bias,
                    std::vector<const float *> *wsc = nullptr,
-                   std::vector<const float *> *asm_ = nullptr) {
+                   std::vector<const float *> *asm_ = nullptr, bool paired = false) {
       // The design says what layout it needs; the .npue says what it holds.
       // Refuse unless both spoke AND they agree.
       //
@@ -1570,8 +1721,28 @@ struct Encoder {
             got.substr(0, 16) + "... The bytes would be the right size and the "
             "wrong order.");
       auto w = model.raw(name);
-      slots.push_back(d.stage(1, w.data, w.bytes));
-      bias.push_back(model.raw(name + ".bias").as<float>());
+      const auto b = model.raw(name + ".bias");
+      if (paired) {
+        constexpr size_t k_groups = 12, groups = 8, columns = 8, tile_bytes = 64 * 48 * 2;
+        constexpr size_t group_bytes = columns * tile_bytes;
+        constexpr size_t half_bytes = groups * group_bytes;
+        if (w.bytes != k_groups * 2 * half_bytes || b.bytes != 6144 * sizeof(float) ||
+            std::any_of(b.as<float>(), b.as<float>() + 6144, [](float v) { return v != 0.0f; }))
+          throw std::runtime_error(name + ": on-core gate requires a 768x6144 BF16 operand and zero bias");
+        std::vector<uint8_t> paired(w.bytes);
+        const auto *source = w.as<uint8_t>();
+        for (size_t k = 0; k < k_groups; ++k)
+          for (size_t group = 0; group < groups; ++group)
+            for (size_t part = 0; part < 2; ++part) {
+              const size_t src = k * 2 * half_bytes + part * half_bytes + group * group_bytes;
+              const size_t dst = k * 2 * half_bytes + (2 * group + part) * group_bytes;
+              std::memcpy(paired.data() + dst, source + src, group_bytes);
+            }
+        slots.push_back(d.stage(1, paired.data(), paired.size()));
+      } else {
+        slots.push_back(d.stage(1, w.data, w.bytes));
+      }
+      bias.push_back(b.as<float>());
       bytes += w.bytes;
       if (i8 && wsc) {
         // Refuse rather than dereference: an int8 DESIGN with a bf16
@@ -1586,8 +1757,13 @@ struct Encoder {
     for (int64_t L = 0; L < g_layers; ++L) {
       const std::string p = "layer." + std::to_string(L) + ".";
       one(qkv, p + "qkv", s_qkv, b_qkv, &ws_qkv, &as_qkv);
+      if (rotary_slot) {
+        const size_t bias_bytes = 3 * g_hidden * sizeof(float);
+        qkv_bias_slots.push_back(qkv.stage(1, b_qkv[L], bias_bytes));
+        bytes += bias_bytes;
+      }
       one(attn_out, p + "attn_out", s_ao, b_ao, &ws_ao, &as_ao);
-      one(ffn_up, p + "ffn_up", s_fu, b_fu, &ws_fu, &as_fu);
+      one(ffn_up, p + "ffn_up", s_fu, b_fu, &ws_fu, &as_fu, gate_input != 0);
       one(ffn_down, p + "ffn_down", s_fd, b_fd, &ws_fd, &as_fd);
     }
 
@@ -1616,6 +1792,7 @@ struct Encoder {
         ln_host(p + "ln1.weight", p + "ln1.bias");
         ln_host(p + "ln2.weight", p + "ln2.bias");
       }
+      if (norm_state[0]) bytes += stage_norm_parameters();
       return bytes;
     }
     ln_one("embeddings.ln.weight", "embeddings.ln.bias");
@@ -1756,54 +1933,59 @@ struct Encoder {
 
   void softmax_cpu(std::vector<float> &scores) {
     double t0 = now_s();
-    const int64_t n_rows = static_cast<int64_t>(scores.size()) / g_seq;
+    const int64_t n_rows = batch * g_heads * g_seq;
     pool->run([&](int w, int nw) {
       const int64_t chunk = (n_rows + nw - 1) / nw;
       const int64_t lo = std::min<int64_t>(n_rows, chunk * w);
       const int64_t hi = std::min<int64_t>(n_rows, lo + chunk);
-      const int64_t rows_per_seq = g_heads * g_seq;
-      for (int64_t r = lo; r < hi; ++r) {
-        float *row = scores.data() + r * g_seq;
-        // The additive padding mask, folded in here rather than in qk(): the
-        // row is already resident, so this is free, and it leaves qk() as the
-        // pure matmul an array kernel could run. Same single float addition
-        // qk() used to do, so the result is unchanged to the bit.
-        const float *mk = add_mask.data() + (r / rows_per_seq) * g_seq;
-        for (int64_t j = 0; j < g_seq; ++j) row[j] += mk[j];
+      for (int64_t r = lo; r < hi;) {
+        const int64_t pair = r / g_seq;
+        const int64_t input = pair / g_heads, head = pair % g_heads;
+        const int64_t first = pair * g_seq;
+        const int64_t next = std::min(hi, first + g_seq);
+        const int64_t keys = key_span(input);
+        const float *mk = add_mask.data() + input * g_seq;
+        float *plane = scores.data() + score_plane(input, head);
+        const int64_t end = std::min(next - first, query_count(input));
+        for (int64_t query = r - first; query < end; ++query) {
+          float *row = plane + query * keys;
+          for (int64_t j = 0; j < keys; ++j) row[j] += mk[j];
 #if defined(__AVX2__)
-        __m256 mx = _mm256_loadu_ps(row);
-        for (int64_t j = 8; j < g_seq; j += 8)
-          mx = _mm256_max_ps(mx, _mm256_loadu_ps(row + j));
-        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(mx),
-                               _mm256_extractf128_ps(mx, 1));
-        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
-        m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
-        const __m256 mv = _mm256_set1_ps(_mm_cvtss_f32(m4));
-        const __m256 log2e = _mm256_set1_ps(1.4426950408889634f);
-        const __m256 argfloor = _mm256_set1_ps(-120.0f);
-        __m256 sum = _mm256_setzero_ps();
-        for (int64_t j = 0; j < g_seq; j += 8) {
-          __m256 a = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(row + j), mv),
-                                   log2e);
-          __m256 e = exp2_avx2(_mm256_max_ps(a, argfloor));
-          _mm256_storeu_ps(row + j, e);
-          sum = _mm256_add_ps(sum, e);
-        }
-        const __m256 inv = _mm256_set1_ps(1.0f / hsum256(sum));
-        for (int64_t j = 0; j < g_seq; j += 8)
-          _mm256_storeu_ps(row + j,
-                           _mm256_mul_ps(_mm256_loadu_ps(row + j), inv));
+          __m256 mx = _mm256_loadu_ps(row);
+          for (int64_t j = 8; j < keys; j += 8)
+            mx = _mm256_max_ps(mx, _mm256_loadu_ps(row + j));
+          __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(mx),
+                                 _mm256_extractf128_ps(mx, 1));
+          m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+          m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
+          const __m256 mv = _mm256_set1_ps(_mm_cvtss_f32(m4));
+          const __m256 log2e = _mm256_set1_ps(1.4426950408889634f);
+          const __m256 argfloor = _mm256_set1_ps(-120.0f);
+          __m256 sum = _mm256_setzero_ps();
+          for (int64_t j = 0; j < keys; j += 8) {
+            __m256 a = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(row + j), mv),
+                                     log2e);
+            __m256 e = exp2_avx2(_mm256_max_ps(a, argfloor));
+            _mm256_storeu_ps(row + j, e);
+            sum = _mm256_add_ps(sum, e);
+          }
+          const __m256 inv = _mm256_set1_ps(1.0f / hsum256(sum));
+          for (int64_t j = 0; j < keys; j += 8)
+            _mm256_storeu_ps(row + j,
+                             _mm256_mul_ps(_mm256_loadu_ps(row + j), inv));
 #else
-        float m = row[0];
-        for (int64_t j = 1; j < g_seq; ++j) m = std::max(m, row[j]);
-        float sum = 0.f;
-        for (int64_t j = 0; j < g_seq; ++j) {
-          row[j] = std::exp(row[j] - m);
-          sum += row[j];
-        }
-        const float inv = 1.0f / sum;
-        for (int64_t j = 0; j < g_seq; ++j) row[j] *= inv;
+          float m = row[0];
+          for (int64_t j = 1; j < keys; ++j) m = std::max(m, row[j]);
+          float sum = 0.f;
+          for (int64_t j = 0; j < keys; ++j) {
+            row[j] = std::exp(row[j] - m);
+            sum += row[j];
+          }
+          const float inv = 1.0f / sum;
+          for (int64_t j = 0; j < keys; ++j) row[j] *= inv;
 #endif
+        }
+        r = next;
       }
     });
     t_hostsm += now_s() - t0;
@@ -2117,12 +2299,15 @@ struct Encoder {
     });
   }
 
+  enum class GateChain { none, produce, consume };
+
   void gemm(npu::Design &d, size_t islot, const std::vector<float> &a,
             size_t wslot, const float *bias, std::vector<float> &out,
             int64_t N, const float *wscale = nullptr,
             const float *asmooth = nullptr,
             FusedNext *fuse = nullptr, bool a_ready = false,
-            FusedNextBf16 *fuse_bf16 = nullptr) {
+            FusedNextBf16 *fuse_bf16 = nullptr, GateChain gate = GateChain::none,
+            bool device_input = false, bool device_output = false) {
     const bool i8 = d.info().a_elem_bytes == 1;
     if (i8 && (wscale == nullptr || asmooth == nullptr))
       throw std::runtime_error(
@@ -2162,7 +2347,7 @@ struct Encoder {
       quantise_a_int8(a.data(), rows, K, ias, abuf, a_scale.data(),
                       [&](int64_t n, auto f) { par_rows(n, f); });
       t0 = lap(t0, t_conv);
-    } else if (a_ready) {
+    } else if (a_ready || gate == GateChain::consume || device_input) {
       // T37-BF16 (tasks/0108): A was written straight into the device slot,
       // already narrowed to bf16, by the PREVIOUS gemm's fused epilogue --
       // the bf16 analogue of the i8-and-a_ready arm above. Nothing to do.
@@ -2180,10 +2365,17 @@ struct Encoder {
     // The pointer survives the unlock -- it is THIS pipeline's own bo; the
     // other pipeline binds its own slots and never touches this memory. That
     // was true before T61-1 and it is what makes the narrow lock legal.
+    const bool produce_gate = gate == GateChain::produce;
+    const bool consume_gate = gate == GateChain::consume;
     const float *c = npu_dispatch(
-        d, npu_mu, unified, islot, slot_a, wslot, slot_c, a.size(),
+        d, npu_mu, unified, islot, consume_gate ? gate_input : slot_a,
+        wslot, produce_gate ? gate_output : slot_c, a.size(),
         static_cast<size_t>(rows) * N * d.info().c_elem_bytes,
-        t0, t_in, t_disp, t_out);
+        t0, t_in, t_disp, t_out, !consume_gate && !device_input, !produce_gate && !device_output);
+    if (produce_gate || device_output) {
+      ++n_dispatch;
+      return;
+    }
     // The bias add reads the result buffer directly. It used to be a memcpy
     // out followed by a second pass over the same 21 MB; this is one pass.
     //
@@ -2547,9 +2739,11 @@ struct Encoder {
     pool->run([&](int w, int nw) {
       for (int64_t p = w; p < pairs; p += nw) {
         const int64_t b = p / g_heads, h = p % g_heads;
-        for (int64_t i = 0; i < g_seq; ++i) {
+        const int64_t keys = key_span(b);
+        const int64_t plane = score_plane(b, h);
+        for (int64_t i = 0, end = query_count(b); i < end; ++i) {
           const float *q = &qkv_p[(b * g_seq + i) * 3 * g_hidden + h * g_head_dim];
-          float *dst = &sc_p[(p * g_seq + i) * g_seq];
+          float *dst = sc_p + plane + i * keys;
           // head_dim / 8 vectors, held across the j loop. head_dim is 32 for
           // MiniLM and bge-small and 64 for bge-large; kMaxHeadVecs bounds the
           // stack array and apply_model_shape() refuses anything larger.
@@ -2581,7 +2775,7 @@ struct Encoder {
           const int64_t nv = NV ? NV : g_head_dim / 8;
           for (int64_t v = 0; v < nv; ++v) qv[v] = _mm256_loadu_ps(q + v * 8);
 #endif
-          for (int64_t j = 0; j < g_seq; ++j) {
+          for (int64_t j = 0; j < keys; ++j) {
             const float *k = &qkv_p[(b * g_seq + j) * 3 * g_hidden + g_hidden +
                                     h * g_head_dim];
 #if defined(__AVX512F__)
@@ -2631,8 +2825,10 @@ struct Encoder {
     pool->run([&](int w, int nw) {
       for (int64_t p = w; p < pairs; p += nw) {
         const int64_t b = p / g_heads, h = p % g_heads;
-        for (int64_t i = 0; i < g_seq; ++i) {
-          const float *a = &sc_p[(p * g_seq + i) * g_seq];
+        const int64_t keys = key_span(b);
+        const int64_t plane = score_plane(b, h);
+        for (int64_t i = 0, end = query_count(b); i < end; ++i) {
+          const float *a = sc_p + plane + i * keys;
           float *o = &ctx_p[(b * g_seq + i) * g_hidden + h * g_head_dim];
 #if defined(__AVX2__)
 #if defined(__AVX512F__)
@@ -2662,7 +2858,7 @@ struct Encoder {
           for (int64_t v = 0; v < nz; ++v) zacc[v] = _mm512_setzero_ps();
           const bool tail = (nv & 1) != 0;
           if (tail) yacc = _mm256_setzero_ps();
-          for (int64_t j = 0; j < g_seq; ++j) {
+          for (int64_t j = 0; j < keys; ++j) {
             const float *v = &qkv_p[(b * g_seq + j) * 3 * g_hidden +
                                     2 * g_hidden + h * g_head_dim];
             const __m512 zaj = _mm512_set1_ps(a[j]);
@@ -2680,7 +2876,7 @@ struct Encoder {
           __m256 acc[NV ? NV : kMaxHeadVecs];
           const int64_t nv = NV ? NV : g_head_dim / 8;
           for (int64_t v = 0; v < nv; ++v) acc[v] = _mm256_setzero_ps();
-          for (int64_t j = 0; j < g_seq; ++j) {
+          for (int64_t j = 0; j < keys; ++j) {
             const float *v = &qkv_p[(b * g_seq + j) * 3 * g_hidden +
                                     2 * g_hidden + h * g_head_dim];
             const __m256 aj = _mm256_set1_ps(a[j]);
@@ -2692,7 +2888,7 @@ struct Encoder {
 #endif
 #else
           for (int64_t d = 0; d < g_head_dim; ++d) o[d] = 0.f;
-          for (int64_t j = 0; j < g_seq; ++j) {
+          for (int64_t j = 0; j < keys; ++j) {
             const float *v = &qkv_p[(b * g_seq + j) * 3 * g_hidden +
                                     2 * g_hidden + h * g_head_dim];
             for (int64_t d = 0; d < g_head_dim; ++d) o[d] += a[j] * v[d];
@@ -2729,7 +2925,7 @@ struct Encoder {
   // gemma_rope_tables() already duplicates the table this way), so only the
   // first `half` columns of the table are ever read here. Applied to Q
   // (offset 0) and K (offset g_hidden). NEVER V.
-  void apply_rope_qkv(std::vector<float> &qkv) {
+  void ensure_rotary_tables() {
     if (!rope_ready) {
       // Built ONCE per Encoder: g_seq/g_head_dim/g_rope_theta are fixed for
       // the whole design (set_design_seq() runs once, before any Encoder
@@ -2764,6 +2960,27 @@ struct Encoder {
       }
       rope_ready = true;
     }
+  }
+
+  void stage_rotary_rows() {
+    ensure_rotary_tables();
+    const auto half = g_head_dim / 2;
+    auto *dst = static_cast<float *>(qkv.slot_ptr(0, rotary_slot));
+    for (int64_t b = 0; b < batch; ++b) {
+      const auto *table = rotary_by_input.empty() ? nullptr : rotary_by_input[b];
+      const auto &cosine = table ? table->first : rope_cos;
+      const auto &sine = table ? table->second : rope_sin;
+      for (int64_t s = 0; s < g_seq; ++s) {
+        std::copy_n(cosine.data() + s * g_head_dim, half, dst);
+        std::copy_n(sine.data() + s * g_head_dim, half, dst + half);
+        dst += g_head_dim;
+      }
+    }
+    qkv.sync_slot_to_device(0, rotary_slot, size_t(rows) * g_head_dim * sizeof(float));
+  }
+
+  void apply_rope_qkv(std::vector<float> &qkv) {
+    ensure_rotary_tables();
     const int64_t half = g_head_dim / 2;
     const int64_t row_stride = 3 * g_hidden;
     const int64_t n_rows = batch * g_seq;
@@ -2795,8 +3012,16 @@ struct Encoder {
     pool->run([&](int w, int nw) {
       for (int64_t row = w; row < n_rows; row += nw) {
         const int64_t s = row % g_seq;    // [b][s] row order -> s = row % seq
-        const float *cs = cos_p + s * g_head_dim;
-        const float *sn = sin_p + s * g_head_dim;
+        const float* cos_base = cos_p;
+        const float* sin_base = sin_p;
+        if (!rotary_by_input.empty()) {
+          if (const auto* table = rotary_by_input[row / g_seq]) {
+            cos_base = table->first.data();
+            sin_base = table->second.data();
+          }
+        }
+        const float *cs = cos_base + s * g_head_dim;
+        const float *sn = sin_base + s * g_head_dim;
         float *row_base = p + row * row_stride;
         for (int64_t h = 0; h < g_heads; ++h) {
           rotate_pair(row_base + h * g_head_dim, cs, sn);              // Q
@@ -2808,60 +3033,104 @@ struct Encoder {
 
   std::vector<float> run(const std::vector<float> &emb_in) {
     std::vector<float> x = emb_in;
-    layer_norm(x, s_ln[0]);
+    const bool use_device_attention = bool(device_attention);
+    if (bool(rotary_slot) != use_device_attention)
+      throw std::runtime_error("BERT attention layout requires the matching device route");
+    if (g_rope) {
+      const double rotary_start = now_s();
+      prepare_dynamic_nomic_rope();
+      if (use_device_attention) stage_rotary_rows();
+      t_rope += now_s() - rotary_start;
+    }
+    const bool use_device_norm = norm_state[0] != 0;
+    const size_t state_bytes = x.size() * sizeof(float);
+    if (use_device_norm) {
+      const double start = now_s();
+      std::memcpy(qkv.slot_ptr(2, norm_state[1]), x.data(), state_bytes);
+      qkv.sync_slot_to_device(2, norm_state[1], state_bytes);
+      t_in += now_s() - start;
+      run_device_norm(0, 1, norm_zero);
+    } else {
+      layer_norm(x, s_ln[0]);
+    }
 
-    qkvbuf.resize(rows * 3 * g_hidden);
-    ctx.resize(rows * g_hidden);
-    proj.resize(rows * g_hidden);
-    up.resize(rows * (g_gated_ffn ? 2 : 1) * g_ffn);
-    if (g_gated_ffn) gated.resize(rows * g_ffn);
-    down.resize(rows * g_hidden);
-    scores.resize(batch * g_heads * g_seq * g_seq);
+    if (!use_device_attention) {
+      qkvbuf.resize(rows * 3 * g_hidden);
+      ctx.resize(rows * g_hidden);
+    }
+    if (!use_device_attention && !active_queries.empty()) {
+      for (int64_t b = 0; b < batch; ++b)
+        std::fill(ctx.begin() + (b * g_seq + active_queries[b]) * g_hidden,
+                  ctx.begin() + (b + 1) * g_seq * g_hidden, 0.0f);
+    }
+    if (!use_device_norm) proj.resize(rows * g_hidden);
+    if (!gate_input) {
+      up.resize(rows * (g_gated_ffn ? 2 : 1) * g_ffn);
+      if (g_gated_ffn) gated.resize(rows * g_ffn);
+    }
+    if (!use_device_norm) down.resize(rows * g_hidden);
+    if (!attention_probe && !use_device_attention) prepare_score_storage(scores);
 
-    residual.resize(x.size());
+    if (!use_device_norm) residual.resize(x.size());
     // Set by the PREVIOUS iteration's fused LayerNorm, which already wrote
     // this layer's qkv operand and its row scales into the device slot.
     bool qkv_a_ready = false;
     for (int64_t L = 0; L < g_layers; ++L) {
-      if (!qkv_a_ready)
+      if (!use_device_norm && !qkv_a_ready)
         std::memcpy(residual.data(), x.data(), x.size() * sizeof(float));
 
       gemm(qkv, is_qkv, x, s_qkv[L], b_qkv[L], qkvbuf, 3 * g_hidden,
-           i8w(ws_qkv, L), i8w(as_qkv, L), nullptr, /*a_ready=*/qkv_a_ready);
+           i8w(ws_qkv, L), i8w(as_qkv, L), nullptr, qkv_a_ready, nullptr,
+           GateChain::none, use_device_norm, use_device_attention);
       qkv_a_ready = false;
       // arch=2: rotate Q and K in place, strictly after the GEMM (RoPE is a
       // per-position rotation of the projected q/k, not of the input) and
       // strictly before qk() reads them. No-op (false) for every arch=0
       // container.
-      if (g_rope) apply_rope_qkv(qkvbuf);
-
-      double ta = now_s();
-      // QK^T per head, on the host: [64,32]x[32,64] does not tile (head_dim 32
-      // fails the whole-array design's M % (m*4) == 0).
-      // 1/sqrt(head_dim) is already folded into Q by the .npue.
-      //
-      // head_dim is 32 = four AVX2 vectors, and the 32 floats of one head ARE
-      // contiguous even though consecutive rows are 3*hidden apart. So the dot
-      // product vectorises without any repacking.
-      qk(qkvbuf, scores);
-      t_attn += now_s() - ta; t_qk += now_s() - ta;
-
-      if (host_sm) {
-        softmax_cpu(scores);  // applies add_mask itself
-      } else {
-        add_additive_mask(scores);
-        eltwise(softmax, scores.data(), scores.size());
+      if (g_rope && !use_device_attention) {
+        const double rotary_start = now_s();
+        apply_rope_qkv(qkvbuf);
+        t_rope += now_s() - rotary_start;
       }
 
-      ta = now_s();
-      // A.V. Each (b, h, i) owns its own 32 output floats, so this accumulates
-      // in registers and stores once -- no zero-fill of ctx needed, and no
-      // sharing between threads.
-      av(scores, qkvbuf, ctx);
-      t_attn += now_s() - ta; t_av += now_s() - ta;
+      if (use_device_attention) {
+        const double prep_start = now_s();
+        qkv.dispatch_qkv_prepare(batch, slot_c, qkv_bias_slots[L], rotary_slot, prepared_qkv);
+        t_device_qkv += now_s() - prep_start;
+        device_attention(qkv.device_buffer(2, prepared_qkv), add_mask,
+                         attn_out.device_buffer(0, slot_a), batch);
+      } else if (attention_probe) {
+        attention_probe(qkvbuf, add_mask, ctx, batch);
+      } else {
+        double ta = now_s();
+        // QK^T per head, on the host: [64,32]x[32,64] does not tile (head_dim 32
+        // fails the whole-array design's M % (m*4) == 0).
+        // 1/sqrt(head_dim) is already folded into Q by the .npue.
+        //
+        // head_dim is 32 = four AVX2 vectors, and the 32 floats of one head ARE
+        // contiguous even though consecutive rows are 3*hidden apart. So the dot
+        // product vectorises without any repacking.
+        qk(qkvbuf, scores);
+        t_attn += now_s() - ta; t_qk += now_s() - ta;
+
+        if (host_sm) {
+          softmax_cpu(scores);  // applies add_mask itself
+        } else {
+          add_additive_mask(scores);
+          eltwise(softmax, scores.data(), scores.size());
+        }
+
+        ta = now_s();
+        // A.V. Each (b, h, i) owns its own 32 output floats, so this accumulates
+        // in registers and stores once -- no zero-fill of ctx needed, and no
+        // sharing between threads.
+        av(scores, qkvbuf, ctx);
+        t_attn += now_s() - ta; t_av += now_s() - ta;
+      }
 
       gemm(attn_out, is_ao, ctx, s_ao[L], b_ao[L], proj, g_hidden,
-           i8w(ws_ao, L), i8w(as_ao, L));
+           i8w(ws_ao, L), i8w(as_ao, L), nullptr, false, nullptr,
+           GateChain::none, use_device_attention, use_device_norm);
       // T37 site 1: add + LayerNorm + residual copy + ffn_up's quantisation,
       // one L1-resident pass instead of four streaming ones.
       const bool fuse_ln = fuse_ffn_epilogue && host_ln &&
@@ -2871,7 +3140,9 @@ struct Encoder {
       // smoothing divisor).
       const bool fuse_ln_bf16 = fuse_ffn_epilogue && host_ln &&
                                 ffn_up.info().a_elem_bytes == 2;
-      if (fuse_ln) {
+      if (use_device_norm) {
+        run_device_norm(1 + 2 * L, 0, slot_c);
+      } else if (fuse_ln) {
         const float *asf = i8w(as_fu, L);
         if (inv_smooth.size() != static_cast<size_t>(g_hidden) ||
             inv_smooth_src != asf) {
@@ -2915,20 +3186,24 @@ struct Encoder {
       // the shipped catalogue before this fusion existed.
       FusedNextBf16 fn_bf16{
           static_cast<uint16_t *>(ffn_down.slot_ptr(0, slot_a)), g_gated_ffn};
-      const bool fuse_ffn_bf16 = fuse_ffn_epilogue && host_gelu &&
+      const bool fuse_ffn_bf16 = !gate_input && fuse_ffn_epilogue && host_gelu &&
                                  ffn_up.info().a_elem_bytes == 2 &&
                                  ffn_down.info().a_elem_bytes == 2;
       gemm(ffn_up, is_fu, x, s_fu[L], b_fu[L], up,
-           g_gated_ffn ? 2 * g_ffn : g_ffn, i8w(ws_fu, L), i8w(as_fu, L),
+           g_gated_ffn && !gate_input ? 2 * g_ffn : g_ffn, i8w(ws_fu, L), i8w(as_fu, L),
            fuse_ffn ? &fn : nullptr, /*a_ready=*/fuse_ln || fuse_ln_bf16,
-           fuse_ffn_bf16 ? &fn_bf16 : nullptr);
+           fuse_ffn_bf16 ? &fn_bf16 : nullptr, gate_input ? GateChain::produce : GateChain::none,
+           use_device_norm);
 
       // arch=2: SwiGLU (fc11 * silu(fc12), fused as one [hidden, 2*inter]
       // ffn_up) in place of plain GELU over a [hidden, inter] ffn_up --
       // writes into the separate `gated` buffer (see swiglu_cpu's own
       // comment for why NOT in place). Every arch=0 container has
       // g_gated_ffn == false and takes the untouched branch below.
-      if (fuse_ffn) {
+      if (gate_input) {
+        gemm(ffn_down, is_fd, gated, s_fd[L], b_fd[L], down, g_hidden,
+             nullptr, nullptr, nullptr, false, nullptr, GateChain::consume, false, use_device_norm);
+      } else if (fuse_ffn) {
         // T37: the activation's output was never written. The ffn_up epilogue
         // already produced ffn_down's int8 operand in the device slot and its
         // row scales, so this dispatch has nothing to convert.
@@ -2964,7 +3239,9 @@ struct Encoder {
       // `memcpy(residual, x)` is what this replaces -- and on the last layer
       // there is no next GEMM, only pooling, so `dst` is null there.
       const bool last = (L + 1 == g_layers);
-      if (fuse_ffn_epilogue && host_ln && qkv.info().a_elem_bytes == 1) {
+      if (use_device_norm) {
+        run_device_norm(2 + 2 * L, 1, slot_c);
+      } else if (fuse_ffn_epilogue && host_ln && qkv.info().a_elem_bytes == 1) {
         const float *asq = last ? nullptr : i8w(as_qkv, L + 1);
         if (asq && (inv_smooth.size() != static_cast<size_t>(g_hidden) ||
                     inv_smooth_src != asq)) {
@@ -2990,6 +3267,12 @@ struct Encoder {
         add_into(x, down);
         layer_norm(x, s_ln[2 + 2 * L]);
       }
+    }
+    if (use_device_norm) {
+      const double start = now_s();
+      qkv.sync_slot_from_device(2, norm_state[0], state_bytes);
+      std::memcpy(x.data(), qkv.slot_ptr(2, norm_state[0]), state_bytes);
+      t_out += now_s() - start;
     }
     return x;
   }
@@ -4195,6 +4478,11 @@ struct StackOptions {
   bool fuse_ffn_epilogue = true;
 };
 
+inline std::string projection_directory(const std::string &art) {
+  const auto gated = art + "/gemm_rtp_gated";
+  return std::filesystem::exists(gated + "/design.json") ? gated : art + "/gemm_rtp";
+}
+
 struct Stack {
   npue::File &model;
   bool unified = false;
@@ -4250,23 +4538,23 @@ struct Stack {
     // streams are the four GEMM shapes (tools/export_gemm_rtp.py). Every design
     // reference below binds to that one Design; the eltwise ops are forced onto
     // the host, and the encode runs in a single hw_context -- zero switches.
-    const bool unified =
-        std::ifstream(art + "/gemm_rtp/design.json").good();
+    const auto projection = projection_directory(art);
+    const bool unified = std::ifstream(projection + "/design.json").good();
     // `ud` and `ld_*` are MEMBERS of Stack. Declaring them here would
     // shadow them, and the designs would die with this constructor while
     // every Encoder still held a reference into them.
     std::vector<StreamEntry> streams;
     if (unified) {
-      ud = std::make_unique<npu::Design>(dev, art + "/gemm_rtp");
-      std::ifstream sj(art + "/gemm_rtp/design.json");
+      ud = std::make_unique<npu::Design>(dev, projection);
+      std::ifstream sj(projection + "/design.json");
       std::stringstream sbuf;
       sbuf << sj.rdbuf();
       streams = parse_streams(sbuf.str());
       if (streams.empty()) {
         // A pre-0037 export: four streams, no tiers, the old flat names.
-        ud->load_instr(art + "/gemm_rtp/insts_attn_out.bin");   // 1
-        ud->load_instr(art + "/gemm_rtp/insts_ffn_up.bin");     // 2
-        ud->load_instr(art + "/gemm_rtp/insts_ffn_down.bin");   // 3
+        ud->load_instr(projection + "/insts_attn_out.bin");   // 1
+        ud->load_instr(projection + "/insts_ffn_up.bin");     // 2
+        ud->load_instr(projection + "/insts_ffn_down.bin");   // 3
         std::printf("  designs    ONE xclbin, 4 instruction streams, one "
                     "hw_context\n");
       } else {
@@ -4278,7 +4566,7 @@ struct Stack {
                     return a.slot < b.slot;
                   });
         for (const auto &s : streams) {
-          const size_t got = ud->load_instr(art + "/gemm_rtp/" + s.file);
+          const size_t got = ud->load_instr(projection + "/" + s.file);
           if (static_cast<int64_t>(got) != s.slot)
             throw std::runtime_error("stream " + s.file + " landed in slot " +
                                      std::to_string(got) + ", design.json says " +
@@ -4358,6 +4646,46 @@ struct Stack {
       throw std::runtime_error("design M=" + std::to_string(rows) +
                                " is not a whole number of seq-" +
                                std::to_string(g_seq) + " sequences");
+    const auto &projection_info = d_qkv.info();
+    const bool on_core_gate = projection != art + "/gemm_rtp";
+    const bool on_core_norm = d_qkv.norm_cores_per_column() != 0;
+    const bool on_core_qkv = d_qkv.has_qkv_prepare();
+    if (on_core_qkv != projection_info.bert_attention_head_major ||
+        (on_core_qkv && (!on_core_norm || !g_rope || g_heads != 12 || g_head_dim != 64 ||
+                         pipeline != 1 || (g_seq != 2048 && g_seq != 4096 && g_seq != 8192))))
+      throw std::runtime_error("incompatible on-core BERT QKV preparation design");
+    if (on_core_norm && !on_core_gate)
+      throw std::runtime_error("on-core BERT LayerNorm requires a gated projection design");
+    if (on_core_gate) {
+      const auto arch = model.config_string("arch");
+      const std::string expected_gate = arch == "gte_new_rope_geglu" ? "gelu" :
+                                        arch == "nomic_bert_rope_swiglu" ? "silu" : "";
+      if (expected_gate.empty() || projection_info.bert_gate != expected_gate || no_fuse_ffn ||
+          (expected_gate == "gelu") != (g_gated_act == GatedAct::GeluErf) ||
+          !g_gated_ffn || g_hidden != 768 || g_ffn != 3072 || projection_info.a_elem_bytes != 2 ||
+          projection_info.c_elem_bytes != 2 || projection_info.tile_n != 48 || projection_info.cols != 8 ||
+          rows > static_cast<int64_t>((std::numeric_limits<size_t>::max)() / (3072 * 2)) ||
+          projection_info.buffer_bytes != std::vector<size_t>{size_t(rows) * 3072 * 2, 768 * 6144 * 2,
+                                                             size_t(rows) * 3072 * 2} || streams.empty())
+        throw std::runtime_error("incompatible on-core BERT gate design");
+      std::set<std::pair<int64_t, std::string>> seen;
+      std::set<int64_t> batches;
+      for (const auto &stream : streams) {
+        const bool up = stream.op == "ffn_up", down = stream.op == "ffn_down";
+        if (!(up || down || stream.op == "qkv" || stream.op == "attn_out") ||
+            stream.batch < 1 || stream.batch > batch || stream.M != stream.batch * g_seq ||
+            stream.K != (down ? 3072 : 768) ||
+            stream.N != (up ? 6144 : stream.op == "qkv" ? 2304 : 768) ||
+            stream.output_n != (up ? 3072 : 0) || !seen.emplace(stream.batch, stream.op).second)
+          throw std::runtime_error("invalid on-core BERT gate stream geometry");
+        batches.insert(stream.batch);
+      }
+      if (!batches.count(batch) || seen.size() != 4 * batches.size())
+        throw std::runtime_error("on-core BERT gate design has an incomplete batch tier");
+    } else if (!projection_info.bert_gate.empty() ||
+               std::any_of(streams.begin(), streams.end(), [](const StreamEntry &s) { return s.output_n != 0; })) {
+      throw std::runtime_error("on-core BERT gate streams belong in gemm_rtp_gated");
+    }
     std::printf("  shape      batch %lld x seq %lld  (M = %lld)\n",
                 (long long)batch, (long long)g_seq, (long long)rows);
 
@@ -4427,6 +4755,17 @@ struct Stack {
     enc.host_gelu = host_gelu;
     enc.sim_c_bf16 = sim_c_bf16;
     enc.fuse_ffn_epilogue = !no_fuse_ffn;
+    if (on_core_gate) {
+      enc.stage_gate_buffers();
+      std::printf("  gate       %s on the NPU, BF16 output reused by FFN down\n",
+                  projection_info.bert_gate.c_str());
+    }
+    if (on_core_norm) {
+      enc.stage_norm_buffers();
+      std::printf("  layernorm  embedding input and encoder blocks on NPU\n");
+    }
+    if (on_core_qkv)
+      enc.stage_attention_buffers();
     if (sim_c_bf16) {
       // Say so loudly, and refuse where it would mean nothing -- a status line
       // that reports the intention rather than the value is this project's
@@ -4446,13 +4785,13 @@ struct Stack {
       std::printf("  SIMULATION int32 C rounded to bf16 before dequantisation --\n"
                   "             prices a narrowed-C design; NOT a shipped path\n");
     }
-    if (host_gelu)
+    if (host_gelu && !on_core_gate)
       std::printf("  gelu       on the HOST (fp32) -- %lld fewer NPU dispatches\n",
                   (long long)g_layers);
     if (host_sm)
       std::printf("  softmax    on the HOST (fp32) -- %lld fewer NPU dispatches\n",
                   (long long)g_layers);
-    if (host_ln)
+    if (host_ln && !on_core_norm)
       // One before the layer stack plus two per layer.
       std::printf("  layernorm  on the HOST (fp32) -- %lld fewer NPU dispatches\n",
                   (long long)(1 + 2 * g_layers));
@@ -4475,6 +4814,8 @@ struct Stack {
       enc.npu_mu = &npu_mutex;
       for (int l = 1; l < pipeline; ++l) {
         lanes.push_back(clone_lane(enc, *pools[l], d_qkv, npu_mutex));
+        if (on_core_gate) lanes.back()->stage_gate_buffers();
+        if (on_core_norm) lanes.back()->stage_norm_buffers();
         lanes.back()->use_tier(batch);
       }
       for (const auto &lp : lanes) {
@@ -4504,6 +4845,10 @@ struct EmbedService {
   Encoder *lead;
   std::vector<Encoder *> all;
   int64_t fallback_batch;
+  struct HostTiming {
+    double prepare_s = 0.0, pooling_s = 0.0;
+  };
+  HostTiming *host_timing = nullptr;
 
   // Greedy against the tier ladder: 64 texts with tiers {4,16,32,128}
   // becomes 32+32, both exact, instead of one half-padded 128.
@@ -4524,32 +4869,36 @@ struct EmbedService {
     return jobs;
   }
 
-  // `prefix_text` is the literal text to prepend, "" for none. It is an
-  // ARGUMENT rather than a member (tasks/0118) because --serve now takes the
-  // prompt per request: holding it as state is what made one server able to
-  // answer only one kind of query. Prepended to the RAW text before
-  // tokenization, the same place tools/verify_embed_e2e.py does it, so the
-  // two agree on what "applying a prefix" means.
-  void chunk(Encoder &e, const std::vector<std::string> &texts,
-             int64_t base, int64_t take, const std::string &prefix_text,
-             std::vector<float> &out, int64_t *tokens) const {
+  // Receives each input's final hidden states and occupied token IDs.
+  using InspectRows = std::function<void(size_t, std::span<const float>,
+                                         std::span<const int32_t>)>;
+  using EncodeInput = std::function<npue::Encoded(int64_t)>;
+
+  void chunk(Encoder &e, const EncodeInput &encode_input,
+             int64_t base, int64_t take, std::vector<float> &out,
+             int64_t *tokens, const InspectRows &inspect) const {
+    const double prepare_start = host_timing ? now_s() : 0.0;
     const size_t row_floats = static_cast<size_t>(g_seq) * g_hidden;
     const int64_t bt = e.use_tier(take);
     std::vector<float> buf(static_cast<size_t>(bt) * row_floats, 0.f);
     std::vector<float> cmask(static_cast<size_t>(bt) * g_seq, -1.0e30f);
     std::vector<float> cam(static_cast<size_t>(bt) * g_seq, 0.f);
     int64_t ntok = 0;
+    std::vector<std::vector<int32_t>> input_ids;
+    if (inspect) input_ids.reserve(take);
+    e.active_queries.clear();
+    if (e.host_sm && !e.attention_probe && !e.device_attention)
+      e.active_queries.resize(bt, 0);
     for (int64_t b = 0; b < take; ++b) {
-      const auto en = prefix_text.empty()
-          ? tok.encode(texts[base + b], static_cast<int>(g_seq))
-          : tok.encode(prefix_text + texts[base + b],
-                      static_cast<int>(g_seq));
+      auto en = encode_input(base + b);
       // `base + b` is the caller's own index. Tiers are an implementation
       // detail of how this runtime batches, and naming a tier-local row
       // would send someone looking at the wrong text.
       check_truncation(en.truncated, en.n_tokens_full,
                        static_cast<size_t>(base + b), g_seq);
       ntok += en.n_tokens;
+      if (!e.active_queries.empty())
+        e.active_queries[b] = en.n_tokens;
       for (int64_t s = 0; s < g_seq; ++s) {
         const int32_t id = en.input_ids[s];
         const float m = static_cast<float>(en.attention_mask[s]);
@@ -4561,18 +4910,52 @@ struct EmbedService {
         for (int64_t c = 0; c < g_hidden; ++c)
           dst[c] = wv[c] + pv[c] + w_typ[c];
       }
+      if (inspect) {
+        en.input_ids.resize(en.n_tokens);
+        input_ids.push_back(std::move(en.input_ids));
+      }
     }
+    if (std::all_of(e.active_queries.begin(), e.active_queries.end(),
+                    [](int64_t active) { return active == g_seq; }))
+      e.active_queries.clear();
     e.add_mask = cmask;
+    if (host_timing) host_timing->prepare_s += now_s() - prepare_start;
     auto h = e.run(buf);
+    if (inspect) {
+      for (int64_t b = 0; b < take; ++b)
+        inspect(base + b, {h.data() + b * row_floats, input_ids[b].size() * g_hidden},
+                input_ids[b]);
+    }
+    const double pooling_start = host_timing ? now_s() : 0.0;
     pool_rows(h.data(), cam.data(), take, out.data() + base * g_hidden);
+    if (host_timing) host_timing->pooling_s += now_s() - pooling_start;
     if (tokens) *tokens += ntok;
   }
 
   std::vector<float> embed(const std::vector<std::string> &texts,
                            const std::string &prefix_text,
-                           int64_t *tokens = nullptr) {
-    std::vector<float> out(texts.size() * g_hidden, 0.f);
-    const auto jobs = plan(static_cast<int64_t>(texts.size()));
+                           int64_t *tokens = nullptr,
+                           const InspectRows &inspect = {}) {
+    return embed_encoded(texts.size(), [&](int64_t index) {
+      // Task prompts precede the raw text, before tokenization.
+      return prefix_text.empty()
+          ? tok.encode(texts[index], static_cast<int>(g_seq))
+          : tok.encode(prefix_text + texts[index], static_cast<int>(g_seq));
+    }, tokens, inspect);
+  }
+
+  std::vector<float> embed_token_ids(const std::vector<std::vector<int32_t>> &inputs,
+                                     int64_t *tokens, const InspectRows &inspect = {}) {
+    return embed_encoded(inputs.size(), [&](int64_t index) {
+      return tok.encode_token_ids(inputs[index], index, g_seq);
+    }, tokens, inspect);
+  }
+
+ private:
+  std::vector<float> embed_encoded(size_t count, const EncodeInput &encode_input,
+                                   int64_t *tokens, const InspectRows &inspect) {
+    std::vector<float> out(count * g_hidden, 0.f);
+    const auto jobs = plan(static_cast<int64_t>(count));
     std::atomic<int64_t> tok_total{0};
     if (all.size() > 1 && jobs.size() > 1) {
       std::atomic<size_t> next{0};
@@ -4591,8 +4974,7 @@ struct EmbedService {
           if (stop.load(std::memory_order_relaxed)) return;
           try {
             int64_t nt = 0;
-            chunk(*e, texts, jobs[j].first, jobs[j].second, prefix_text,
-                  out, &nt);
+            chunk(*e, encode_input, jobs[j].first, jobs[j].second, out, &nt, inspect);
             tok_total += nt;
           } catch (...) {
             // First one wins. Which job reports first is a thread race, so
@@ -4616,7 +4998,7 @@ struct EmbedService {
     } else {
       for (const auto &j : jobs) {
         int64_t nt = 0;
-        chunk(*lead, texts, j.first, j.second, prefix_text, out, &nt);
+        chunk(*lead, encode_input, j.first, j.second, out, &nt, inspect);
         tok_total += nt;
       }
     }
@@ -4692,15 +5074,61 @@ class Embedder {
   // allowed to be guessed.
   std::vector<float> embed(const std::vector<std::string> &texts,
                            const std::string &prompt_name = std::string(),
-                           int64_t *tokens = nullptr) {
+                           int64_t *tokens = nullptr,
+                           const EmbedService::InspectRows &inspect = {}) {
     const std::string prefix = resolve_prompt(prompt_name);
     std::lock_guard<std::mutex> lk(call_mu_);
-    return svc_.embed(texts, prefix, tokens);
+    return svc_.embed(texts, prefix, tokens, inspect);
   }
 
+  std::vector<float> embed_token_ids(const std::vector<std::vector<int32_t>> &inputs,
+                                     int64_t *tokens, const EmbedService::InspectRows &inspect = {}) {
+    std::lock_guard<std::mutex> lk(call_mu_);
+    return svc_.embed_token_ids(inputs, tokens, inspect);
+  }
+
+  bool fits_texts(const std::vector<std::string> &texts, const std::string &prompt_name) const {
+    const auto prefix = resolve_prompt(prompt_name);
+    return std::all_of(texts.begin(), texts.end(), [&](const std::string &text) {
+      return !svc_.tok.encode(prefix + text, static_cast<int>(g_seq)).truncated;
+    });
+  }
+
+  void set_request_timing(bool enabled) {
+    if (enabled && stack_.n_lanes != 1)
+      throw std::invalid_argument("NPUE request timing requires one encoder lane");
+    svc_.host_timing = enabled ? &host_timing_ : nullptr;
+    if (enabled) {
+      host_timing_ = {};
+      stack_.lead->reset_timers();
+    }
+  }
+
+  const Encoder &last_request_timing() const { return *stack_.lead; }
+  const EmbedService::HostTiming &last_host_timing() const { return host_timing_; }
+
+  const npue::File &packed_model() const { return model_; }
+  std::array<int32_t, 4> unigram_special_ids() const {
+    const auto *tok = svc_.tok.xlmr.get();
+    if (!tok) throw std::runtime_error("expected an XLM-R tokenizer");
+    return {tok->bos_id, tok->eos_id, tok->pad_id, tok->unk_id};
+  }
   int64_t hidden() const { return g_hidden; }
   int64_t seq() const { return g_seq; }
   int64_t batch() const { return stack_.batch; }
+  void enable_nomic_dynamic_rope() {
+    stack_.lead->nomic_dynamic_rope = true;
+  }
+  void set_attention_probe(decltype(Encoder::attention_probe) callback) {
+    if (stack_.n_lanes != 1)
+      throw std::invalid_argument("BERT NPU attention requires one lane");
+    stack_.lead->attention_probe = std::move(callback);
+  }
+  void set_device_attention(decltype(Encoder::device_attention) callback) {
+    if (stack_.n_lanes != 1 || !stack_.lead->rotary_slot)
+      throw std::invalid_argument("BERT device attention requires a compatible one-lane encoder");
+    stack_.lead->device_attention = std::move(callback);
+  }
   int lanes() const { return stack_.n_lanes; }
   size_t vocab_size() const { return svc_.tok.vocab_size(); }
   std::vector<std::string> prompt_names() const { return prompt_names_sorted(); }
@@ -4760,6 +5188,7 @@ class Embedder {
   npu::Device dev_;
   Stack stack_;
   EmbedService svc_;
+  EmbedService::HostTiming host_timing_;
   std::mutex call_mu_;
 };
 

@@ -17,8 +17,8 @@ def test_boundary_capture_is_opt_in_and_preserves_program(tmp_path):
     assert '\n'.join(x for x in new.splitlines() if x not in additions)+'\n'==base
     for t in range(3):
         suffix='' if not t else f'_t{t}'
-        assert f'dump state0 {tmp_path}/y_state0{suffix}.bin' in new
-        assert f'dump hn {tmp_path}/y_norm{suffix}.bin 10240' in new
+        assert f'dump state0 {tmp_path.as_posix()}/y_state0{suffix}.bin' in new
+        assert f'dump hn {tmp_path.as_posix()}/y_norm{suffix}.bin 10240' in new
     assert 'dump state3 ' not in new  # full-attention KV is not recurrent DeltaNet state
     assert new.index('dump hn ')>new.index('run ln ')
     assert new.index('dump hn ')<new.index('run lm ')

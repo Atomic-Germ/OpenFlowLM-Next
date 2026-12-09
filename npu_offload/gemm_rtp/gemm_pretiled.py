@@ -68,7 +68,8 @@ from aie.iron import (
     str_to_dtype,
 )
 from aie.iron.controlflow import range_
-from aie.iron.device import NPU2, from_name
+from aie.iron.dataflow.objectfifo import ObjectFifoLink
+from aie.iron.device import NPU2, Tile, from_name
 from aie.helpers.taplib import TensorAccessPattern, TensorTiler2D
 from aie.utils.trace import TraceConfig
 
@@ -101,8 +102,10 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
                   emulate_bf16_mmul_with_bfp16, trace_config, trace_row, trace_col,
                   trace_egress_col=0, pretiled=True, tile_order="k,n", inner_st=True,
                   b_reuse=False, rtp=False, epilogue=None, c_bf16=False,
-                  b_l1_depth=2, fifo_depth=2, poison=False,
-                  tb_max_n_rows=4, tg_depth=1):
+                  b_l1_depth=2, fifo_depth=2, poison=False, bert_gate=None, gate_pairs=False,
+                  tb_max_n_rows=4, tg_depth=1, attention_sequence=0, replay_b_panels=False, tile_ffn_activations=False,
+                  compact_fc1_input=False, qkv_native_weights=False, qkv_packed_qk=False,
+                  fc1_native_operands=False, fc1_pack_output=False, fc2_native_operands=False):
     n_aie_rows = 4
     n_aie_cores = n_aie_rows * n_aie_cols
 
@@ -114,7 +117,34 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
     # the ACCUMULATOR type and must stay fp32 -- CLAUDE.md trap 2 forbids
     # output_dtype=bf16 on the matmul kernel because that re-rounds at every K
     # step (7.4e-3 against 1.21e-07). Only the TRANSPORT type changes here.
+    fc1_bias_gelu = epilogue in ("whisper_fc1_bias_gelu", "whisper_fc1_bias_gelu_poly")
+    qkv_bias_pack = epilogue == "whisper_qkv_bias_pack"
+    bias_epilogue = fc1_bias_gelu or qkv_bias_pack
+    if qkv_native_weights:
+        assert qkv_bias_pack and replay_b_panels
+    if qkv_packed_qk:
+        assert qkv_native_weights
+    if fc1_native_operands:
+        assert compact_fc1_input and fc1_bias_gelu
+    if fc1_pack_output:
+        assert fc1_native_operands
+    if fc2_native_operands:
+        assert tile_ffn_activations and replay_b_panels and not c_bf16 and (M, K, N) == (1536, 5120, 1280)
+    if compact_fc1_input:
+        assert fc1_bias_gelu and rtp and replay_b_panels and tile_ffn_activations
+    if fc1_bias_gelu:
+        assert c_bf16 and dtype_out == np.float32 and m in (64, 96) and (k, n) == (64, 32)
+    if qkv_bias_pack:
+        assert c_bf16 and dtype_out == np.float32 and emulate_bf16_mmul_with_bfp16
+        assert (M, K, N, m, k, n, n_aie_cols) == (1536, 1344, 3840, 96, 64, 32, 8)
     dtype_c = str_to_dtype("bf16") if c_bf16 else dtype_out
+    if bert_gate is not None and (bert_gate not in ("gelu", "silu") or not c_bf16 or
+                                  not rtp or dtype_in_str != "bf16" or dtype_out_str != "f32" or
+                                  (m, k, n, n_aie_cols) != (64, 64, 48, 8)):
+        raise ValueError("the BERT gate requires the 8-column BF16 RTP GEMM with tiles 64x64x48")
+    if gate_pairs and (bert_gate is None or N % (2 * n * n_aie_cols)):
+        raise ValueError("paired BERT gate streams require two output tiles per column group")
+    C_N = N // 2 if gate_pairs else N
     if c_bf16:
         # NPUE-M13 (tasks/0080): the int8 datapath narrows from int32. Same
         # transport saving, different reason -- under bf16 the GEMM is
@@ -125,7 +155,7 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
         # core it does not run into trap 3b's 2-in / 2-out wall.
         assert dtype_out in (np.float32, np.int32),             "c_bf16 narrows FROM the accumulator; fp32 or int32 only"
         assert rtp, "c_bf16 is only wired into the rtp worker (tasks/0045)"
-        assert epilogue is None,             "c_bf16 and epilogue='gelu' both own the post-K step; pick one"
+        assert epilogue is None or bias_epilogue
 
     # T26 rounding-mode ablation (tasks/0099, research/OPEN-THREADS.md T26).
     # `poison` is a DIFFERENT thing from `c_bf16`: it adds a THROWAWAY
@@ -164,19 +194,33 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
     # L1 bytes, and a deeper prefetch buys distance at the cost of tile size.
     # Parameterised in tasks/0083 to measure which of those two the datapath
     # actually wants.
-    n_tiles_per_core = (M // m) * (N // n) // n_aie_cores
+    n_tiles_per_core = (M // m) * (C_N // n) // n_aie_cores
     n_shim_mem_A = n_aie_rows if n_aie_cols > n_aie_rows else n_aie_cols
     n_A_tiles_per_shim = n_aie_rows // n_aie_cols if n_aie_cols < 4 else 1
 
-    A_ty = np.ndarray[(M * K,), np.dtype[dtype_in]]
-    B_ty = np.ndarray[(K * N,), np.dtype[dtype_in]]
-    C_ty = np.ndarray[(M * N,), np.dtype[dtype_c]]
-    A_l2_ty = np.ndarray[(m * k * n_A_tiles_per_shim,), np.dtype[dtype_in]]
-    B_l2_ty = np.ndarray[(k * n,), np.dtype[dtype_in]]
-    C_l2_ty = np.ndarray[(m * n * n_aie_rows,), np.dtype[dtype_c]]
-    A_l1_ty = np.ndarray[(m, k), np.dtype[dtype_in]]
-    B_l1_ty = np.ndarray[(k, n), np.dtype[dtype_in]]
-    C_l1_ty = np.ndarray[(m, n), np.dtype[dtype_c]]
+    # The final bias tile in B has no corresponding activation in compact A.
+    activation_k = K - k if qkv_bias_pack or compact_fc1_input else K
+    # Native BFP16 stores an exponent byte and eight mantissas per group.
+    native_activations = fc1_native_operands or fc2_native_operands
+    native_weights = qkv_native_weights or native_activations
+    b_width = n * 9 // 8 if native_weights else n
+    b_elements = K * (N // n) * b_width
+    b_dtype = np.uint8 if native_weights else dtype_in
+    a_words = m * k * 9 // 32 if native_activations else m * k
+    a_elements = M * activation_k * 9 // 32 if native_activations else M * activation_k
+    a_dtype = np.uint32 if native_activations else dtype_in
+    A_ty = np.ndarray[(a_elements,), np.dtype[a_dtype]]
+    B_ty = np.ndarray[(b_elements,), np.dtype[b_dtype]]
+    c_words = m * n * 9 // 32 if fc1_pack_output else m * n
+    c_transport = np.uint32 if fc1_pack_output else dtype_c
+    C_ty = np.ndarray[(M * N * 9 // 32 if fc1_pack_output else M * C_N,), np.dtype[c_transport]]
+    A_l2_ty = np.ndarray[(a_words * n_A_tiles_per_shim,), np.dtype[a_dtype]]
+    B_l2_ty = np.ndarray[(k * b_width,), np.dtype[b_dtype]]
+    C_l2_ty = np.ndarray[(c_words * n_aie_rows,), np.dtype[c_transport]]
+    A_l1_ty = (np.ndarray[(a_words,), np.dtype[a_dtype]] if native_activations
+               else np.ndarray[(m, k), np.dtype[dtype_in]])
+    B_l1_ty = np.ndarray[(k, b_width), np.dtype[b_dtype]]
+    C_l1_ty = np.ndarray[(c_words,) if fc1_pack_output else (m, n), np.dtype[c_transport]]
     # The core-local accumulator the matmul writes into when c_bf16 -- fp32 on
     # the bf16 datapath, int32 on the int8 one, both 4 bytes.
     # SINGLE buffered on purpose: it is filled and drained inside one
@@ -184,6 +228,17 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
     # 2*m*n*2 -- exactly cancelling. 53,248 B at (64,64,48) either way, and
     # 38,912 B for the int8 operands -- unchanged by narrowing in both cases.
     C_acc_ty = np.ndarray[(m * n,), np.dtype[dtype_out]]
+    if native_weights:
+        from pathlib import Path
+        from aie.iron.kernel import ExternalFunction
+        from aie.iron.kernels._common import _include_dirs
+
+        symbol = "whisper_fc1_prepacked_ab" if native_activations else "whisper_qkv_prepacked_b"
+        source = Path(__file__).resolve().parents[2] / "open_kernels/designs/whisper_gemm" / (symbol + ".cc")
+        matmul_kernel = ExternalFunction(
+            symbol, source_file=str(source),
+            arg_types=[A_l1_ty, B_l1_ty, C_acc_ty], include_dirs=_include_dirs(),
+        )
 
     A_l3l2_fifos = [None] * n_shim_mem_A
     A_l2l1_fifos = [None] * n_aie_rows
@@ -192,23 +247,35 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
     C_l1l2_fifos = [[None] * n_aie_cols for _ in range(n_aie_rows)]
     C_l2l3_fifos = [None] * n_aie_cols
 
-    # A is untouched: activations are runtime data, not weights, so they are not
-    # pre-tiled. Its BD sizes are (K//k, k) and (m, K) -- 24 and 64 at ffn_down,
-    # nowhere near 1023. Only B ever hit the limit.
-    for i in range(n_shim_mem_A):
-        A_l3l2_fifos[i] = ObjectFifo(A_l2_ty, name=f"A_L3L2_{i}", depth=fifo_depth)
-        start_row = i * n_A_tiles_per_shim
-        stop_row = start_row + n_A_tiles_per_shim
-        of_offsets = [m * k * j for j in range(stop_row - start_row)]
-        dims = [[(m // r, r * k), (k // s, s), (r, k), (s, 1)]] * (stop_row - start_row)
-        tmp = A_l3l2_fifos[i].cons().split(
-            of_offsets,
-            obj_types=[A_l1_ty] * (stop_row - start_row),
-            names=[f"A_L2L1_{row}" for row in range(start_row, stop_row)],
-            dims_to_stream=dims,
-        )
-        for j in range(stop_row - start_row):
-            A_l2l1_fifos[j + start_row] = tmp[j]
+    # The native FC1 path caches half of the packed activation plane in
+    # four memory tiles. Each holds two 96-row groups and replays them
+    # across every output panel. The other streams consume A directly.
+    fc1_replay_rows = 2
+    if fc1_native_operands:
+        assert n_A_tiles_per_shim == 1 and M // m // n_aie_rows % fc1_replay_rows == 0
+        a_panel_ty = np.ndarray[(fc1_replay_rows * activation_k // k * a_words,), np.dtype[a_dtype]]
+        for row in range(n_aie_rows):
+            ingress = ObjectFifo(a_panel_ty, name=f"A_L3L2_{row}", depth=1)
+            replay = ObjectFifo(a_panel_ty, name=f"A_L2L1_{row}", depth=fifo_depth,
+                                consumer_obj_type=A_l1_ty, repeat_count=N // n // n_aie_cols)
+            ObjectFifoLink(ingress.cons(), replay.prod(), Tile(row, 1))
+            A_l3l2_fifos[row] = ingress
+            A_l2l1_fifos[row] = replay
+    else:
+        for i in range(n_shim_mem_A):
+            A_l3l2_fifos[i] = ObjectFifo(A_l2_ty, name=f"A_L3L2_{i}", depth=fifo_depth)
+            start_row = i * n_A_tiles_per_shim
+            stop_row = start_row + n_A_tiles_per_shim
+            of_offsets = [a_words * j for j in range(stop_row - start_row)]
+            dims = [[(m // r, r * k), (k // s, s), (r, k), (s, 1)]] * (stop_row - start_row)
+            tmp = A_l3l2_fifos[i].cons().split(
+                of_offsets,
+                obj_types=[A_l1_ty] * (stop_row - start_row),
+                names=[f"A_L2L1_{row}" for row in range(start_row, stop_row)],
+                dims_to_stream=None if native_activations else dims,
+            )
+            for j in range(stop_row - start_row):
+                A_l2l1_fifos[j + start_row] = tmp[j]
 
     # NPUE-M5 change 4: B REUSE ACROSS ROW BLOCKS.
     #
@@ -257,8 +324,8 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
     #
     # Capacity was never the blocker (tasks/0044 note 0007 s1.4): the column
     # slice is 108-144 KB at h=384 against ~400 KB free in a 512 KB mem tile.
-    # VERDICT (tasks/0046): "asym" DOES NOT BUILD, and neither can any other B
-    # reuse form at 8 columns. `repeat_count` is "unavailable for shim tiles",
+    # The legacy whole-slice "asym" attempt did not build at eight columns
+    # (tasks/0046). `repeat_count` is "unavailable for shim tiles",
     # so a single L3-fed fifo cannot replay; and the two-fifo route cannot carry
     # consumer_obj_type because forward()/split() do not expose it. Underneath
     # both: `tools/count_dma_channels.py` on the SHIPPING design shows every one
@@ -268,8 +335,20 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
     # budget, and freeing it needs CascadeFlow (C returned through one core
     # instead of four), not a fifo option.
     #
-    # Kept in the tree, guarded, because the primitive looks right and the next
-    # person will reach for it.
+    # The panel schedule keeps the existing compute and output channels.
+    # Each FC2 panel takes 320 KiB, so the memory tile holds one at a time.
+    if replay_b_panels:
+        assert rtp and pretiled and inner_st and not b_reuse
+        assert emulate_bf16_mmul_with_bfp16 and (M, m, k, n, n_aie_cols) == (1536, 96, 64, 32, 8)
+        if fc1_bias_gelu:
+            assert (K, N) == (1344, 5120)
+        elif not qkv_bias_pack:
+            assert epilogue is None and not c_bf16 and (K, N) == (5120, 1280)
+    assert not tile_ffn_activations or replay_b_panels
+    tile_fc1_output = tile_ffn_activations and fc1_bias_gelu
+    tile_fc2_input = tile_ffn_activations and not fc1_bias_gelu
+    panel_group_rows = 2 if fc1_bias_gelu else 1
+    b_panel_ty = np.ndarray[(K * b_width,), np.dtype[b_dtype]]
     asym = b_reuse == "asym"
     mega = b_reuse == "mega"
     B_l2_mega_ty = np.ndarray[(b_slice_tiles * k * n,), np.dtype[dtype_in]]
@@ -277,7 +356,18 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
                0 if asym else            # asym sizes its own fifo below
                b_slice_tiles if b_reuse is True else int(b_reuse or 0))
     for col in range(n_aie_cols):
-        if asym:
+        if replay_b_panels:
+            # The memory tile replays one shim fill for every row group in this A panel.
+            source = ObjectFifo(b_panel_ty, name=f"B_L3L2_{col}", depth=panel_group_rows)
+            replay = ObjectFifo(
+                b_panel_ty, name=f"B_L2L1_{col}", depth=b_l1_depth,
+                consumer_obj_type=B_l1_ty,
+                repeat_count=fc1_replay_rows if fc1_native_operands else n_row_blocks,
+            )
+            ObjectFifoLink(source.cons(), replay.prod(), Tile(col, 1))
+            B_l3l2_fifos[col] = source
+            B_l2l1_fifos[col] = replay
+        elif asym:
             # One fifo, no .forward(): the mem tile holds the whole slice and
             # each core acquires (k, n) tiles out of it. repeat_count replays
             # the staged bytes for every row block WITHOUT a new L3 fetch,
@@ -312,8 +402,8 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
         # default overflows. The cost it risks is the fetch/compute overlap
         # on B; tasks/0049 says the DMA idles in the compute's shadow on the
         # plain-bf16 path, and the traced per-iteration cycles decide.
-        if asym:
-            pass                      # asym has no second fifo to forward into
+        if asym or replay_b_panels:
+            pass  # The B consumer FIFO is already connected.
         elif pretiled and inner_st:
             B_l2l1_fifos[col] = B_l3l2_fifos[col].cons().forward(
                 obj_type=B_l1_ty, name=f"B_L2L1_{col}", repeat_count=rc,
@@ -325,9 +415,9 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
                 dims_to_stream=[(k // s, s * n), (n // t, t), (s, n), (t, 1)])
         C_l2l3_fifos[col] = ObjectFifo(
             C_l2_ty, name=f"C_L2L3_{col}", depth=fifo_depth,
-            dims_to_stream=[(m // r, r * n), (r, t), (n // t, r * t), (t, 1)])
+            dims_to_stream=None if fc1_pack_output else [(m // r, r * n), (r, t), (n // t, r * t), (t, 1)])
         tmp = C_l2l3_fifos[col].prod().join(
-            [m * n * i for i in range(n_aie_rows)],
+            [c_words * i for i in range(n_aie_rows)],
             obj_types=[C_l1_ty] * n_aie_rows,
             names=[f"C_L1L2_{col}_{row}" for row in range(n_aie_rows)],
             depths=[fifo_depth] * n_aie_rows,
@@ -346,7 +436,19 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
     # object the DMA drains, which is what halves the transport.
     narrow_kernel = None
     poison_narrow_kernel = None
-    if c_bf16 or poison:
+    if bert_gate:
+        from aie.iron.kernel import ExternalFunction
+        sys.path.insert(0, str(REPO / "open_kernels"))
+        from ironutil import include_dirs
+
+        narrow_kernel = ExternalFunction(
+            "bert_gated_gemm_epilogue",
+            source_file=str(REPO / "open_kernels" / "designs" / "bert_fused" / "gated_epilogue.cc"),
+            arg_types=[C_acc_ty, C_l1_ty, np.int32],
+            include_dirs=include_dirs(),
+            compile_flags=["-DBW_GATE=1"] if bert_gate == "silu" else [],
+        )
+    elif c_bf16 or poison:
         from aie.iron.kernel import ExternalFunction as _EF
         from aie.iron.kernels._common import _detect_arch as _da, _include_dirs as _id
         from aie.utils import config as _cfg2
@@ -369,7 +471,28 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
         # transport throughout, by construction) so C_l1_ty is fp32 here and
         # would be the wrong type for this kernel's real, compiled signature.
         _narrow_out_ty = np.ndarray[(m, n), np.dtype[str_to_dtype("bf16")]]
-        if c_bf16:
+        if qkv_bias_pack:
+            kernel_root = _P2(__file__).resolve().parents[2] / "open_kernels"
+            narrow_kernel = _EF(
+                "whisper_qkv_attention_pack" if qkv_packed_qk else "whisper_qkv_bias_pack",
+                source_file=str(kernel_root / "designs/whisper_gemm/whisper_qkv_bias_pack.cc"),
+                arg_types=[C_acc_ty, B_l1_ty, _narrow_out_ty, np.int32],
+                include_dirs=_inc2,
+                compile_flags=[f"-DWHISPER_QKV_TILE_ROWS={m}"] + (
+                    ["-DWHISPER_QKV_PACK_QK"] if qkv_packed_qk else []),
+            )
+        elif fc1_bias_gelu:
+            kernel_root = _P2(__file__).resolve().parents[2] / "open_kernels"
+            narrow_kernel = _EF(
+                "whisper_fc1_gelu_pack" if fc1_pack_output else "whisper_fc1_gelu_tile",
+                source_file=str(kernel_root / "designs/whisper_gemm/whisper_fc1_gelu.cc"),
+                arg_types=[C_acc_ty, B_l1_ty, C_l1_ty],
+                include_dirs=_inc2 + [str(kernel_root / "include")],
+                compile_flags=["-DVECMATH_COMPACT=1", f"-DWHISPER_FC1_TILE_ROWS={m}"] + (
+                    ["-DWHISPER_FC1_POLYNOMIAL"] if epilogue == "whisper_fc1_bias_gelu_poly" else []
+                ) + (["-DWHISPER_FC1_PACK_OUTPUT"] if fc1_pack_output else []),
+            )
+        elif c_bf16:
             assert m * n in _ok, (
                 f"no narrow entry point for tile m*n={m*n}; "
                 f"narrow_{_acc_tag}_bf16.cc has {'/'.join(str(v) for v in _ok)}")
@@ -438,7 +561,8 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
     # RTP writes over ONE context. The barrier orders the RTP write before the
     # core reads it, exactly as in programming_examples/ml/scale_shift.
     if rtp:
-        rtp_bufs = [[Buffer(np.ndarray[(2,), np.dtype[np.int32]],
+        rtp_size = 3 if bert_gate else 2
+        rtp_bufs = [[Buffer(np.ndarray[(rtp_size,), np.dtype[np.int32]],
                             name=f"rtp_{r}_{c}",
                             # ZEROS, not the real bounds: the initial value
                             # is baked into the static image, and a
@@ -446,7 +570,7 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
                             # bytes that kept two shapes' xclbins from being
                             # identical. The runtime sequence writes the real
                             # bounds before the barrier releases the core.
-                            initial_value=np.zeros(2, dtype=np.int32),
+                            initial_value=np.zeros(rtp_size, dtype=np.int32),
                             use_write_rtp=True)
                      for c in range(n_aie_cols)] for r in range(n_aie_rows)]
         rtp_barriers = [[WorkerRuntimeBarrier()
@@ -460,31 +584,72 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
             acc_bufs = [[Buffer(C_acc_ty, name=f"cacc_{r}_{c}")
                          for c in range(n_aie_cols)] for r in range(n_aie_rows)]
 
-            def core_fn(in_a, in_b, out_c, acc, zero, matmul, narrow,
-                        my_rtp, barrier):
-                barrier.wait_for_value(1)
-                n_out_tiles = my_rtp[0]
-                n_k_blocks = my_rtp[1]
-                for _ in range_(n_out_tiles):
-                    elem_out = out_c.acquire(1)
-                    zero(acc)
-                    for _ in range_(n_k_blocks):
-                        elem_in_a = in_a.acquire(1)
-                        elem_in_b = in_b.acquire(1)
-                        matmul(elem_in_a, elem_in_b, acc)
-                        in_a.release(1)
-                        in_b.release(1)
+            def narrow_tile(in_a, in_b, out_c, acc, zero, matmul, narrow, n_k_blocks, rows_left):
+                elem_out = out_c.acquire(1)
+                zero(acc)
+                for _ in range_(n_k_blocks - 1 if bias_epilogue else n_k_blocks):
+                    elem_in_a = in_a.acquire(1)
+                    elem_in_b = in_b.acquire(1)
+                    matmul(elem_in_a, elem_in_b, acc)
+                    in_a.release(1)
+                    in_b.release(1)
+                if bias_epilogue:
+                    if fc1_bias_gelu and not compact_fc1_input:
+                        in_a.acquire(1)
+                    bias_tile = in_b.acquire(1)
+                    if qkv_bias_pack:
+                        narrow(acc, bias_tile, elem_out, rows_left)
+                    else:
+                        narrow(acc, bias_tile, elem_out)
+                        if not compact_fc1_input:
+                            in_a.release(1)
+                    in_b.release(1)
+                else:
                     narrow(acc, elem_out)
+                out_c.release(1)
+
+            def core_fn(in_a, in_b, out_c, acc, zero, matmul, narrow, my_rtp, barrier, tile_row):
+                barrier.wait_for_value(1)
+                n_k_blocks = my_rtp[1]
+                if qkv_bias_pack and replay_b_panels:
+                    # Panel replay visits time groups before advancing B to the next head.
+                    for _ in range_(N // n // n_aie_cols):
+                        for row_group in range_(n_row_blocks):
+                            rows_left = 1500 - (row_group * n_aie_rows + tile_row) * m
+                            narrow_tile(in_a, in_b, out_c, acc, zero, matmul, narrow, n_k_blocks, rows_left)
+                elif qkv_bias_pack:
+                    for row_group in range_(n_row_blocks):
+                        rows_left = 1500 - (row_group * n_aie_rows + tile_row) * m
+                        for _ in range_(N // n // n_aie_cols):
+                            narrow_tile(in_a, in_b, out_c, acc, zero, matmul, narrow, n_k_blocks, rows_left)
+                else:
+                    for _ in range_(my_rtp[0]):
+                        narrow_tile(in_a, in_b, out_c, acc, zero, matmul, narrow, n_k_blocks, m)
+                barrier.release_with_value(1)
+
+            def core_fn_gate(in_a, in_b, out_c, acc, zero, matmul, epilogue, my_rtp, barrier):
+                barrier.wait_for_value(1)
+                for _ in range_(my_rtp[0]):
+                    elem_out = out_c.acquire(1)
+                    for part in range_(my_rtp[2]):
+                        zero(acc)
+                        for _ in range_(my_rtp[1]):
+                            elem_in_a = in_a.acquire(1)
+                            elem_in_b = in_b.acquire(1)
+                            matmul(elem_in_a, elem_in_b, acc)
+                            in_a.release(1)
+                            in_b.release(1)
+                        epilogue(acc, elem_out, part)
                     out_c.release(1)
                 barrier.release_with_value(1)
 
             def _mk(row, col):
                 return Worker(
-                    core_fn,
+                    core_fn_gate if bert_gate else core_fn,
                     [A_l2l1_fifos[row].cons(), B_l2l1_fifos[col].cons(),
                      C_l1l2_fifos[row][col].prod(), acc_bufs[row][col],
                      zero_kernel, matmul_kernel, narrow_kernel,
-                     rtp_bufs[row][col], rtp_barriers[row][col]],
+                     rtp_bufs[row][col], rtp_barriers[row][col], row],
                     # Same 0xD00 as the fp32 path: narrow_f32_bf16 keeps two
                     # accumulators live and spills nothing (17 instructions,
                     # 2-line ZOL -- see tasks/0045). If this ever hangs or
@@ -662,12 +827,24 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
     # exceeds the range`, which is what walled off hidden >= 1536 in
     # tasks/0027. With one row block per drain the repeat dimension carries no
     # stride, at the cost of twice as many drain tasks.
-    if m * n_aie_rows * N > 2**20:
+    if m * n_aie_rows * C_N > 2**20:
         tb_n_rows = 1
 
     A_tiles = TensorTiler2D.group_tiler(
-        (M, K), (m * n_A_tiles_per_shim, k), (1, K // k),
+        (M, activation_k), (m * n_A_tiles_per_shim, k), (1, activation_k // k),
         pattern_repeat=N // n // n_aie_cols, prune_step=False)
+    if attention_sequence:
+        if (m, k, K, N, n_aie_cols) != (64, 64, 768, 768, 8) or \
+                attention_sequence not in (2048, 4096, 8192) or M % attention_sequence or not bert_gate:
+            raise ValueError("head-major A requires a long BERT attention output projection")
+        # Each head supplies one logical K tile; retain the output-column repeat.
+        A_tiles = []
+        for row in range(0, M, m):
+            batch, token = divmod(row, attention_sequence)
+            offset = (batch * (K // k) * attention_sequence + token) * k
+            A_tiles.append(TensorAccessPattern(
+                (M, K), offset, [N // n // n_aie_cols, K // k, m, k],
+                [0, attention_sequence * k, k, 1]))
 
     # NPUE-M5 change 1: B's access pattern.
     #
@@ -679,7 +856,7 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
     #
     # The two innermost dims are one contiguous k*n run written as (k, n); that
     # factoring is what keeps k*n = 3072 from ever appearing as a single size.
-    TE = k * n
+    TE = k * b_width
     KB, NB = K // k, N // n
     NBC = NB // n_aie_cols
     if pretiled:
@@ -694,9 +871,9 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
             kb_stride, nb_stride = TE, KB * TE
         B_taps = [
             TensorAccessPattern(
-                (K * N,), col * nb_stride,
-                [NBC, KB, k, n],
-                [n_aie_cols * nb_stride, kb_stride, n, 1],
+                (b_elements,), col * nb_stride,
+                [NBC, KB, k, b_width],
+                [n_aie_cols * nb_stride, kb_stride, b_width, 1],
             )
             for col in range(n_aie_cols)
         ]
@@ -706,10 +883,24 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
             tile_group_steps=(1, n_aie_cols), tile_group_col_major=True,
             prune_step=False)
 
-    C_tiles = TensorTiler2D.step_tiler(
-        (M, N), (m * n_aie_rows, n),
-        tile_group_repeats=(tb_n_rows, N // n // n_aie_cols),
-        tile_group_steps=(1, n_aie_cols), prune_step=False)
+    if qkv_bias_pack:
+        # Each pair of 32-channel core columns writes one 64-channel head.
+        head_width = 64
+        rows_per_tile = m * n_aie_rows
+        C_tiles = [
+            TensorAccessPattern(
+                (M * N,), (col // 2 * M + row_base * rows_per_tile) * head_width + col % 2 * n,
+                [min(tb_n_rows, n_row_blocks - row_base), NBC, rows_per_tile, n],
+                [rows_per_tile * head_width, M * head_width * (n_aie_cols // 2), head_width, 1],
+            )
+            for row_base in range(0, n_row_blocks, tb_n_rows)
+            for col in range(n_aie_cols)
+        ]
+    else:
+        C_tiles = TensorTiler2D.step_tiler(
+            (M, C_N), (m * n_aie_rows, n),
+            tile_group_repeats=(tb_n_rows, C_N // n // n_aie_cols),
+            tile_group_steps=(1, n_aie_cols), prune_step=False)
     c_index = 0
 
     A_prods = [f.prod() for f in A_l3l2_fifos]
@@ -727,9 +918,78 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
                 for c in range(n_aie_cols):
                     rtp_bufs[r][c][0] = n_tiles_per_core
                     rtp_bufs[r][c][1] = K // k
+                    if bert_gate:
+                        rtp_bufs[r][c][2] = 2 if gate_pairs else 1
             for r in range(n_aie_rows):
                 for c in range(n_aie_cols):
                     rtp_barriers[r][c].set(1)
+
+        if replay_b_panels:
+            # Native FC1 keeps an A panel live across all output panels;
+            # the other streams keep a B panel live across every row group.
+            # Queue the next task group to overlap DMA and computation.
+            rows_per_group = m * n_aie_rows
+            row_bases = range(0, n_row_blocks, panel_group_rows)
+            schedule = ((row, panel) for row in row_bases for panel in range(NBC)) if fc1_native_operands else (
+                (row, panel) for panel in range(NBC) for row in row_bases)
+            pending = None
+            for row_base, panel in schedule:
+                tg = TaskGroup()
+                groups = min(panel_group_rows, n_row_blocks - row_base)
+                for col in range(n_aie_cols):
+                    panel_col = panel * n_aie_cols + col
+                    if fc1_native_operands or row_base == 0:
+                        weights = TensorAccessPattern(
+                            (b_elements,), panel_col * nb_stride,
+                            [KB, k, b_width], [kb_stride, b_width, 1],
+                        )
+                        B_prod_hs[col].fill(B, tap=weights, group=tg)
+                    c_offset = row_base * rows_per_group * N
+                    if qkv_bias_pack:
+                        c_offset = (panel_col // 2 * M + row_base * rows_per_group) * 64 + panel_col % 2 * n
+                        c_sizes = [groups * rows_per_group, n]
+                        c_strides = [64, 1]
+                    elif fc1_pack_output:
+                        # Interleave two adjacent 32-channel panels at each 16-row pair.
+                        pair_words = 16 * n * 9 // 32
+                        c_offset = (c_offset + (panel_col // 2) * m * k) * 9 // 32 + panel_col % 2 * pair_words
+                        c_sizes = [groups * n_aie_rows, m // 16, pair_words]
+                        c_strides = [m * N * 9 // 32, 2 * pair_words, 1]
+                    elif tile_fc1_output:
+                        # Two adjacent N panels form the next stage's 64-channel tile.
+                        c_offset += (panel_col // 2) * m * k + (panel_col % 2) * n
+                        c_sizes = [groups * n_aie_rows, m, n]
+                        c_strides = [m * N, k, 1]
+                    else:
+                        c_offset += panel_col * n
+                        c_sizes = [groups * rows_per_group, n]
+                        c_strides = [N, 1]
+                    C_cons_hs[col].drain(
+                        C, offset=c_offset, sizes=c_sizes, strides=c_strides,
+                        wait=True, group=tg,
+                    )
+                    if col < n_shim_mem_A and (fc2_native_operands or (fc1_native_operands and panel == 0)):
+                        row_words = k * 9 // 32
+                        tile_words = activation_k // k * a_words
+                        A_prod_hs[col].fill(
+                            A, offset=(row_base * n_aie_rows + col) * tile_words,
+                            sizes=[groups, activation_k // k, m, row_words],
+                            strides=[n_aie_rows * tile_words, a_words, row_words, 1], group=tg,
+                        )
+                    elif col < n_shim_mem_A and not native_activations:
+                        a_k_stride, a_row_stride = (m * k, k) if tile_fc2_input else (k, activation_k)
+                        A_prod_hs[col].fill(
+                            A, offset=(row_base * n_aie_rows + col) * m * activation_k,
+                            sizes=[groups, activation_k // k, m, k],
+                            strides=[rows_per_group * activation_k, a_k_stride, a_row_stride, 1],
+                            group=tg,
+                        )
+                if pending is not None:
+                    pending.finish()
+                pending = tg
+            if pending is not None:
+                pending.finish()
+            return
 
         tg = TaskGroup()
         if b_reuse:
@@ -859,8 +1119,20 @@ def pretiled_array(
     b_l1_depth: CompileTime[int] = 2,
     fifo_depth: CompileTime[int] = 2,
     poison: CompileTime[bool] = False,
+    bert_gate: CompileTime[str | None] = None,
+    gate_pairs: CompileTime[bool] = False,
+    gate_source_hash: CompileTime[int] = 0,
     tb_max_n_rows: CompileTime[int] = 4,
     tg_depth: CompileTime[int] = 1,
+    attention_sequence: CompileTime[int] = 0,
+    replay_b_panels: CompileTime[bool] = False,
+    tile_ffn_activations: CompileTime[bool] = False,
+    compact_fc1_input: CompileTime[bool] = False,
+    qkv_native_weights: CompileTime[bool] = False,
+    qkv_packed_qk: CompileTime[bool] = False,
+    fc1_native_operands: CompileTime[bool] = False,
+    fc1_pack_output: CompileTime[bool] = False,
+    fc2_native_operands: CompileTime[bool] = False,
 ):
     return _build_design(iron.get_current_device(), M, K, N, m, k, n, n_aie_cols,
                          dtype_in_str, dtype_out_str,
@@ -869,8 +1141,13 @@ def pretiled_array(
                          pretiled, tile_order, inner_st, b_reuse, rtp=rtp,
                          epilogue=epilogue, c_bf16=c_bf16,
                          b_l1_depth=b_l1_depth, fifo_depth=fifo_depth,
-                         poison=poison, tb_max_n_rows=tb_max_n_rows,
-                         tg_depth=tg_depth)
+                         poison=poison, bert_gate=bert_gate, gate_pairs=gate_pairs,
+                         attention_sequence=attention_sequence, tb_max_n_rows=tb_max_n_rows,
+                         tg_depth=tg_depth, replay_b_panels=replay_b_panels,
+                         tile_ffn_activations=tile_ffn_activations,
+                         compact_fc1_input=compact_fc1_input, qkv_native_weights=qkv_native_weights,
+                         qkv_packed_qk=qkv_packed_qk, fc1_native_operands=fc1_native_operands,
+                         fc1_pack_output=fc1_pack_output, fc2_native_operands=fc2_native_operands)
 
 
 def run_one(M, K, N, m, k, n, cols, emulate, trace_size, pretiled=True,

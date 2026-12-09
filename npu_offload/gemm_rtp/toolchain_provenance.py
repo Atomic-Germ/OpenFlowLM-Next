@@ -78,3 +78,53 @@ def write_toolchain_json(out_dir: Path,
     (out_dir / "toolchain.json").write_text(json.dumps(info, indent=2),
                                             encoding="utf-8")
     return info
+
+
+def xclbin_identical_mod_uuid(a: bytes, b: bytes):
+    """Do these two xclbins carry the SAME static configuration?
+
+    0029's version was `size equal and <= 80 differing bytes`, the 80 fitted
+    to one observed pair (67 bytes: a 16-byte UUID at 0x1a0, its 32-char hex
+    rendering in the build metadata, a second partition UUID, and four
+    single-byte fragments).
+
+    THE BOUND WAS FITTED TO ONE SAMPLE AND IT IS TOO TIGHT (tasks/0152). A
+    legitimate bge-base export was refused at **81** bytes, and the diff
+    showed why: BOTH UUIDs get a 32-character hex rendering, not just the
+    first, so the metadata footprint alone runs to ~110 bytes and whether a
+    given pair lands under 80 depends on how many hex digits two random UUIDs
+    happen to share. Measured across eight legitimate pairs: 70-81 bytes in
+    11-13 runs, every run <= 32 bytes.
+
+    So the test is STRUCTURAL now rather than a count. What a real divergence
+    looks like is qualitatively different: the AIE_PARTITION section carries
+    the core ELFs and the whole DMA/lock topology, so two genuinely different
+    static configurations differ in contiguous kilobytes. Metadata differs in
+    short, isolated runs. The rule is therefore:
+
+      * identical size, and
+      * no differing run longer than 32 bytes (a UUID is 16, its hex
+        rendering 32), and
+      * at most 32 runs and 192 bytes in total -- generous against the
+        measured 13 runs / 81 bytes, and still three orders of magnitude
+        below any real configuration change.
+
+    The detail string reports the run structure, not just the total, so the
+    two failure modes are distinguishable in a log written months ago.
+    """
+    if len(a) != len(b):
+        return False, f"sizes differ: {len(a)} vs {len(b)}"
+    runs = []
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x == y:
+            continue
+        if runs and i == runs[-1][1] + 1:
+            runs[-1][1] = i
+        else:
+            runs.append([i, i])
+    total = sum(e - s + 1 for s, e in runs)
+    longest = max((e - s + 1 for s, e in runs), default=0)
+    detail = (f"{total} differing bytes in {len(runs)} runs, "
+              f"longest {longest} B")
+    ok = longest <= 32 and len(runs) <= 32 and total <= 192
+    return ok, detail
