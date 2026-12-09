@@ -71,7 +71,7 @@ encoder, 0.092 s in the decoder, and 28 decoder steps (`recommended/whisper/runt
 The tagged Phlegm smoke on the same Q4 weights, NPU bundle and clip reported
 0.516 s encoder and 0.104 s decoder. Combined encoder and decoder time was
 0.619 s before and 0.630 s on the port, a 1.7% increase in this single pair
-(`/tmp/phlegm-v0.1.1.IUUAoL/smoke-v0.1.3/whisper-cli.log`).
+in the saved Phlegm v0.1.3 CLI smoke.
 
 The tagged Phlegm frontend rejected the Inkling bridge's source hash. The ported
 native driver then wrote finite logits and emitted nine tokens from a 256-token input,
@@ -190,6 +190,30 @@ a quiet host. Raw app logs and CSVs are in `recommended/throughput-app/` and
 the two Bonsai `*-manual-retry/` directories.
 
 
+### Phlegm context sweeps
+
+Each cell lists prefill and decode in tok/s on Strix Halo. These are recorded
+Phlegm runs on the selected Open Kernels benchmark bundles. Some bundles differ
+from the ones used for the OFLM verification. The matching hashes are indicated
+in the replay table below.
+
+| Model | 512 | 1,024 | 2,048 | 4,096 |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3 0.6B | 666 / 54.3 | 639 / 44.8 | 521 / 33.0 | 434 / 21.4 |
+| Qwen3.5 2B | 606 / 16.0 | 590 / 15.5 | 584 / 14.7 | 578 / 13.2 |
+| Qwen3.5 4B | 303 / 11.4 | 324 / 11.1 | 334 / 10.9 | 337 / 10.6 |
+| Qwen3.5 9B | 152 / 5.7 | 156 / 5.6 | 163 / 5.4 | 130 / 5.1 |
+| Qwen3.6 MoE 35B-A3B | 223 / 13.5 | 277 / 13.1 | 313 / 12.5 | 332 / 11.4 |
+| Gemma 4 E2B | 340 / 26.4 | 333 / 26.0 | 317 / 25.6 | 302 / 24.8 |
+| Granite 4.2 3B | 993 / 23.7 | 718 / 22.9 | 581 / 21.6 | 478 / 19.3 |
+| GPT-OSS 20B | 309 / 13.4 | 409 / 13.2 | 461 / 12.8 | 462 / 12.0 |
+| Ternary Bonsai 2 27B | 193 / 6.7 | 209 / 6.6 | 216 / 6.5 | 217 / 6.3 |
+| Ternary Bonsai 2.5 27B | 185 / 6.5 | 156 / 6.2 | 140 / 5.8 | 199 / 5.5 |
+| Inkling 2 Mini | 351 / 11.4 | 439 / 11.1 | 481 / 10.8 | 489 / 10.6 |
+
+The Gemma 4 E4B development sweep ranged from 100 to 109 prefill and 7.7 to
+8.8 decode tok/s over 512 to 4,096 tokens. [Open Kernels model tracker](https://github.com/Cyronius/open-kernels/blob/main/RECOMMENDED_MODELS.md).
+
 ### Earlier benchmark replay
 
 The port-backed Phlegm bridge replayed saved token IDs using the recorded
@@ -212,10 +236,9 @@ the recorded runs and the replays. Rates are tokens per second.
 | Ternary Bonsai 2 | 1,024 / 128 | GGUF and bundle | 208.79 → 184.25 | 6.58 → 5.76 |
 | Ternary Bonsai 2.5 | 1,024 / 64 | GGUF only | 155.62 → 185.26 | 6.21 → 5.77 |
 
-For source reports, see `qwen35-npu/bench`, `qwen36moe/bench`, and the Gemma
-and Bonsai model directories under `/home/cyrus/models`, plus the tagged Phlegm
-reports under `/tmp/phlegm-v0.1.1.IUUAoL/smoke-expanded/`. The replay replies
-and measurements are under `recommended/historical/`.
+The source runs include the Phlegm development benchmarks on Open Kernels main
+and the tagged Phlegm smoke runs. The replay replies and measurements are under
+`recommended/historical/` in the verification workspace.
 
 ### Live replay with the original benchmark binary
 
