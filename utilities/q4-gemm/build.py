@@ -50,15 +50,23 @@ def resources(out: Path) -> dict:
 def build(a: argparse.Namespace) -> None:
     if a.n <= 0 or a.n % 256 or a.k <= 0 or a.k % 256 or a.tokens <= 0 or a.tokens % 256:
         raise ValueError('positive 256-aligned N, K and tokens required')
+    rotated = getattr(a, 'rotated', False)
+    if rotated and (a.tokens != 256 or a.batch != 4):
+        raise ValueError('rotated broadcast requires T=256 and batch four')
     if not a.out.is_relative_to(ROOT / 'Models'):
         raise ValueError('private build output must be under Models/')
     a.out.mkdir(parents=True, exist_ok=False)
+    design = 'rotated_broadcast.py' if rotated else 'gemm_q4_prefill.py'
     record = dict(complete=False, n=a.n, k=a.k, tokens=a.tokens,
                   dma_batch=a.batch, weight_low=a.low)
+    if rotated:
+        record['design'] = design
     try:
         generated = a.out / 'generated'
         generated.mkdir()
         sources = sorted(DESIGN.glob('*.py')) + sorted(DESIGN.glob('*.h'))
+        if rotated:
+            sources.append(DESIGN / 'rotated_matmul.cc')
         sources += [Path(__file__).resolve(), ROOT / 'open_kernels/build_design.py', ROOT / 'utilities/core_sizes.py']
         record['sources'] = {str(p): digest(p) for p in sources}
         for path in sources:
@@ -71,7 +79,7 @@ def build(a: argparse.Namespace) -> None:
         record['environment'] = {k: v for k, v in env.items() if k.startswith('GQP_') or
                                  k in ('PEANO_INSTALL_DIR', 'XILINX_XRT', 'PATH')}
         command = [sys.executable, str(ROOT / 'open_kernels/build_design.py'),
-                   str(generated / 'gemm_q4_prefill.py'), str(a.out)]
+                   str(generated / design), str(a.out)]
         record['command'] = command
         with (a.out / 'build.log').open('w') as stream:
             subprocess.run(command, env=env, stdout=stream, stderr=subprocess.STDOUT, check=True)
@@ -84,6 +92,10 @@ def build(a: argparse.Namespace) -> None:
             deps.update(Path(name).resolve() for name in names)
         if generated / 'gemm_q4_dequant.h' not in deps:
             raise ValueError('private dequantization header was not compiled')
+        if rotated:
+            copied = a.out / 'final.prj/rotated_matmul.cc'
+            if copied not in deps or digest(copied) != digest(generated / copied.name):
+                raise ValueError('private rotated matmul was not compiled')
         record['compiler_dependencies'] = {str(p): digest(p) for p in sorted(deps)}
         record['resources'] = resources(a.out)
         record['binaries'] = {str(a.out / name): digest(a.out / name)
@@ -107,5 +119,6 @@ if __name__ == '__main__':
     parser.add_argument('--tokens', type=int, default=256)
     parser.add_argument('--batch', type=int, choices=(1, 2, 4), default=1)
     parser.add_argument('--low', action='store_true')
+    parser.add_argument('--rotated', action='store_true', help='build the private two-slab candidate')
     parser.add_argument('--out', type=lambda v: Path(v).resolve(), required=True)
     build(parser.parse_args())

@@ -315,8 +315,15 @@ static inline aie::vector<bfloat16, 64> gqd_scale(const bfloat16 *__restrict p, 
 __attribute__((noinline)) inline void gqd_fused_ky(const uint8_t *__restrict band, unsigned ky,
                                                    bfloat16 *__restrict scratch) {
   aie::set_rounding(aie::rounding_mode::conv_even);
+#ifdef GQD_SINGLE_CHUNK
+  static_assert(GQD_CHUNK_BYTES == 5120);
+  constexpr unsigned chunks = 1;
+  AIE_LOOP_RANGE(1, 1)
+#else
+  constexpr unsigned chunks = 2;
   AIE_LOOP_RANGE(2, 2)
-  for (unsigned part = 0; part < 2; ++part) {          // the band's two stacked chunks
+#endif
+  for (unsigned part = 0; part < chunks; ++part) {
     const uint8_t *__restrict chunk = band + part * GQD_CHUNK_BYTES;
     AIE_LOOP_RANGE(2, 2)
     for (unsigned half = 0; half < 2; ++half) {        // the chunk's two 16-row nibble halves
@@ -386,6 +393,9 @@ __attribute__((noinline)) inline void gqd_fused_ky(const uint8_t *__restrict ban
 __attribute__((noinline)) inline void gqd_dequant_ky(
     const uint8_t *__restrict band, unsigned ky, uint8_t *__restrict nib_scr,
     bfloat16 *__restrict scratch) {
+#if defined(GQD_SINGLE_CHUNK) && defined(GQD_TWO_PASS)
+#error The two-pass ablation requires a two-chunk band.
+#endif
   event0();
   aie::set_rounding(aie::rounding_mode::conv_even);
 #ifdef GQD_TWO_PASS
