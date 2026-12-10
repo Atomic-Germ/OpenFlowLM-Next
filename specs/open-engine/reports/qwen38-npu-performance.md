@@ -305,3 +305,57 @@ args=(--build "$run" --audit-high "$run/audit-high/audit.json"
 "$py" "$tool/rotated_trial.py" validate "${args[@]}" &&
   "$py" "$tool/rotated_trial.py" time "${args[@]}"
 ```
+
+## Rotated broadcast: shared high-image acceptance
+
+**KEEP DRAFT.** All four non-target streams clear the frozen gate on the quieter
+independent repeat. The higher-load campaign fails the down-stream interval
+gate. The campaigns are not pooled; full-model acceptance is **NOT MEASURED**.
+
+The [compatibility driver](../../../utilities/q4-gemm/rotated_compat.py) audits
+the linked instructions and packaged CDO partition, qualifies the unchanged 11
+contexts, then dispatches the four actual production geometries through one
+shared high image per arm. Each campaign completes 24 untimed dispatches:
+all 12 candidate buffers are byte-exact to control, including cross-shape
+transitions, distinct-slab A/B/A and guarded output writeback. The independent
+FP64 oracle's worst relative Frobenius error is 0.001698 (limit 0.005).
+The 93 reference runtime files and unaffected low-weight stream hashes match.
+
+**Protocol and host.** 2026-12-10 UTC, same Ryzen AI 9 365 / Strix, firmware 1.1.2.64,
+XRT 2.26.0 library hashes and CPU affinity 0–19 in both campaigns. Per shape:
+one excluded process pair, then six balanced matched process pairs, each with
+one excluded dispatch and ten profiled-off measurements; the final buffers
+match in all processes. Both the paired median and the 95% paired bootstrap
+lower bound (100,000 resamples) must be at least −2%. The higher-load campaign
+starts processes at one-minute load 8.75–11.29 and system sensors 71–72 °C;
+the quieter repeat at 20:21 UTC starts at 1.56–2.55 and 59–65 °C. These are
+system sensors, not NPU temperature. No competing NPU owner is observed;
+load and temperature differences do not isolate the cause of the variance.
+
+| Campaign / non-target high stream (N × K) | Control → rotated (ms) | Median paired saving, ms / % | 95% interval | Wins/losses |
+|---|---:|---:|---:|---:|
+| Higher load: 5,120 × 6,144 | 11.129 → 10.236 | 0.869 / 7.82% | 7.45–8.29% | 6/0 |
+| Higher load: 5,120 × 17,408 | 28.722 → 27.299 | 1.355 / 4.70% | **−3.46% to 7.09%** | 5/1 |
+| Higher load: 14,336 × 5,120 | 25.310 → 23.771 | 1.489 / 5.89% | 5.27–7.24% | 6/0 |
+| Higher load: 16,384 × 5,120 | 28.027 → 26.367 | 1.889 / 6.71% | 3.26–10.17% | 6/0 |
+| Quieter: 5,120 × 6,144 | 7.025 → 6.496 | 0.542 / 7.71% | 6.62–8.69% | 6/0 |
+| Quieter: 5,120 × 17,408 | 19.626 → 18.085 | 1.542 / 7.85% | 7.80–7.93% | 6/0 |
+| Quieter: 14,336 × 5,120 | 16.345 → 15.075 | 1.270 / 7.77% | 7.65–8.77% | 6/0 |
+| Quieter: 16,384 × 5,120 | 18.656 → 17.218 | 1.429 / 7.66% | 6.79–7.84% | 6/0 |
+
+All pairs are retained, including the higher-load down stream's unfavorable
+25.452 → 27.440 ms pair. Neither run stages a full-model bundle or measures the
+64-layer CLI/HTTP, state or 256/1024/4096 gates. Production defaults, the
+candidate algorithm and the integrated reference are unchanged. Both focused
+GEMM suites pass 131 tests and settings regeneration matches the registry.
+
+**Reproduction.** The two frozen protocols, logs and artifact hashes are under
+the ignored `Models/qwen38-27b/q4-rotated-full-20261210` (`compat-v2` and
+`compat-quiet-repeat`). With an idle NPU and the retained build and fixtures:
+
+```bash
+source utilities/env.sh
+run=$(mktemp -d Models/qwen38-27b/q4-rotated-compat-XXXXXX)
+OPENBLAS_NUM_THREADS=1 ironvenv/bin/python utilities/q4-gemm/rotated_compat.py \
+  --build Models/qwen38-27b/q4-rotated-20261210/v4 --out "$run/compat"
+```
