@@ -152,7 +152,7 @@ ironvenv/bin/python "$run/summarize.py"
 
 ## Packed-Q4 FFN up/gate: architecture decision
 
-**Select the rotated broadcast with two 32-token slabs for an isolated hardware trial.** It halves the number of times the array converts each packed weight, without increasing shim-requested bytes, row-group count or shim tasks. A narrower tile alone does none of these. Only unchanged controls ran on hardware; candidate speed, output identity and repeated completion are **NOT MEASURED**.
+**Selected: rotated broadcast with two 32-token slabs.** It halves array-wide weight conversions without increasing shim-requested bytes, row-group count or shim tasks. The figures in this section are the selection evidence; see [isolated acceptance](#rotated-broadcast-isolated-acceptance) for the linked and hardware results.
 
 ### Which control, and how much of prefill it represents
 
@@ -219,7 +219,7 @@ K64 keeps the existing FP32 store/reload boundary and the activation packing. K3
 
 Hold all non-target work fixed. With `n` calls **per companion**, OFF medians `h,l` and prefill wall `P`, model the prefill saving as `η × n × (h+l) / P × isolated fractional reduction`. This does not credit improvements to context switches, host folds or other GEMMs. The isolated-time fractions are 38.00% / 36.25% at 256 / 4096. With **80% transfer to the critical path** (assumption), a 2% wall saving requires **6.58% / 6.90%** isolated; using the accepted uninstrumented median walls gives 6.65% / 6.82%. At 60% transfer the 4096-token requirement rises to 9.20%.
 
-**Screen at ≥7.0% lower combined high+low latency** (about 76.74 ms versus 82.51 ms here). Use fresh matched controls, not this absolute time as a portable specification. Require at least six balanced pairs, ≥5/6 combined wins, a paired 95% bootstrap lower bound above the 6.90% model minimum (resample pairs, not dispatches), and no companion regression. Before timing, compare complete outputs of all four products and the FP32 fold byte-for-byte, including the retained causal slots 7 and 135, inactive columns, and repeated buffer reuse; retain the independent numerical gates. Before execution, verify end-to-end credits through multicast, join, drain and next dispatch; for any later integration, preserve the shared high context or demonstrate a solution within the 11-context budget. Do not assume a twelfth context. **No full-model gain is measured for this candidate.**
+**Screen at ≥7.0% lower combined high+low latency** (about 76.74 ms versus 82.51 ms here). Use fresh matched controls, not this absolute time as a portable specification. Require eight balanced pairs per role, ≥7/8 combined wins, a paired 95% bootstrap lower bound above the 6.90% model minimum (resample pairs, not dispatches), and no companion regression. Before timing, compare complete outputs of all four products and the FP32 fold byte-for-byte, including the retained causal slots 7 and 135, inactive columns, and repeated buffer reuse; retain the independent numerical gates. Before execution, verify end-to-end credits through multicast, join, drain and next dispatch. Do not assume a twelfth context. **No full-model gain is measured for this candidate.**
 
 **Reproduction.** Local evidence is under `Models/qwen38-27b/q4-arch-5638ac81-20261205` (identities, per-process conditions/maps/outputs, snapshot windows, per-block logs, descriptor and bank sketches, compiler objects). Use only complete captures with return code, maps, first ID and after-owner check; the incomplete long capture is not data. From the repository root, use a fresh sibling directory, with `xrt_src` pointing to the XRT checkout matching `e9db9ab15f10173f8d2fc93ff92ab4c7eb09d2e6`:
 
@@ -238,4 +238,70 @@ OPENBLAS_NUM_THREADS=1 ironvenv/bin/python "$new/measure.py" xdp
 OPENBLAS_NUM_THREADS=1 ironvenv/bin/python "$new/measure.py" isolated
 for n in 256 4096; do ironvenv/bin/python "$new/measure.py" attribution "$n" "profile-$n" || break; done
 ironvenv/bin/python "$new/shim_sketch.py"    # compile-only, no device access
+```
+
+## Rotated broadcast: isolated acceptance
+
+**ADVANCE TO FULL-MODEL ACCEPTANCE**, after independent review of the isolated result. Both roles pass the linked resource, exact-output, repeated-dispatch and isolated latency gates. Implementation: `87420f0f`. The default design rebuilds to the same instructions and loaded payloads as the batch-four control in both roles. No model integration, default change or full-model timing is part of this trial.
+
+### Dataflow and hardware limits
+
+The [private design](../../../open_kernels/designs/gemm_q4_prefill/rotated_broadcast.py) uses 8 weight lanes × 4 token lanes. Each visit covers 256 output rows. The shim selects one native 5,120-byte chunk per K256 band per weight lane, striding over the other half of the packed pair. Each K64 activation packet carries two adjacent, already-tiled 32-token slabs; a four-way W fanout and eight-way X fanout each use the accepted circuit topology. Every core consumes 20 W chunks and 80 paired X packets per visit. It converts each panel once, executes two sequential native BF16/FP32 matmuls against the same scratch, and keeps independent FP32 C slots for the slabs within one paired buffer. Both outputs retain ascending K and the original store/reload at K64. The memory-tile join drains slab pairs from four producers; the shim writes eight disjoint token strips into the original `[N,T]` buffer. This shape has no partial compute tiles or partial DMA batch; real-prompt padding is still carried as part of physical T=256.
+
+| Per product dispatch, either weight role | Batch-four control | Rotated |
+|---|---:|---:|
+| Dequantized weight values across 32 cores | 1,426,063,360 | 713,031,680 |
+| Shim-requested W / X / Y bytes | 111,411,200 / 356,515,840 / 35,651,584 | same |
+| W / X bytes delivered at receiving cores | 891,289,600 / 1,426,063,360 | 445,644,800 / 2,852,126,720 |
+| Shim W fills / X fills / Y drains | 544 / 1,088 / 1,088 | 1,088 / 544 / 1,088 |
+| Programmed shim BDs / max simultaneously live per shim | 2,720 / 12 of 16 | 2,720 / 12 of 16 |
+
+These are descriptor and endpoint byte counts, not retired DRAM traffic. The final [audit](../../../utilities/q4-gemm/audit_rotated.py) reproduces the serialized shim instructions bytewise and checks the linked artifacts, addresses, circuits, BD rings, locks and worker order in both roles. Actual L1 payload plus the unchanged 4,096-byte stack is 53,256 B; the bank-aware high-water address is 61,440 B of 65,536. Banks 0–3 respectively contain the stack/C0/nibble reservation, C1/W0/RTP, X0/W1, and X1/BF16 scratch. The busiest memory tile has 92,160 B of payload, and the maximum allocated address end is 332,800 B of 524,288 across banks 0–5. The 32 linked cores have at most 4,800 B (high) and 5,296 B (low) of 16 KiB program text. Conservative sums of positive stack adjustments are 448 / 1,472 B; linked stack accesses stay inside their frames. The fused conversion has 0 / 48 static vector stack accesses for high/low (not dynamic spill counts); neither matmul holds both slabs' accumulators live. The linked slab adapter calls the same native routine twice with unchanged W and +4,096-byte X and C offsets. The low conversion retains FP32 subtraction of the rounded high component and BF16 round-to-nearest-even.
+
+**Progress and reset.** Each core has six endpoint BDs and six locks; a memory tile has at most 24 BDs (max 16/24 even and 12/24 odd IDs) and 12 locks. Packets occupy one ping/pong slot at every endpoint; the join has independent credits for each of its four producer segments. Free/ready credits start at 2/0 and all transfer operations consume or return one. For the earliest unfinished panel, earlier input slots are released in FIFO order; either its own packet can reach all destinations or some destination has earlier enabled work. W and X use separate ordered circuits, so waiting for X while holding W does not require the next W. If C blocks a visit, a posted drain can retire the oldest completed C segment without waiting for a later visit to produce output. The runtime posts independent fills and drains for four visits, then awaits all 32 drain tokens before reusing any shim BD; all inputs for those visits have been consumed. The 136 visits leave even W/X/C ring phases and balanced credits; the worker reads the next dispatch's band count after the runtime writes it and the first W slot arrives. This uses neither memtile activation replay nor reduced FIFO depth: there is no replay counter, no credit above two, and one C slot remains available for drain while its peer is computed.
+
+**Shared context.** The rotated stream is not compatible with the original high image's FIFO/RTP layout. The five high geometries instead compile to byte-identical loaded core/configuration payloads and the same kernel ABI, enabling one replacement shared high image with five geometry-specific instruction streams. The target low image uses its existing dedicated slot and other low images can remain unchanged. The accepted bundle and the allocation-only probe replacing those two images each open 11 contexts under the cooperative lock. Non-target rotated high streams are compile-only, not numerical or performance passes. A reviewed full-model experiment must use their matching streams and validate their outputs; substituting only the target's high stream into the original shared image is invalid.
+
+### Numerical and performance gates
+
+The unchanged integrated images with batch four qualified first. The untimed trial completed 36 dispatches across 12 processes with no candidate retry. It compares all 8,912,896 FP32 values per product against unchanged controls, including two captured placements (slots 7 and 135), all four products, inactive columns and the complete original `(WhXh + WhXl) + (WlXh + WlXl)` fold. The latter also matches the retained independent FP32-input/exact-weight gate. Random high/low relative Frobenius errors are 0.001730 / 1.002e-7; independent halfway-rounding/cancellation fixtures are 0.003149 / 0.000691, below the unchanged 0.005 limit. Both roles pass distinct-input A/B/A with one resident weight/input/output allocation, poisoned complete output and a 256-byte untouched guard.
+
+Open-engine specs: 3,086 passed, 47 skipped (not measured).
+
+**Host and protocol.** 2026-12-10 UTC, Ryzen AI 9 365, 91 GiB RAM, XDNA2 Strix 8×4 compute array, Linux 7.0.0-44-generic, firmware 1.1.2.64, amdxdna 2.26.0_20260817, MLIR-AIE 1.4.2 and Peano 21.0.0.2026080301+c9c5ecb7. Every process maps the three matching XRT 2.26.0 libraries under `/opt/xilinx/xrt/lib`, with the same hashes as the integrated reference. NPU default mode, balanced platform, CPU powersave, affinity 0–19. Per-process start load 1.37–1.52, system thermal sensors 49–58 °C (not NPU die temperature). The [trial driver](../../../utilities/q4-gemm/rotated_trial.py) freezes one excluded process pair per role, then eight fresh matched process pairs per role (four of each order). Each process excludes one warm-up dispatch and times ten with profiling off, the same buffers and fixture. All 396 dispatches complete; the last complete output in each process is exact. Times include host submit-to-completion but exclude allocation, sync and context switch. Intervals are descriptive 95% percentile bootstraps of the eight independent matched pair blocks (100,000 resamples).
+
+| Weight role | Control → rotated (ms) | Median paired saving, ms (95% interval) | Median paired saving, % (95% interval) | Wins/losses |
+|---|---:|---:|---:|---:|
+| High | 39.947 → 36.809 | 3.161 (3.064–3.248) | 7.92% (7.67–8.16%) | 8/0 |
+| Low | 42.712 → 37.510 | 5.246 (5.071–5.433) | 12.27% (11.88–12.74%) | 8/0 |
+| Combined | 82.624 → 74.261 | 8.456 (8.199–8.607) | **10.22% (9.93–10.40%)** | **8/0** |
+
+Arm medians need not subtract to the median paired difference. Production invokes each companion 128 times per 256-token block, so combine the high and low process medians within each paired block before computing its saving. The 4096-token attribution implies a 36.25% isolated-time share using the historical OFF latencies and equal role counts; at 80% assumed critical-path transfer, `2% / (0.3625 × 0.8) = 6.90%`. That is a model assumption, not a threshold change or a measured wall benefit. The isolated result clears both the frozen 7.0% point gate and the lower-bound gate; full-model prefill remains **NOT MEASURED**.
+
+### Reproduction
+
+Raw evidence is ignored under `Models/qwen38-27b/q4-rotated-20261210/v4` (both build and audit receipts, compile-only high compatibility, 11-slot probe, validation and frozen timing). The target high/low XCLBIN SHA-256 values are `1f6d9e96852678ca203a7631dc48eacf68fb8b9f9c7bf5fae67a12b24c5b3e68` and `e679c4820c37d8e26b2bca9de2958410bbf402cd2fec3b75b94fc5e54af1fc1a`; both instruction buffers hash to `91a9e12d48d772af2dbba03b25d66bf2c999ab2eaedc3de66876b40c881444f4`. Use fresh directories, the pinned retained control and fixture files, and the same runtime. From the tree:
+
+```bash
+source utilities/env.sh
+export OPENBLAS_NUM_THREADS=1
+base=Models/qwen38-27b/integrated-baseline-5638ac81
+run=$(mktemp -d Models/qwen38-27b/q4-rotated-XXXXXX)
+tool=utilities/q4-gemm
+py=ironvenv/bin/python
+ref=$base/optimized-kernels/gemm_n34816_k5120/final.prj/input_with_addresses.mlir
+for role in high low; do
+  extra=(); [[ $role == high ]] || extra=(--low)
+  "$py" "$tool/build.py" --rotated "${extra[@]}" --n 34816 --k 5120 --batch 4 --out "$run/$role" || break
+  "$py" "$tool/audit_rotated.py" --build "$run/$role" --reference "$ref" --out "$run/audit-$role" || break
+done
+```
+
+Qualify the unchanged 11 contexts as above. For the allocation-only candidate probe, change only the `gemm` and `gemm_n34816_k5120_low` XCLBIN paths in the retained `optimized-contexts.cfg`, and run the pinned harness under the shared lock; require `DONE runs=0` and 11 allocations. For the compile-only shared-high check, build N/K 5120/6144, 5120/17408, 14336/5120 and 16384/5120 with the same high options; compare the three `final.prj/cdo_main` payloads to the target high. Do not load their instructions for this trial. After the linked audit and unchanged-control probe:
+
+```bash
+args=(--build "$run" --audit-high "$run/audit-high/audit.json"
+      --audit-low "$run/audit-low/audit.json" --out "$run/trial")
+"$py" "$tool/rotated_trial.py" validate "${args[@]}" &&
+  "$py" "$tool/rotated_trial.py" time "${args[@]}"
 ```
