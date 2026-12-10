@@ -150,10 +150,92 @@ ironvenv/bin/python "$run/campaign.py" benchmark
 ironvenv/bin/python "$run/summarize.py"
 ```
 
-### Next-generation Q4 GEMM preparation
+## Packed-Q4 FFN up/gate: architecture decision
 
-One separate instrumented optimized run at 256 tokens on the same host attributes **24.009 s of 28.035 s (85.6%)** to GEMM dispatch windows. That is host accounting, including wait, not exclusive NPU-active time. Start with the up/gate shape N=34,816, K=5,120, T=256 and both high/low streams. Compare the present 4×8 placement and 64×64×32 core tiles against a smaller output slab and a finite producer/consumer wavefront. Co-design packed Q4 sub-band delivery and vector dequantization with the matmul and drain schedule: reserve accumulator lifetime explicitly, leave room for prefetch, and model which activation and weight panels actually stay live. Keep ascending K accumulation, conversion/rounding and the four-product FP32 fold unchanged. Admit only schedules with proven memory banking, stack and register budgets, live BD capacity, and global FIFO credits through prologue, steady state, drain and reset.
+**Select the rotated broadcast with two 32-token slabs for an isolated hardware trial.** It halves the number of times the array converts each packed weight, without increasing shim-requested bytes, row-group count or shim tasks. A narrower tile alone does none of these. Only unchanged controls ran on hardware; candidate speed, output identity and repeated completion are **NOT MEASURED**.
 
-Do not retry unbounded memory-tile activation replay: lowering can emit lock value 136 where the limit is 63. Core-local reuse adds pressure to a nearly full tile; prior paired FIFO placement fit 61,448 B only after removing prefetch/drain slack and did not prove global progress. Selective BF16 is 2 B/weight versus 0.625 B for the packed Q4 format before companion storage; it increases traffic and needs a context strategy. Incremental dequantization tuning returned sub-1% isolated gains, and the larger null-dequantization gain used numerically invalid output. These results rule out repeating those experiments unchanged.
+### Which control, and how much of prefill it represents
 
-The installed MLIR-AIE stack has [packet trace support](../../../third_party/mlir-aie/programming_examples/basic/event_trace/aie_trace.py), and the installed XAIE headers expose AIE2P core memory/stream/lock stall, DMA starvation/backpressure, timer and performance counter interfaces. Qualify trace on a tiny reference design with known work and backpressure before instrumenting GEMM, including trace routing/BD headroom and an untraced control. Direct counters through this XRT/driver configuration are **not measured**; the usual XRT partition report shows allocation, not stalls. Requested DMA bytes are not retired DRAM traffic. Use measured hardware events to choose between compute and delivery changes, and use the fully optimized reference above with the other opt-ins fixed for end-to-end comparisons.
+Measurements: 2026-12-05 UTC, Ryzen AI 9 365, 91 GiB, Strix AIE2P (8 columns × 4 compute rows plus shim and memory rows), Linux 7.0.0-44-generic, firmware 1.1.2.64, amdxdna 2.26.0_20260817, XRT 2.26.0, MLIR-AIE 1.4.2, Peano 21.0.0.2026080301+c9c5ecb7. NPU default mode, balanced platform, CPU powersave. Isolated pair-start load 4.30–6.01, system thermal sensors 53–71 °C (not NPU temperature). The two attribution runs started at load 5.31 / 1.39 and 70 / 60 °C respectively; they are separate single runs, not a paired timing comparison.
+
+Tested source is `5638ac817d91197f42d33ef1eaaabc5fd461ab36`; the branch base `1055d12f` differs only in this report. Both 93-file bundles, the ten batch-four build receipts, sources, CLI, model, fixture and harness match the retained hashes. The optimized v4 manifest selects paired arithmetic, batch 4 without activation replay, the interleaved attention image and both host opt-ins from the integrated reference. The cooperative lock, empty `fuser` and partition reports, 11-context allocation probe, and actual unchanged high/low output gates precede timing. Eleven is a requirement, not a measured hardware maximum.
+
+| Isolated control identity | SHA-256 |
+|---|---|
+| Manifest / harness | `93fdfc7008ffa5c0a22102bee22191abe9a1e9046c0bd70b92714266c4f11056` / `ca884513c91a0e07a783f8f2fd190c809bd2d71ac3ad6738b5729345db519ad6` |
+| Up/gate high / low XCLBIN | `771b347e7b7860aee3c9f2284aeee8494c698ce6cef537b0ffcb222ea65da5f5` / `8cd040355768c134f78962635094caaa78672c90d2af38b76d34f7afa320569e` |
+| Instructions, both roles | `17e4732c3c7cfdfcbb166512363ed509a62926642a367931e12977503dd58468` |
+
+In the full CLI the high stream runs in the **shared** high context (`cb0e915c4ef3a84300fe05111fa7bc5f2662052da10cdc7167da1a133f9c4f74`); all 32 compute ELFs match the isolated high image. Low uses its own context. Live process maps in both harness and CLI match the integrated runtime under `/opt/xilinx/xrt/lib`: core `335c6df3ecd829b3d51040d61a73c1734388447fa5d4145f4a3f315a92081cd1`, coreutil `b533cdac5af5fa1c3d74a90f7c80d74d792f6a0ce2ccea171e8774444d6de478`, XDNA plugin `21991fefbaba9dc7f596af6f0c06b2091a88fd9e5dd60d6a934c1f9f8b179068`.
+
+Both layer types fuse up and gate (2 × 17,408 outputs, K=5,120). Each of the 64 layers runs two input parts against each weight part per 256-token block. The unchanged CLI's **per-kernel** dispatch log confirms those counts; all layer records and the expected first ID are present. Times below are host submit/wait windows, not exclusive device time.
+
+| Real tokens | Calls high / low | High / low, s | All GEMMs / prefill wall, s | Up/gate / all GEMMs | Up/gate / prefill |
+|---:|---:|---:|---:|---:|---:|
+| 256 | 128 / 128 | 5.225 / 5.579 | 23.785 / 27.791 | 45.42% | **38.87%** |
+| 4096 | 2048 / 2048 | 84.671 / 90.142 | 383.240 / 466.184 | 45.61% | **37.50%** |
+
+Up/gate is the largest shape at both depths. The integrated **85.6%** at 256 tokens (24.009 / 28.035 s) is for **all GEMMs**, not up/gate. The isolated benchmark uses the [packed fixture and FP64 references](../../../utilities/q4-gemm/fixtures.py), not model loading, BO synchronization or a context switch. Six balanced OFF/ON process pairs per companion, one excluded warm-up and ten timed dispatches per process; table entries are medians of process medians. Every final 8,912,896-float output matches its retained control byte-for-byte.
+
+| Weight | Profiling OFF ms (range) | Snapshot ON ms | Median matched overhead | Independent rel_fro (limit 0.005) |
+|---|---:|---:|---:|---:|
+| High | **39.808** (39.499–40.835) | 41.483 | +3.92% | 0.001730 |
+| Low | **42.704** (42.358–42.852) | 43.373 | +1.65% | 1.002e-7 |
+
+### What profiling can establish on this stack
+
+* **Packet trace and counters:** the [MLIR-AIE example](../../../third_party/mlir-aie/programming_examples/basic/event_trace/aie_trace.py) configures events, a trace route and a drain; the accepted IR has only tile-control packet sources, no trace port or buffer. Markers in the core code are not a recorder. The XCLBIN has partition and embedded kernel metadata, not `AIE_METADATA`. Separate high-control runs requesting XRT AIE trace and AIE profile each completed 11 dispatches, loaded no XDP plugin and emitted no events. The pinned install has no matching plugin directory; the system's 2.25 plugins were not mixed in. Event IDs in the XAIE headers do not establish observable instruction execution, synchronization timestamps or backpressure cycles. Packet completeness, overflow, clock alignment and **active packet-trace overhead are NOT MEASURED**. There is no exposed NPU perf PMU here; tracefs is inaccessible to this user.
+* **Read-only hardware status works.** The installed management CLI reports partitions, not stalls. The [status reader](../../../utilities/q4-gemm/tile_status.cpp) calls the matching XRT library's AIE2 tile-report formatter. Per profiled process: two idle core snapshots after the verified warm-up, then 12 core, four memtile and four shim snapshots during ten dispatches; 9 ms between like busy queries. All requested snapshots cover all eight columns and expected rows. Host monotonic query brackets are ordered and inside the issued work window (0.97–8.25 ms/query across tile types). Tile classes are sampled separately, not synchronously. All observed DMA queue-status fields were `okay`; that is **not** a trace-loss detector. Transitions between samples are unobserved.
+* **Bottleneck evidence:** withholding the next dispatch with the context resident produces `Enable + Lock_Stall_E` in **768/768** core observations. Under load, **4,079/4,608** show `Enable` with no reported stall bit, 414 lock stall and 115 memory stall. The no-stall fraction ranges from 83–98% high and 84–91% low across processes. DMA snapshots show running channels, lock acquisition waits and stream starvation, including output paths waiting for producers. One DMA status string can mask concurrent flags; “running” also appears while waiting for the next dispatch. PC/SP/LR read zero throughout. These observations favor **reducing core work**, not a claim that DRAM is saturated or that 88.5% of cycles are MACs. They cannot separate matmul, conversion, synchronization and idle into exclusive cycle shares. Use profiling **OFF** for the latency gate.
+
+### Dataflow comparison, per product dispatch
+
+The [accepted design](../../../open_kernels/designs/gemm_q4_prefill/gemm_q4_prefill.py) broadcasts a 64-row × 256-K packed band to eight token columns. Each core holds an FP32 output across 20 bands; per band it [dequantizes](../../../open_kernels/designs/gemm_q4_prefill/gemm_q4_dequant.h) four ascending K64 slices and calls the native BF16 4×8×8 matmul. Its 2×2 microkernel holds four accumulator blocks, not the whole output in registers: it loads/stores FP32 partials at each K64 boundary (5.70 GB logical core-local C reads+writes per dispatch). All alternatives below do the same 91.268 GFLOP of useful matrix work on 32 cores and eight memory tiles. All divide this shape exactly; short real prompts still use physical T=256.
+
+| Quantity | Accepted | Narrow only | Rotated, two token slabs |
+|---|---:|---:|---:|
+| Compute tile (output rows × K × tokens) | 64×64×32 | 32×64×32 | 32×64×32, twice per decoded panel |
+| Logical weight lanes × token lanes; row groups | 4×8; 136 | 4×8; 272 | 8×4; 136 |
+| Shim bytes W / X / Y | 111,411,200 / 356,515,840 / 35,651,584 | 111,411,200 / 713,031,680 / 35,651,584 | same as accepted |
+| Fill W / fill X / drain tasks | 544 / 1,088 / 1,088 | 1,088 / 2,176 / 2,176 | 1,088 / 544 / 1,088 |
+| Four-visit batches; lowered shim BD writes | 34; 2,720 | 68; 5,440 | 34; 2,720 |
+| Dequantized weight values across cores | 1,426,063,360 | 1,426,063,360 | 713,031,680 |
+| Matmul calls per core | 10,880 | 21,760 | 21,760 |
+| L1 bytes incl. stack; max L2 payload/column | 61,448; 94,208 | 36,872; 51,200 | 53,256; 92,160 |
+
+**Why rotate.** Route W on the old four-consumer paths and X on the eight-consumer paths. One 5,120-byte native chunk covers 32 rows × 256 K; strided reads select the appropriate half of each existing chunk pair. One X packet holds two adjacent, already tiled K64×32 slabs. Dequantize once, run the two slabs serially and store them as one pair of independent 32×32 FP32 outputs. The joined stream is eight token strips of 32 rows × 32 tokens; a strided shim drain restores the original `[N,T]` layout. No persistent BF16 weights, activation replay, host repack or additional host fold. The host address check covers all 21,760 weight chunks, 640 input tiles per group and 278,528 output strips. Per-output K order, FP32 partial boundaries, BF16 round-to-nearest-even of both weight components, and `(WhXh + WhXl) + (WlXh + WlXl)` must remain byte-exact.
+
+The cost moves **inside** the array: W bytes summed at receiving cores fall from 891 to 446 MB, but X rises from 1,426 to 2,852 MB. Fanout, not physical DRAM traffic, accounts for that difference. Each token broadcast must deliver 89.13 MB per dispatch (about 2.4 GB/s for a 37 ms high run). Two half-size matmul calls keep the same vector lane occupancy but add call/loop overhead. The narrow-only option has that overhead, twice the visits and no reduction in conversion work. The earlier batch-one null-dequantization ablation saved about 17% with **invalid output**. As a sensitivity calculation only: if conversion were 17% of time in both current roles, halving it would leave 8.5 percentage points before penalties; a three-point delivery/scheduling penalty would miss the screen. Neither premise is a device-cycle measurement.
+
+K64 keeps the existing FP32 store/reload boundary and the activation packing. K32 would double those boundaries; K128 would have to reproduce the intermediate boundary and carry a larger operand. Neither addresses the replicated weight conversion. Keep the existing odd-nibble scale, FP32 dequant MAC, `Wh = BF16_RNE(W)` and `Wl = BF16_RNE(W − FP32(Wh))`. Permanently storing both BF16 parts costs 4 B/weight versus 0.625 B shared by both packed passes. Earlier loop-specialization gains below 1% do not meet the screen.
+
+**Resource and progress checks:**
+
+* All three descriptor-only sketches lower with batch four and queue checks enabled on the accepted shim/channel placement: at most 12 of 16 BDs per shim and four tasks per channel. The rotated schedule posts drains and independent fills, waits for all 32 drains in a batch, then reclaims descriptors. The core reserves **one paired C slot**, takes one W chunk, consumes/releases four X packets, releases W, and publishes C after 20 chunks. Depth two for **each** stream leaves a separate W/X prefetch slot and C drain slot. Each core consumes 20 W and 80 X packets and produces one C pair per visit; after 136 visits ring phases return to their starting parity. No cross-visit replay, large lock counts or release from a future dispatch is required. This is a credit budget, **not** a global liveness proof.
+* Keep the existing six core locks/six endpoint BDs; model the same L2 join and multicast rings (up to 12 locks, 24 BDs/memtile, maxima 16/24 even and 12/24 odd IDs, up to six S2MM and three MM2S channels). Free/ready credits start at 2/0, operations use one credit. Do not retry lock value 136 (limit 63) or consume both slots as live accumulators. The selected resource-only bank sketch places all 328 buffers: L1 bank 0 holds the 4,096 B stack, two W chunks and 2,048 B nibble reservation; banks 1/2 hold two 8,192 B X/C slots respectively; bank 3 holds 4,096 B BF16 scratch and 8 B RTP. End 53,256/65,536 B. L2 separates C slots and ping/pong inputs across banks, end at most 209,920/524,288 B. Fit does not imply conflict-free concurrent DMA and compute.
+* Accepted linked text is 4,784/5,568 B (high/low). Hash-matched dequant objects show 27/193 static vector stack accesses, not that many dynamic spills. Compile-only one-chunk helpers use 2,208/2,704 B text and compiler-reported frames of 64/1,088 B; both matmul tile sizes use 944 B vector routine text and a 64 B frame. The two calls run sequentially, not with eight simultaneously live accumulator blocks. No candidate worker was linked. Require all 32 final cores below the 16 KiB text limit, audited call-chain stack usage and actual address/BD/lock placement before any device trial.
+
+### Isolated advancement gate
+
+Hold all non-target work fixed. With `n` calls **per companion**, OFF medians `h,l` and prefill wall `P`, model the prefill saving as `η × n × (h+l) / P × isolated fractional reduction`. This does not credit improvements to context switches, host folds or other GEMMs. The isolated-time fractions are 38.00% / 36.25% at 256 / 4096. With **80% transfer to the critical path** (assumption), a 2% wall saving requires **6.58% / 6.90%** isolated; using the accepted uninstrumented median walls gives 6.65% / 6.82%. At 60% transfer the 4096-token requirement rises to 9.20%.
+
+**Screen at ≥7.0% lower combined high+low latency** (about 76.74 ms versus 82.51 ms here). Use fresh matched controls, not this absolute time as a portable specification. Require at least six balanced pairs, ≥5/6 combined wins, a paired 95% bootstrap lower bound above the 6.90% model minimum (resample pairs, not dispatches), and no companion regression. Before timing, compare complete outputs of all four products and the FP32 fold byte-for-byte, including the retained causal slots 7 and 135, inactive columns, and repeated buffer reuse; retain the independent numerical gates. Before execution, verify end-to-end credits through multicast, join, drain and next dispatch; for any later integration, preserve the shared high context or demonstrate a solution within the 11-context budget. Do not assume a twelfth context. **No full-model gain is measured for this candidate.**
+
+**Reproduction.** Local evidence is under `Models/qwen38-27b/q4-arch-5638ac81-20261205` (identities, per-process conditions/maps/outputs, snapshot windows, per-block logs, descriptor and bank sketches, compiler objects). Use only complete captures with return code, maps, first ID and after-owner check; the incomplete long capture is not data. From the repository root, use a fresh sibling directory, with `xrt_src` pointing to the XRT checkout matching `e9db9ab15f10173f8d2fc93ff92ab4c7eb09d2e6`:
+
+```bash
+source utilities/env.sh
+old=Models/qwen38-27b/q4-arch-5638ac81-20261205
+new=$(mktemp -d Models/qwen38-27b/q4-arch-XXXXXX)
+cp "$old"/{identity.json,measure.py,shim_sketch.py} "$new/"
+mkdir "$new/control-high"; cp "$old/control-high/provenance.json" "$new/control-high/" # expected maps
+c++ -std=c++17 -O2 -pthread -I"$xrt_src/build/Release/opt/xilinx/xrt/include" \
+  -I"$xrt_src/src/runtime_src" -I"$xrt_src/src/runtime_src/core/include" \
+  utilities/q4-gemm/tile_status.cpp -L/opt/xilinx/xrt/lib -Wl,-rpath,/opt/xilinx/xrt/lib \
+  -l:libxrt_coreutil.so.2 -o "$new/status_reader"
+# First qualify the unchanged 11 contexts under the lock as for the integrated reference.
+OPENBLAS_NUM_THREADS=1 ironvenv/bin/python "$new/measure.py" xdp
+OPENBLAS_NUM_THREADS=1 ironvenv/bin/python "$new/measure.py" isolated
+for n in 256 4096; do ironvenv/bin/python "$new/measure.py" attribution "$n" "profile-$n" || break; done
+ironvenv/bin/python "$new/shim_sketch.py"    # compile-only, no device access
+```
