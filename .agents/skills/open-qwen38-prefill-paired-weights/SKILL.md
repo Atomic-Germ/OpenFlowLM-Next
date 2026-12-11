@@ -54,3 +54,13 @@ captured causal inputs, retaining exact control and independent layer-output
 reference. Check cancellation and broader positions before integration.
 Four GEMM products replace two; throughput is unmeasured. Full-model
 long-prefix accuracy is still unresolved (558/774 retained logit gates).
+
+## Shared image contract
+
+For schedule changes, compare the loaded CDO core, configuration and enable
+payloads, not just XCLBIN container hashes or identical GEMM argument types.
+The paired manifest needs distinct high/low contexts. Its five high streams
+must match a single high image to retain the 11-context budget. A new FIFO or
+RTP layout must travel with every stream for that image; never mix a rotated
+stream with the original high image. The [isolated rotated trial](../../../specs/open-engine/reports/qwen38-npu-performance.md#rotated-broadcast-isolated-acceptance)
+has the linked-audit and locked replay commands.
