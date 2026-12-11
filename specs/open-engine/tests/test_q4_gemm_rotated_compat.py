@@ -1,6 +1,7 @@
 """Exercise the shared-image campaign's oracle and paired decision off-device."""
 
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -10,6 +11,7 @@ def compat(monkeypatch):
     pytest.importorskip('numpy')
     pytest.importorskip('ml_dtypes')
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / 'utilities/q4-gemm'))
+    monkeypatch.delitem(sys.modules, 'build', raising=False)  # Other lab tools also have a build.py.
     import rotated_compat
 
     return rotated_compat
