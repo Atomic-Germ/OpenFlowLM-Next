@@ -106,8 +106,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-REQUIRED_FILES = ["config.json", "model.q4nx", "tokenizer.json", "tokenizer_config.json"]
-OPTIONAL_FILES = ["chat_template.jinja", "vision_weight.q4nx", "audio_weight.q4nx"]
+REQUIRED_FILES = ["config.json", "modelname-quant.gguf", "tokenizer.json"]
+OPTIONAL_FILES = ["tokenizer_config.json", "chat_template.jinja", "mmproj-quant.gguf"]
 ALL_FILES = REQUIRED_FILES + OPTIONAL_FILES
 
 # The GGUF-direct path: a repo that carries llama.cpp-style quantized weights
@@ -136,11 +136,15 @@ GGUF_OPTIONAL = ["chat_template.jinja"]
 # Hence exact formats first, then the requantized ones by how precise the SOURCE is (Q6_K
 # and Q8_0 requantize to something very close to a clean q4_1; IQ4 is the worst of both).
 # Size is the trade: Q8_0 is twice the download of Q4_1 for no gain over it.
-GGUF_QUANT_PREFERENCE = ["Q4_1", "Q4_0", "Q6_K", "Q8_0", "Q5_K", "Q4_K", "IQ4",
+GGUF_QUANT_PREFERENCE = ["MXFP4", "Q4_1", "Q4_0", "Q6_K", "Q8_0", "Q5_K", "Q4_K", "IQ4",
                          # Q2_0 (llama.cpp type 42, Bonsai ternary): expanded
                          # losslessly to q4_1 at first load, so it ranks with
                          # the requantized families rather than above Q4_1.
                          "Q2_0"]
+# MXFP4 sits just above Q4_1: it is GPT-OSS's native expert format, and the
+# alternative -- an i1 Q4_1 file whose experts requantize to MXFP4 levels at
+# load -- loses enough precision to break coherence (measured: the Q4_1 file
+# rambles, the MXFP4 file answers). When a repo offers MXFP4, take it.
 # The SAME choice for an NpuEmbeddings GGUF (bert / nomic-bert). Those packers
 # dequantize every tensor to F32 and pack the checkpoint, so there is no q4_1
 # pool to preserve and the source's precision is all that matters. Measured
@@ -237,7 +241,7 @@ GGUF_SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 # for display / an explicit `:UD-Q4_K_XL` request. gguf_quant_family() strips it
 # to the tensor family the packers actually ingest (Q4_K, IQ4_XS, ...).
 GGUF_QUANT_RE = re.compile(
-    r"(?:^|[.\-_ ])((?:UD[.\-_])?(?:I?Q[0-9](?:_[A-Za-z0-9]+)*|F16|BF16|F32|FP16|FP32))"
+    r"(?:^|[.\-_ ])((?:UD[.\-_])?(?:MXFP[0-9]+(?:_[A-Za-z0-9]+)*|I?Q[0-9](?:_[A-Za-z0-9]+)*|F16|BF16|F32|FP16|FP32))"
     r"(?=(?:-\d{5}-of-\d{5})?\.gguf$)",
     re.IGNORECASE,
 )
@@ -2367,11 +2371,15 @@ def _eos_ids_in(doc):
 
 def normalize_tokenizer_config(target, repo, bases, modelscope=False, force=False):
     """The engine stops on / filters only the ids in tokenizer_config.json.
-    Union eos ids from every source we can reach: the installed tokenizer's
-    own end tokens, tokenizer_config, generation_config, config.json (top
-    level and text tower), special_tokens_map, added_tokens and the GGUF
-    header. Extra control tokens the model will never emit are harmless; a
-    missing one makes it generate past the turn boundary.
+    The GGUF header's declared eos and the generation-side configs
+    (generation_config, config.json) decide the stop set when either speaks --
+    unioning the tokenizer-side lists too would stop on message separators
+    (gpt-oss's <|end|> ends an analysis message, not the turn). Only when
+    neither source names an eos do the tokenizer-side sweeps apply: the
+    installed tokenizer's own end tokens, tokenizer_config, special_tokens_map,
+    added_tokens and the GGUF header's control tokens. Extra control tokens
+    the model will never emit are harmless in that fallback; a missing one
+    makes it generate past the turn boundary.
 
     A GGUF may carry a vocabulary that differs from its base repo's (Bonsai's
     248k vs Qwen3.5's ~150k). A raw id from the base config then names a
@@ -2491,21 +2499,54 @@ def normalize_tokenizer_config(target, repo, bases, modelscope=False, force=Fals
     installed_vocab = _tokenizer_vocab_size(target)
     vocab_mismatch = bool(gguf_vocab and installed_vocab and gguf_vocab != installed_vocab)
 
-    # The installed tokenizer's own control-token ids and every control token
-    # NAME from any source (resolved into this vocabulary) are always safe to
-    # add -- even when the base repo's raw ids are not.
-    eos_ids = _eos_ids_in(cfg) | _end_token_ids(target)
-    for name in control_names:
-        tid = name_to_id.get(name)
-        if tid is not None:
-            eos_ids.add(tid)
+    # What ends generation is decided by the FILE and the generation configs, not
+    # by unioning every end-shaped name in sight. tokenizer_config's own eos list
+    # (and the tokenizer.json/GGUF control-token sweeps below) name message
+    # separators as well as turn ends: upstream gpt-oss lists <|end|> (200007)
+    # there, and stopping on it cuts generation off after the analysis message,
+    # before the final channel. The GGUF header declares the one true eos
+    # (tokenizer.ggml.eos_token_id); generation_config/config.json declare the
+    # model's generation stops (llama3's <|eot|>, gemma's <turn|>). Those two
+    # sources are the authority when either speaks; the tokenizer-side sweeps
+    # are the fallback for installs neither reaches.
+    gguf_eos = None
+    if (Path(target) / "model.gguf").is_file():
+        try:
+            inv = read_gguf_inventory(str(Path(target) / "model.gguf"), limit_mb=32)
+        except Exception:
+            inv = None
+        v = (inv[0] if inv else {}).get("tokenizer.ggml.eos_token_id")
+        if isinstance(v, int):
+            gguf_eos = v
+    gen_eos = set()
+    if not vocab_mismatch:
+        for d in gen_docs + conf_docs:
+            gen_eos |= _eos_ids_in(d)
+    else:
+        for d in gen_docs + conf_docs:
+            for nm in _end_token_strings(d):
+                tid = name_to_id.get(nm)
+                if tid is not None:
+                    gen_eos.add(tid)
+    if gguf_eos is not None or gen_eos:
+        eos_ids = set(gen_eos)
+        if gguf_eos is not None:
+            eos_ids.add(gguf_eos)
+        et = _token_string(cfg.get("eos_token"))
+        if et is not None and name_to_id.get(et) is not None:
+            eos_ids.add(name_to_id[et])
+    else:
+        # The installed tokenizer's own control-token ids and every control token
+        # NAME from any source (resolved into this vocabulary) are always safe to
+        # add -- even when the base repo's raw ids are not.
+        eos_ids = _eos_ids_in(cfg) | _end_token_ids(target)
+        for name in control_names:
+            tid = name_to_id.get(name)
+            if tid is not None:
+                eos_ids.add(tid)
     if vocab_mismatch:
         log("[INFO] GGUF vocabulary differs from the installed tokenizer; merging "
             "control tokens by name, not by the base repo's ids")
-    else:
-        # Same vocabulary: the base config's raw ids name the same tokens here.
-        for d in gen_docs + conf_docs:
-            eos_ids |= _eos_ids_in(d)
 
     merged_eos = sorted(eos_ids)
     changed = []
@@ -5166,6 +5207,22 @@ def main():
         spec = spec_from_gguf_source(gguf_source)
     if spec is None:
         spec = spec_from_config_dict(get_peeked_config())
+    # GPT-OSS's experts must be MXFP4 -- the format GPT-OSS ships. A Q4_1 (i1)
+    # file's experts requantize to MXFP4 levels at load, and that snap is lossy
+    # enough to destroy coherence (measured on mradermacher's i1 file: rambles,
+    # where the MXFP4 file of the same weights answers). No other family makes
+    # this demand; refuse by the file's own tensor types, naming the fix.
+    if spec is not None and spec.family == "gptoss" and gguf_mode and gguf_source is not None:
+        _inv = read_gguf_inventory(str(gguf_source), limit_mb=32)
+        if _inv:
+            _bad = sorted({GGML_TYPE_NAMES.get(t, str(t)) for _n, t, _d in _inv[1]
+                           if "_exps.weight" in _n and GGML_TYPE_NAMES.get(t) != "MXFP4"})
+            if _bad:
+                raise SystemExit(
+                    f"{repo_arg}: this GPT-OSS file's experts are {'/'.join(_bad)}, not MXFP4. "
+                    "GPT-OSS experts must be MXFP4 -- requantizing Q4_1 experts to MXFP4 "
+                    "levels at load destroys coherence. Install the MXFP4 file of this "
+                    "model instead (it is preferred automatically when the repo offers one).")
     # WHAT THE MODEL IS comes first: a vision tower is a property of the checkpoint, not
     # of the kernels it borrows. Qwen2.5-VL runs on the plain Qwen2.5-3B set (same
     # decoder, and the M-RoPE lives in config.json), so the kernel family is `qwen2`
