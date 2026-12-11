@@ -308,9 +308,10 @@ args=(--build "$run" --audit-high "$run/audit-high/audit.json"
 
 ## Rotated broadcast: shared high-image acceptance
 
-**KEEP DRAFT.** All four non-target streams clear the frozen gate on the quieter
-independent repeat. The higher-load campaign fails the down-stream interval
-gate. The campaigns are not pooled; full-model acceptance is **NOT MEASURED**.
+All four non-target streams clear the frozen gate on the quieter independent
+repeat. The higher-load campaign fails the down-stream interval gate. The
+campaigns are not pooled; see [full-model acceptance](#rotated-broadcast-full-model-acceptance)
+for the subsequent controlled model comparison.
 
 The [compatibility driver](../../../utilities/q4-gemm/rotated_compat.py) audits
 the linked instructions and packaged CDO partition, qualifies the unchanged 11
@@ -358,4 +359,125 @@ source utilities/env.sh
 run=$(mktemp -d Models/qwen38-27b/q4-rotated-compat-XXXXXX)
 OPENBLAS_NUM_THREADS=1 ironvenv/bin/python utilities/q4-gemm/rotated_compat.py \
   --build Models/qwen38-27b/q4-rotated-20261210/v4 --out "$run/compat"
+```
+
+## Rotated broadcast: full-model acceptance
+
+**MERGE CANDIDATE, opt-in and OFF by default.** Against the fully optimized
+`5638ac817d91197f42d33ef1eaaabc5fd461ab36` reference, the tested 4096-token
+prefill saves **24.511 s / 5.27%** at the paired median (8/8 wins; 95% interval
+4.81–5.49%), above the frozen 2% gate. Both short workloads, decode, process
+memory, exact numerical gates, and actual application routes pass.
+
+### Integration and coverage
+
+Select the staged bundle explicitly with the native CLI's `--kernels` or the
+application's `OFLM_OPEN_KERNELS_DIR`; neither default changes. In the 93-file
+runtime inventory only eight hashes differ: five high GEMM instruction
+streams, their shared high XCLBIN, and the target up/gate low instruction
+stream and XCLBIN. The manifest, all other low streams, attention and DeltaNet
+images, executables and weights are identical. Both arms use batch four,
+interleaved attention value accumulation, deduplicated host input split and
+ordered AVX2 host prefill scores. The rotated dataflow is unchanged from the
+isolated trial. Both bundles open 11 contexts under the cooperative lock.
+
+The 64-layer block-major CLI matches the retained optimized reference exactly:
+
+- **256 real tokens:** 85 binary captures (19 logit vectors, all valid KV rows
+  of 16 attention layers, full convolution/recurrent buffers of 48 DeltaNet
+  layers, one activation buffer and the position table), and all 18 IDs.
+- **257 and 4095 real tokens:** 23 binary captures per length (19 logits and
+  state of layers 0, 3, 62 and 63), plus all 18 IDs. State is **sampled**: the
+  selected KV buffers cover all valid rows, the selected DeltaNet buffers are
+  complete. The 4095-token case crosses position 4096 during decode.
+- Resident A/B/A at 257/255/257 tokens matches the retained full prompt logits
+  and greedy IDs and reproduces A exactly. The actual CLI's padded block
+  request and HTTP server's three distinct-prompt A/B/A responses match across
+  arms. This checks application correctness, not HTTP throughput.
+
+### Fixed performance campaign
+
+2026-12-10 21:28 to 2026-12-11 00:39 UTC, Ryzen AI 9 365, 91 GiB RAM, XDNA2
+Strix, Linux 7.0.0-44-generic, firmware 1.1.2.64, amdxdna 2.26.0_20260817.
+All 46 launches map the same three pinned XRT 2.26.0 libraries under
+`/opt/xilinx/xrt/lib`. NPU default mode, balanced platform, CPU powersave,
+affinity 0–19; 20-thread OpenMP teams, passive waits, no dynamic teams or
+binding. Start load 0.54–3.93, two-second CPU busy 1.91–9.25%, available RAM
+63.53–67.01 GiB and system sensors 50–66 °C, not NPU die temperature. Sampled
+pre-launch CPU frequencies span 0.623–3.565 GHz; policies are unchanged.
+
+The launch envelope requires an idle NPU under lock, ≥35 GiB available RAM,
+load ≤4, CPU busy ≤25%, system sensors ≤80 °C and ≤12 °C between matched
+starts when available. Pre-launch waiting is bounded to ten minutes; 11
+launches wait. No completed run is dropped when load rises during or after
+inference (end samples reach 7.32). One excluded warm-up pair per depth,
+then 6/6/8 independent pairs with equal ordering, profiling off. Every run
+produces the same 18 greedy IDs as its pinned optimized reference. The first
+of 17 genuine generated steps is excluded; the other 16 form each decode
+sample. Intervals are descriptive 95% percentile bootstraps of the independent
+pairs (100,000 resamples). Arm medians need not subtract to the median paired
+difference.
+
+| Prompt tokens | Prefill s, control → rotated | Prefill tok/s | Paired saving s / % (95% percent interval) | Wins/losses |
+|---:|---:|---:|---:|---:|
+| 256 | 28.181 → 26.711 | 9.08 → 9.58 | 1.493 / 5.29% (4.93–5.62%) | 6/0 |
+| 1024 | 112.652 → 106.675 | 9.09 → 9.60 | 6.013 / 5.33% (5.07–5.45%) | 6/0 |
+| 4096 | 465.270 → 440.837 | 8.80 → 9.29 | **24.511 / 5.27% (4.81–5.49%)** | **8/0** |
+
+| Prompt tokens | Decode ms/step, control → rotated | Decode tok/s | Paired saving % (95% interval) / wins–losses | Peak RSS GiB | Peak HWM GiB |
+|---:|---:|---:|---:|---:|---:|
+| 256 | 454.48 → 455.98 | 2.200 → 2.193 | −0.24% (−0.84 to 0.02%) / 1–5 | 33.147 → 33.144 | 33.230 → 33.231 |
+| 1024 | 471.78 → 475.40 | 2.120 → 2.104 | −1.03% (−1.33 to 1.07%) / 2–4 | 32.924 → 33.128 | 33.231 → 33.230 |
+| 4096 | 543.30 → 543.53 | 1.841 → 1.840 | 0.19% (−1.21 to 1.06%) / 4–4 | 32.925 → 33.065 | 33.230 → 33.230 |
+
+Worst paired median growth is 1.03% for decode, <0.006% for RSS and <0.001%
+for HWM, within the 2% limits. Loading is separate from prefill (primary
+medians 6.55 → 6.45 s); observed primary launch-to-first-ID is 471.825 →
+447.381 s at nominal 100 ms polling, not HTTP TTFT. Driver-owned NPU memory
+is **UNKNOWN**; the 11-context allocation and stable completion are measured,
+not an estimate of device memory. Results cover this host and stack only.
+
+Open-engine specs: **3,091 passed, 47 skipped** (optional dependencies, model
+fixtures, manual-only gates or obsolete catalogue cases; not measured).
+Settings regeneration matches the registry and the runtime source is unchanged.
+
+### Conditional workload opportunity
+
+Untimed production dispatch logs for 4095 real tokens confirm 16 physical
+blocks in both arms. Multiply measured isolated **absolute** paired savings
+by those calls, not by aggregate GEMM percentages:
+
+| Affected stream | Calls in 16 blocks | Isolated paired saving | Weighted saving |
+|---|---:|---:|---:|
+| 34,816 × 5,120 up/gate, high + low | 2,048 each | 8.456 ms per high/low pair | 17.317 s |
+| 5,120 × 6,144 high | 2,048 | 0.542 ms | 1.110 s |
+| 5,120 × 17,408 down high | 2,048 | 1.542 ms | 3.158 s |
+| 14,336 × 5,120 high | 512 | 1.270 ms | 0.650 s |
+| 16,384 × 5,120 high | 1,536 | 1.429 ms | 2.195 s |
+
+The 24.430 s sum (including 7.112 s outside up/gate) corresponds to 5.25%
+of the fresh 4096-token control median if all savings transfer to the critical
+path, or 4.20% at 80% transfer. These are conditional estimates. The measured
+5.27% end-to-end gain comes only from the fixed model campaign.
+
+### Reproduction
+
+The [campaign driver](../../../utilities/q4-gemm/rotated_full.py) uses the
+retained integrated reference and quieter compatibility receipts. Raw evidence,
+both artifact inventories, actual library maps, and paired captures are under
+the ignored `Models/qwen38-27b/q4-rotated-full-20261210/full-v4`, with the
+attested short and long state receipts linked from the same directory. With
+an idle device, a fresh output directory and the retained build tree:
+
+```bash
+source utilities/env.sh
+export OPENBLAS_NUM_THREADS=1
+base=Models/qwen38-27b/q4-rotated-full-20261210
+run=$(mktemp -d Models/qwen38-27b/q4-rotated-acceptance-XXXXXX)/run
+py=ironvenv/bin/python
+driver=utilities/q4-gemm/rotated_full.py
+"$py" "$driver" prepare --out "$run" \
+  --build Models/qwen38-27b/q4-rotated-20261210/v4 \
+  --compatibility "$base/compat-quiet-repeat" &&
+  "$py" "$driver" validate --out "$run" && "$py" "$driver" time --out "$run"
 ```
