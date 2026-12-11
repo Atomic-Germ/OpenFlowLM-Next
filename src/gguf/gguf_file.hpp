@@ -45,6 +45,10 @@ public:
         // scale, 2-bit codes {-1,0,+1,+2} * d. Prism's fork-only PQ2_0/PTQ1_0
         // (types 142/143) are NOT here -- they need the fork's decode law.
         Q1_0 = 41, Q2_0 = 42,
+        // MXFP4 (39): GPT-OSS's experts -- one e8m0 exponent byte + 16 nibble
+        // bytes per 32 values. The gx pack ops read it as raw nibbles (pools.cpp);
+        // embed_row does not dequantize it, as in the contributor fork.
+        MXFP4 = 39,
     };
 
     struct TensorInfo {

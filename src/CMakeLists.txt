@@ -663,9 +663,11 @@ if(NOT OFLM_USE_HRX)
     if(MSVC)
         set_source_files_properties(
             "${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/block_host.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/core.cpp"
             PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     else()
         set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/block_host.cpp" PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-ffp-contract=off")
+        set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/core.cpp" PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
     endif()
 endif()
 
@@ -1507,15 +1509,20 @@ add_test(NAME oflm_config_gen_schema COMMAND $<TARGET_FILE:oflm> config gen-sche
 set_tests_properties(oflm_config_gen_schema PROPERTIES
     ENVIRONMENT "OFLM_CONFIG_PATH=${CMAKE_CURRENT_SOURCE_DIR}/model_list.json")
 
-# Test config set/unset with isolated settings file
+# Test config set/unset with isolated settings file. The shipped list curates no
+# chat LLMs any more (oflm add installs those), so when llama3.1:8b is absent the
+# test SKIPS (77, the diffusion tests' skip code) instead of failing on the
+# deliberately removed curation.
 add_test(NAME oflm_config_set_unset
     COMMAND ${CMAKE_COMMAND} -E env
         "OFLM_SETTINGS_PATH=${CMAKE_BINARY_DIR}/test_settings.json"
         "OFLM_CONFIG_PATH=${CMAKE_CURRENT_SOURCE_DIR}/model_list.json"
-        sh -c "$<TARGET_FILE:oflm> config set --config-key ctx_len --config-value 8192 --config-model llama3.1:8b && \
+        sh -c "grep -q '\"llama3.1\"' ${CMAKE_CURRENT_SOURCE_DIR}/model_list.json || exit 77; \
+               $<TARGET_FILE:oflm> config set --config-key ctx_len --config-value 8192 --config-model llama3.1:8b && \
                $<TARGET_FILE:oflm> config show --json --config-model llama3.1:8b | tr -d '\\n' | grep -q '\"ctx_len\".*\"8192\"' && \
                $<TARGET_FILE:oflm> config unset --config-key ctx_len --config-model llama3.1:8b && \
                $<TARGET_FILE:oflm> config show --json --config-model llama3.1:8b | tr -d '\\n' | grep -q '\"ctx_len\"'")
+set_tests_properties(oflm_config_set_unset PROPERTIES SKIP_RETURN_CODE 77)
 
 # TUI smoke test. The full-screen browse needs a real terminal; under ctest
 # there is none, so it must refuse gracefully -- say what to use instead and
@@ -1858,6 +1865,9 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_SOURCE_DIR}/utilities/test-model-registry.py"
                 $<TARGET_FILE:oflm> "${CMAKE_CURRENT_SOURCE_DIR}/model_list.json")
+    # Skips (77) when the shipped list carries no qwen3.8:27b fixture entry --
+    # it curates no chat LLMs any more (see the test script).
+    set_tests_properties(oflm_model_registry_merge PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 if(NOT Python3_EXECUTABLE)
     set(Python3_EXECUTABLE "python3")

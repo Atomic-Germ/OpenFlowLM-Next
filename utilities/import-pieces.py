@@ -17,6 +17,8 @@ one-entrypoint rule still holds: ONLY `oflm dev build-new-family` adds a family.
 from __future__ import annotations
 
 import argparse
+import ast
+import fnmatch
 import subprocess
 import sys
 from pathlib import Path
@@ -47,6 +49,78 @@ def resolve_ref(url: str, ref: str) -> str:
     return got.stdout.strip(), scratch
 
 
+def _blob(sha: str, path: str, cwd: Path | None = None) -> bytes:
+    return subprocess.run(["git", "show", f"{sha}:{path}"], cwd=str(cwd or ROOT),
+                          stdout=subprocess.PIPE).stdout
+
+
+def _str_list(node) -> list[str]:
+    """String literals of a list/tuple expression (concatenations included)."""
+    if isinstance(node, (ast.List, ast.Tuple)):
+        out: list[str] = []
+        for elt in node.elts:
+            out += _str_list(elt)
+        return out
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _str_list(node.left) + _str_list(node.right)
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    return []
+
+
+def recipe_sources(recipe_text: str) -> tuple[list[str], list[str]]:
+    """(KERNEL_SOURCES globs, GEN_KERNELS paths) an incoming recipe names."""
+    try:
+        tree = ast.parse(recipe_text)
+    except SyntaxError:
+        return [], []
+    sources: list[str] = []
+    gen: list[str] = []
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Name) and target.id == "KERNEL_SOURCES":
+                sources = _str_list(node.value)
+            elif isinstance(target, ast.Name) and target.id == "GEN_KERNELS":
+                gen = _str_list(node.value)
+    return sources, gen
+
+
+def find_conflicts(sha: str, family: str, tree: list[str],
+                   cwd: Path | None = None) -> list[str]:
+    """Shared files the incoming recipe DEPENDS on that already exist here and differ.
+
+    `list_pieces` only imports files this tree lacks, which is the safety
+    property -- but a recipe can depend on an EXTENSION to a shared file
+    (a bias carried in a header's pad, a new env knob in a design driver).
+    Skipping that file silently imports a recipe whose arithmetic is missing
+    a term, and the build reports success until the numbers are wrong.
+    So: every path the recipe's KERNEL_SOURCES / GEN_KERNELS names that
+    exists in both trees is byte-compared, and a difference is reported as a
+    conflict for a human to extend additively -- never overwritten here,
+    never skipped quietly.
+    """
+    recipe_path = f"open_kernels/recipes/{family}.py"
+    if recipe_path not in tree:
+        return []
+    sources, gen = recipe_sources(_blob(sha, recipe_path, cwd).decode("utf-8", "replace"))
+    patterns = list(sources) + list(gen)
+    conflicts: list[str] = []
+    if (ROOT / recipe_path).is_file() and \
+            (ROOT / recipe_path).read_bytes() != _blob(sha, recipe_path, cwd):
+        conflicts.append(recipe_path)
+    for p in tree:
+        if not (ROOT / p).is_file():
+            continue
+        if not any(fnmatch.fnmatch(p, pat) or fnmatch.fnmatch(p, f"open_kernels/{pat}")
+                   for pat in patterns):
+            continue
+        if (ROOT / p).read_bytes() != _blob(sha, p, cwd):
+            conflicts.append(p)
+    return conflicts
+
+
 def list_pieces(sha: str, family: str, cwd: Path | None = None) -> list[str]:
     """The recipe + the design files this tree lacks, by path.
 
@@ -73,17 +147,17 @@ def import_pieces(url: str, ref: str, family: str, dry: bool) -> dict[str, Any]:
     pieces = list_pieces(sha, family, cwd)
     if not pieces:
         raise SystemExit(f"import-pieces: no recipe/designs for family {family!r} at {ref}")
+    tree = _git(["ls-tree", "-r", "--name-only", sha], cwd=cwd).stdout.splitlines()
+    conflicts = find_conflicts(sha, family, tree, cwd)
     out = STAGING / family
     for p in pieces:
         dest = out / p
         if dry:
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
-        blob = subprocess.run(["git", "show", f"{sha}:{p}"], cwd=str(cwd or ROOT),
-                              stdout=subprocess.PIPE).stdout
-        dest.write_bytes(blob)
+        dest.write_bytes(_blob(sha, p, cwd))
     return {"ref": f"{url}@{ref}", "sha": sha, "pieces": pieces,
-            "staging": str(out), "dry_run": dry}
+            "conflicts": conflicts, "staging": str(out), "dry_run": dry}
 
 
 def main() -> int:
@@ -104,6 +178,14 @@ def main() -> int:
         print(f"staged at {r['staging']}")
         print(f"next: oflm dev build-new-family <repo> --family {a.family} "
               f"--design-contrib {r['staging']}")
+    if r["conflicts"]:
+        print("\nCONFLICTS: shared files this family's recipe depends on exist here "
+              "with different bytes.\nThey were NOT imported and NOT overwritten -- a human "
+              "must extend each\nadditively (and prove no existing build's key moves) "
+              "before this family can build:")
+        for p in r["conflicts"]:
+            print(f"  {p}")
+        return 2
     return 0
 
 

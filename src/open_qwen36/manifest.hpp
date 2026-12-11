@@ -28,6 +28,10 @@ namespace open_qwen36 {
 struct PackOp {
     std::string op;                          ///< std_perm | std_perm_gguf | std_fuse | q8_perm | expert_stripes | expert_stripes_gguf | expert_down | expert_down_gguf | put | conv_transpose | lmhead_q8 | transpose | transpose_banked
     std::string tensor, up, gate;            ///< tensor names; "{l}" stands for the layer index
+    std::string bias, up_bias, gate_bias;    ///< gx_q8 / gx_ug (GPT-OSS, OPEN-FAMILY-GPTOSS): the
+                                             ///< per-row f32 bias that rides in each k-tile-0
+                                             ///< half-tile's pad (GEMV_Q8_PAD_BIAS), per expert
+                                             ///< row for the routed experts; empty = no bias
     uint64_t dst = 0;
     uint64_t cap = 0;                        ///< put: the slot's capacity
     uint64_t nch = 0, in_dim = 0, chunk0 = 0;                          ///< std_perm / q8_perm; in_dim also:
@@ -88,6 +92,12 @@ struct Step {
     /// weights (f32[r_slots]) go at a_w beside xm; the slots into kernel's fills.
     uint64_t a_xm = 0, a_w = 0, hidden_real = 0, r_experts = 0, r_topk = 0, r_slots = 0;
     std::string router, router_bias;
+    /// gptoss_route (host router between gx_att and gx_moe): logits = W xm + bias over xm
+    /// (bf16 at a_xm), top-k, softmax over the chosen logits; weights (f32[8]) at a_w beside
+    /// xm, the chosen experts' weighted down-bias rows at a_bsum (f32[hidden]); slots into
+    /// kernel's moeroute2 fills. router / router_bias above are reused.
+    uint64_t a_bsum = 0;
+    std::string down_bias;
     double r_scale = 1.0;
     bool r_dense = false;
     std::vector<uint32_t> shared;
@@ -333,6 +343,50 @@ struct HadamardDesc {
     }
 };
 
+/// GPT-OSS's block prefill (OPEN-PREFILL-GPTOSS, recipes/gptoss.py prefill_route): the whole prompt
+/// through each layer before the next, its four projections as whole-array GEMMs of `t` tokens a
+/// dispatch -- q|k|v and o on gemm_bfp16 (the GGUF's Q8_0 rows as bfp16), each routed expert's
+/// gate|up and down on its MXFP4 variant (GB_B=mx4: the GGUF's own nibbles, converted on the core),
+/// one dispatch per (expert, t of its tokens) re-pointed at the expert by the gxexpert patch -- and
+/// the norms, rotation, attention (with the learned sinks), router and SwiGLU on the host.
+struct GptossGemm {
+    std::string kernel;          ///< its instruction stream; args (w, x, y)
+    std::string w;               ///< the per-layer weight buffer (GptossPrefill::weights)
+    uint64_t n = 0, k = 0;       ///< the B operand's rows (padded to the GEMM's tiling) and K
+    uint64_t expert_bytes = 0;   ///< glu / down: one expert's B, the gxexpert patch's stride
+    /// q|k|v / o: the weight is stacked [bfp16(W) ; bfp16(W - bfp16(W))] (gp_bfp16 split hi / lo), n rows in
+    /// all, and the host sums column c with column c + n / 2 -- Q8_0's codes to ~2^-16 instead of bfp16's 2^-8
+    bool split = false;
+};
+/// GPT-OSS's prefill attention on the NPU (open_kernels/designs/attn_fa_gx, OPEN-PREFILL-ATTN-FA-GPTOSS): one
+/// 256-token block of one layer a dispatch, against a window of cached rows; one instruction stream per 256 rows
+/// of window up to l_max, all on one context. The window of a sliding layer rides the record (a word), so every
+/// layer type uses the same streams.
+struct GptossAttnFa {
+    uint64_t hd = 0, l_max = 0, q_head = 0;              ///< head dim, widest window, bf16 per head in the Q buffer
+    std::map<uint64_t, std::string> kernels;             ///< window rows -> instruction stream, args (q, kv, o)
+    bool present() const { return !kernels.empty(); }
+};
+struct GptossPrefill {
+    uint64_t t = 0;                                       ///< tokens a dispatch takes (its M); 0 = no route
+    uint64_t min_prompt = 0;                              ///< the shortest prompt the route beats one token a step on
+    GptossGemm qkv, o, glu, down;
+    /// the experts again at t_small rows a dispatch (smaller tiles: their own core program and context), for the
+    /// chunk of an expert's tokens that fills half of t_small or less; t_small 0 = none
+    uint64_t t_small = 0;
+    GptossGemm glu_small, down_small;
+    std::string x, y;                                     ///< the A / C globals every step shares
+    std::map<std::string, std::vector<PackOp>> weights;   ///< per-layer buffers: gp_bfp16 / gp_mx4 ops
+    std::map<std::string, std::string> tensors;           ///< role -> GGUF tensor name with {l}
+    std::map<std::string, uint64_t> window;               ///< layer type -> sliding window rows (0 = all)
+    uint64_t hidden_real = 0, ff_real = 0, nh = 0, kvh = 0, hd = 0, experts = 0, topk = 0;
+    double eps = 1e-5, rope_scale = 1.0;                  ///< RMSNorm eps; YaRN's attention factor on cos / sin
+    double alpha = 1.702, limit = 7.0;                    ///< the clamped SwiGLU's
+    std::vector<double> inv_freq;                         ///< per rotary pair (YaRN's, both layer types)
+    GptossAttnFa fa;                                      ///< the NPU attention, when the set carries it
+    bool present() const { return t != 0; }
+};
+
 struct Manifest {
     int version = 0;
     std::string family, spec_hash, build_key;
@@ -370,6 +424,7 @@ struct Manifest {
     std::map<std::string, LayerType> layer_types;
     std::vector<Step> tail;
     RowsDesc rows;
+    GptossPrefill gptoss;                             ///< OPEN-PREFILL-GPTOSS, when the set carries it
     std::map<std::string, uint64_t> globals;          ///< fixed-size global buffers (bytes)
     std::map<std::string, RowGlobal> per_row_globals; ///< globals sized max_ctx x row (the ptab(s))
     std::string embed_tensor, norm_tensor;

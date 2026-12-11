@@ -18,6 +18,13 @@ EXECUTABLE = str(Path(sys.argv[1]).resolve())
 REGISTRY = json.loads(Path(sys.argv[2]).read_text())
 del sys.argv[1:]
 
+# The shipped list curates no chat LLMs any more (oflm add installs those), and
+# this test's fixture entry is qwen3.8:27b from it. Absent that entry there is
+# nothing to merge -- skip (77, the diffusion tests' skip code) rather than fail.
+if "27b" not in REGISTRY.get("models", {}).get("qwen3.8", {}):
+    print("SKIP: shipped model_list.json has no qwen3.8:27b entry (curation removed)")
+    sys.exit(77)
+
 
 class RegistryMergeTest(unittest.TestCase):
     def setUp(self):

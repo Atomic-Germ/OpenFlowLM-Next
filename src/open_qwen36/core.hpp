@@ -317,6 +317,18 @@ public:
     /// OFLM_OPEN_LAYER_MAJOR on purpose -- an operator cannot force a schedule onto a set
     /// with no kernels for it. The force is applied in layer_major_preferred().
     bool layer_major_ok() const;
+    /// OPEN-PREFILL-GPTOSS: the set carries GPT-OSS's block prefill (manifest gptoss_prefill) and
+    /// OFLM_OPEN_GPTOSS_PREFILL is not 0. step_gemm_prompt() then runs step_gptoss_prompt().
+    bool gptoss_prefill_ok() const { return gp_on_; }
+    /// The shortest prompt the block route takes by default: the kernel set's own crossover where it measured
+    /// one (gptoss_prefill.min_prompt), else the 64 the Qwen3.6 MoE route measured.
+    size_t block_prefill_min() const { return gp_on_ && w_->gptoss.min_prompt ? w_->gptoss.min_prompt : 64; }
+    /// The whole prompt through each layer before the next on GPT-OSS's route: q|k|v and o as
+    /// gemm_bfp16 dispatches of T tokens, attention with the sinks on the host, the router on the
+    /// host, each routed expert's gate|up and down as MXFP4 GEMM dispatches over its own tokens
+    /// (T at a time), the clamped SwiGLU and the weighted sum on the host. The KV rows land in the
+    /// cache as the decode kernels keep them (bf16), so decode continues from pos + ids.size().
+    void step_gptoss_prompt(const std::vector<int>& ids, bool want_logits);
     bool host_attn_fits() const;
 
     /// Whether layer-major is also the schedule to USE for this kernel set, which is a
@@ -411,6 +423,9 @@ private:
         std::string ctx;                             ///< the hardware context it runs in (manifest `contexts`)
         std::unique_ptr<xrt::kernel> k;
         std::unique_ptr<xrt::bo> instr;
+        std::unique_ptr<xrt::bo> instr_alt;        ///< gxexpert: the second stream copy, patched alternately
+        bool use_alt = false;
+        std::vector<std::pair<size_t, uint32_t>> gx_sites;  ///< gxexpert: buffer-0 fill sites (word, compiled offset)
         std::vector<uint32_t> words;
         std::vector<stream_patch::MoePatch> moe2;    ///< moeroute2 / moebatch: the routed-expert fills
         size_t slots = 0;                            ///< moebatch: expert slots the stream carries
@@ -529,6 +544,47 @@ private:
     // byte 0 of their own buffer; an XRT sub-buffer view is untested here).
     // Built once in load_weights() from the same host bytes the pool upload uses.
     std::map<std::string, std::vector<xrt::bo>> gemm_w_;
+    // ---- OPEN-PREFILL-GPTOSS (the route's weights live in gemm_w_ by their manifest names)
+    bool gp_on_ = false;
+    int gp_fa_mode_ = 0;                  ///< OFLM_OPEN_GPTOSS_ATTN=full | window: the NPU attention on one layer type only (a bisect)
+    bool gp_fa_on_ = false;               ///< OFLM_OPEN_GPTOSS_ATTN=host turns the NPU attention off
+    bool gp_hilo_ = true;                 ///< OFLM_OPEN_GPTOSS_HILO: activations as [hi ; lo] rows, T / 2 tokens a dispatch
+    bool gp_hilo_x_ = true;               ///< OFLM_OPEN_GPTOSS_HILO_EXPERTS: the same for the experts' GEMMs alone
+    struct GpHost {                       ///< one layer's small tensors, f32 from the GGUF
+        std::vector<float> ln, post, bqkv, bo, sinks, router, router_b, bg, bu, bd;
+    };
+    std::vector<GpHost> gp_host_;
+    struct GpScratch {                    ///< reused across layers and prompts
+        std::vector<float> a, gate, up, h, y;
+    } gp_scr_;
+    void gp_load_layer(int l);
+    void gp_layer(int l, std::vector<float>& x, size_t N, size_t pos0);
+    void gp_expert(Kern& k, uint64_t e, uint64_t stride);
+    /// One GEMM dispatch in a block-prefill pipeline (OPEN-PREFILL-GPTOSS): kernel + buffer
+    /// args (w, x twin, y twin), the output buffer to read back, and the job it depends on
+    /// (dep == j: job j + 1 reads what post(j) writes, so the two take turns).
+    struct PipeJob {
+        Kern* k = nullptr;
+        std::vector<std::string> args;
+        std::string out;
+        size_t out_bytes = 0;
+        long dep = -1;
+        const char* tag = "";    ///< the step it is, for OFLM_OPEN_PIPE_LOG's table
+    };
+    /// OFLM_OPEN_PIPE_LOG: per step, the host's stage / post time and how long it waited on the NPU
+    /// (elapsed is start() to the wait's return, so it includes any host work done meanwhile)
+    struct PipeStat {
+        size_t n = 0;
+        double stage_ms = 0, post_ms = 0, blocked_ms = 0, elapsed_ms = 0;
+    };
+    std::map<std::string, PipeStat> pipe_stats_;
+    bool pipe_log_ = false;
+    /// The jobs in order, one run outstanding: job j + 1's inputs are staged while j runs and
+    /// j's outputs read while j + 1 runs, unless j + 1 reads what post(j) writes (dep == j),
+    /// when the two take turns. Neighbours alternate "#1" twins of their buffers. The host's
+    /// time blocked on the NPU, submits included, adds to wait_ms.
+    void pipeline(int l, const std::vector<PipeJob>& jobs, const std::function<void(size_t)>& stage,
+                  const std::function<void(size_t)>& post, double& wait_ms);
     // dense: the two norm weights (bf16) the host RMSNorm reads, captured from consts
     std::vector<std::vector<uint16_t>> ln_w_bf16_, post_ln_w_bf16_;
     // dense, sandwich only (gemm_block.sandwich): the two extra norms Gemma 3's chain reads,
@@ -718,6 +774,13 @@ void step_impl(int token, const float* x, bool want_logits, const int64_t* mpos,
     /// HY V3 / LFM2.5's router on the host (manifest.hpp Step::hy_route).
     void hy_route(const Step& s, int layer);
     std::map<int, std::pair<std::vector<float>, std::vector<float>>> hy_router_;  ///< per layer: F32 router, bias
+    /// GPT-OSS's router on the host (manifest.hpp Step::gptoss_route): softmax over the
+    /// top-k logits; the chosen experts' weighted down biases ride in `act` at a_bsum.
+    void gptoss_route(const Step& s, int layer);
+    struct GxRouter {
+        std::vector<float> w, bias, down_bias;  ///< F32 [E, hidden_real], [E], [E, hidden_real]
+    };
+    std::map<int, GxRouter> gx_router_;  ///< per layer, read once from the GGUF
     /// One non-run step of a layer program: hy_route on the host, else the device route.
     void host_step(const Step& s, int layer);
     void log(const std::string& s) const;

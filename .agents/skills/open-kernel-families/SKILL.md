@@ -25,6 +25,7 @@ per-family reference it builds on.
 | qwen35 | `recipes/qwen35.py` | qwen36moe's `layer_x` + dense FFN tail | `qwen35-*` | 3 linear : 1 full, gated DeltaNet, dense FFN |
 | qwen36moe | `recipes/qwen36moe.py` | `designs/layer_x/{lx,ax,ux}.py`, `ln`, `lm_head_q8` | `qwen36-35b-a3b` | MoE, two dispatches per layer |
 | lfm2 | `recipes/lfm2.py` | `designs/short_conv` + dense's attention block | `lfm2-*` | 10 short-conv : 6 full-attention |
+| gptoss | `recipes/gptoss.py` | `designs/gptoss/gx.py`, `gemv_mx4.h` | `gpt-oss-20b-gguf` | dense GQA + routed clamped-SwiGLU MoE, MXFP4 experts, decode only |
 
 `recipes/families.py` is the registry: `FAMILIES` lists what has a recipe, and
 `NOT_IMPLEMENTED` names the architectures that deliberately do not (with the
@@ -248,13 +249,42 @@ gate on correlation. Time prefill on a quiet box under the shared timing lock.
 `open_kernels/recipes/candidates/gemma3-1b.json` records the wall. `build-new-spec`
 moves such a spec to `candidates/` and names the reason.
 
-### GPT-OSS: no recipe, by name
+### GPT-OSS: recipe landed (decode), prefill still open
 
-`recipes/families.py::NOT_IMPLEMENTED` lists `gptoss`: the arithmetic is
-settled and tested (`model/replica_gptoss.py`) but no kernel computes it —
-clamped SwiGLU, biased o_proj/router/expert projections, sliding-window MoE
-composition, and expert intermediate == hidden, which the qwen36moe layout
-refuses by name (OPEN-MOE-WIDE-FF). Do not route it to the nearest recipe.
+`recipes/gptoss.py` + `designs/gptoss/gx.py` (ported from the contributor fork into
+this tree's dialect; manifest_version 8). The four walls:
+
+- clamped SwiGLU — `designs/gptoss/gen_kernels.py` generates `gx_act.cc`
+  (`w * (clip(u,-7,7)+1) * min(g,7) * sigmoid(1.702*min(g,7))`); alpha/limit are
+  family constants.
+- bias room — `GEMV_Q8_PAD_BIAS`: f32[16] per-row bias in the k-tile-0 q8 half-tile's
+  pad at 4352; mx4 tiles carry it at 2304. Default-off, so other families' builds are
+  byte-identical.
+- sliding composition — `dense_local` layers use the FULL layers' YaRN table
+  (`rope_inv_freq()`, not `local=True` — that is Gemma's law).
+- wide FF — hidden and expert width both pad to the common 64-row-band multiple
+  (2880 -> 3072), so `up == down` for the `moeroute2` patch; norms keep `LN_DIV=2880`.
+
+GGUF: arch `gpt-oss`; `expert_feed_forward_length`, `attention.sliding_window`,
+`rope.scaling.yarn_beta_fast/slow`, no truncate key (llama.cpp's YaRN truncates, so a
+GGUF-derived spec differs from the HF one in exactly that flag — different rope law,
+different hash, by design). Experts stay MXFP4 on-core (`gemv_mx4.h`, 2560 B tiles);
+attention/head are Q8_0. Pack ops `gx_q8/gx_ug[_mx4]/gx_down[_mx4]/gx_lmhead`, host step
+`gptoss_route` (softmax over top-k, weighted down-bias sum at `a_bsum`).
+
+Block prefill landed too (OPEN-PREFILL-GPTOSS, manifest_version 9): layer-major,
+q|k|v/o on gemm_bfp16 (hi/lo split), experts on its MXFP4 variant re-pointed per
+dispatch by the gxexpert patch, norms/rope/router/SwiGLU on the host, attention on
+the host or on attn_fa_gx tiers (GX_AF=0 keeps it host-side). Prefill numerics
+differ from the decode path's (bf16 GEMMs), so greedy continuations diverge while
+staying coherent — measured, not a bug. Catalogue points for gx/gp are unvalidated
+until a fixture/whole-layer gate runs at this geometry; do not ship a set that
+still needed `OPEN_KERNELS_UNVALIDATED=1` as "supported".
+
+Load-time requant: a Q4_1/Q4_0 GGUF of this geometry (i1 files) installs and loads
+— experts snap to MXFP4 levels, attention requantizes to Q8_0 tiles — but that
+snap is lossy enough to mush the experts' output. The native MXFP4 file is the
+quality path; the requant tax is paid at load, more for files farther from native.
 
 ### Qwen3.5-VL
 

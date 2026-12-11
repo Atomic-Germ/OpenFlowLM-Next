@@ -83,6 +83,11 @@ NON_SETTING_ENV_VARS = {
     # for kernel parity and timing checks, rather than model preferences.
     "OFLM_OPEN_FUSED_NORM", "OFLM_OPEN_PREFILL_PREP", "OFLM_OPEN_RUN_REUSE",
     "OFLM_OPEN_GEMM_BLOCK", "OFLM_OPEN_GEMM_BLOCK_MIN", "OFLM_OPEN_PREFILL_ROUTE",
+    # GPT-OSS block-prefill route switches: force the sequential decode prefill,
+    # choose host vs NPU prefill attention, or drop the hi/lo activation split --
+    # parity/bisect diagnostics for one family's route, never model preferences.
+    "OFLM_OPEN_GPTOSS_PREFILL", "OFLM_OPEN_GPTOSS_ATTN",
+    "OFLM_OPEN_GPTOSS_HILO", "OFLM_OPEN_GPTOSS_HILO_EXPERTS", "OFLM_OPEN_PIPE_LOG",
     "OFLM_OPEN_HOST_ATTN", "OFLM_OPEN_HOST_ATTN_DECODE",
     # bring-up probes: dump a layer's activations / a packed pool, or opt back into the
     # f32 pool twin to isolate a numerics question. Diagnostics, never a preference.

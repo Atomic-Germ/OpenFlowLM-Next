@@ -4,9 +4,9 @@
 layer, YaRN RoPE, a per-head attention sink, and a bias on nearly everything.
 
 Only the derivation runs here -- a pure function over a config dict, no model and no
-hardware. `families.family_module("gptoss")` deliberately raises: the recipe would have to
-emit kernels for the clamped-SwiGLU experts and the sinks, and emitting dense kernels that
-silently drop either is worse than refusing.
+hardware. The recipe exists now (recipes/gptoss.py, decode; the clamped-SwiGLU
+experts, the sinks and the biases are its arithmetic, ported from the contributor
+fork into this tree's dialect).
 
 The fixture is gpt-oss-20b's published geometry (24 layers, 32 experts, hidden 2880, 64
 heads over 8 kv heads at head dim 64) written in the key names a container's `config.json`
@@ -190,25 +190,61 @@ def test_an_explicit_attention_factor_wins_over_the_derived_one():
     assert ModelSpec.from_hf_config({**HF_GPTOSS_20B, "rope_scaling": sc}).rope_scale() == 1.0
 
 
-# ---- the recipe refusal (the standing rule)
+# ---- the recipe (decode)
 
 
-def test_the_family_has_no_recipe_and_says_what_is_missing():
-    """Routing a GPT-OSS spec to the dense or MoE recipe would emit kernels that drop the
-    sink and compute the wrong FFN, and report parity while doing it."""
-    with pytest.raises(NotImplementedError) as e:
-        families.family_module("gptoss")
-    msg = str(e.value)
-    for want in ("gptoss", "sink", "clamped", "bias"):
-        assert want in msg.lower(), msg
+def test_the_family_has_a_recipe_that_names_its_arithmetic():
+    """The four walls the refusal used to name -- clamped SwiGLU, bias room, sliding
+    composition, wide-FF -- are answered in recipes/gptoss.py: a generated gx_act.cc,
+    the bias in the q8 half-tile's pad, dense_local layers at the full layers' YaRN
+    table, and both 2880 widths padded to a common 3072 band multiple."""
+    import recipes.gptoss as G
+    mod = families.family_module("gptoss")
+    assert mod is G
+    spec = ModelSpec.from_hf_config(HF_GPTOSS_20B)
+    r = G.recipe(spec)
+    assert r.geo.HID == 3072 and r.geo.FF == 3072 and r.geo.HR == 2880 and r.geo.FR == 2880
+    assert spec.activation == "clamped_swiglu"
+    prog = G.programs(spec)
+    types = list(prog["layer_types"].values())
+    assert any(s.get("op") == "gptoss_route" for t in types for s in t["program"])
 
 
-def test_gptoss_is_not_in_the_recipe_list():
+def test_gptoss_is_in_the_recipe_list():
     """FAMILIES is the families that HAVE a recipe -- cache.py and the geometry tests walk
     it and call family_module on every entry."""
-    assert "gptoss" not in families.FAMILIES
+    assert "gptoss" in families.FAMILIES
     from recipes import dense as DR
     assert "gptoss" not in DR.DENSE_FAMILIES
+
+
+def test_the_gguf_header_derives_the_same_geometry():
+    """llama.cpp's converter writes expert_feed_forward_length and
+    attention.sliding_window, yarn_beta_fast/slow, and no truncate key (its YaRN
+    truncates): the GGUF builder reads those names, and every field but the rope
+    truncate flag matches the HF derivation."""
+    md = {
+        "general.architecture": "gpt-oss",
+        "gpt-oss.block_count": 24, "gpt-oss.embedding_length": 2880,
+        "gpt-oss.attention.head_count": 64, "gpt-oss.attention.head_count_kv": 8,
+        "gpt-oss.attention.key_length": 64, "gpt-oss.attention.sliding_window": 128,
+        "gpt-oss.vocab_size": 201088,
+        "gpt-oss.expert_count": 32, "gpt-oss.expert_used_count": 4,
+        "gpt-oss.expert_feed_forward_length": 2880,
+        "gpt-oss.rope.freq_base": 150000.0,
+        "gpt-oss.rope.scaling.type": "yarn", "gpt-oss.rope.scaling.factor": 32.0,
+        "gpt-oss.rope.scaling.original_context_length": 4096,
+        "gpt-oss.rope.scaling.yarn_beta_fast": 32.0, "gpt-oss.rope.scaling.yarn_beta_slow": 1.0,
+        "gpt-oss.attention.layer_norm_rms_epsilon": 1e-5,
+    }
+    a = ModelSpec.from_hf_config(HF_GPTOSS_20B)
+    b = ModelSpec.from_gguf_metadata(md)
+    da, db = a.to_dict(), b.to_dict()
+    da.pop("extra"); db.pop("extra")
+    assert {k for k in da if da[k] != db[k]} == {"rope_scaling"}
+    sa, sb = dict(da["rope_scaling"]), dict(db["rope_scaling"])
+    sa.pop("truncate"); sb.pop("truncate")
+    assert sa == sb
 
 
 def test_the_quant_role_table_knows_gpt_oss_tensor_names():

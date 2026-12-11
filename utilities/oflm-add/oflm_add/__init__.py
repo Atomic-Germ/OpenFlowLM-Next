@@ -2043,6 +2043,23 @@ def repair_config_from_gguf(target):
         "rope_theta": spec.rope_theta,
         "rms_norm_eps": spec.norm_eps,
     }
+    # The recipe's hf_config_check is the authority for what config.json must say
+    # (it is what the engine verifies at load). Spec fields alone cannot say it:
+    # GPT-OSS's intermediate_size IS its expert width (spec.moe_intermediate, with
+    # spec.intermediate == 0), so writing spec.intermediate there built a config
+    # the engine refused ("intermediate_size = 0, the kernel set was built for
+    # 2880"). Overlay the check; drop a zero intermediate_size the check does not
+    # name (the MoE recipes key their widths under moe_intermediate_size instead).
+    try:
+        from recipes.families import for_spec
+        check = for_spec(spec).hf_config_check(spec) or {}
+    except Exception:
+        check = {}
+    for k, v in check.items():
+        if v is not None:
+            built[k] = v
+    if check and "intermediate_size" not in check and built.get("intermediate_size") == 0:
+        built.pop("intermediate_size", None)
     # Qwen3-VL's M-RoPE: a text token has one position, an image token three (t, h, w), so
     # the decoder needs the section split. The GGUF states it (`rope.dimension_sections`),
     # and the engine reads it from config.json's rope_parameters (or rope_scaling) -- a
@@ -3754,11 +3771,13 @@ GGML_TYPE_NAMES = {
     # packing uses type 42; PQ2_0/PTQ1_0 (Prism fork-only) use 142/143 and
     # are deliberately NOT listed -- they have no upstream decode law.
     41: "Q1_0", 42: "Q2_0",
+    # MXFP4 (39): GPT-OSS's experts, ingested by the gx pack ops (pools.cpp).
+    39: "MXFP4",
 }
 # Tensor types the NPU packers ingest (pools.cpp std_perm_gguf for the
 # quants, put/pack_norm for the small float weights).
 GGUF_ENGINE_TYPES = {"F32", "F16", "BF16", "Q2_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0",
-                     "Q4_K", "Q5_K", "Q6_K", "IQ4_NL", "IQ4_XS"}
+                     "Q4_K", "Q5_K", "Q6_K", "IQ4_NL", "IQ4_XS", "MXFP4"}
 
 
 class _GgufTruncated(Exception):
@@ -4054,7 +4073,7 @@ def verify_gguf_choice(source, gguf_name, claimed_family):
                     "model, or pass :Q6_K.")
         return False, (f"tensors use {'/'.join(bad)} "
                        f"(e.g. {where[0]}), which the NPU packers do not ingest "
-                       "(have F32/F16/BF16/Q2_0/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K/"
+                       "(have F32/F16/BF16/Q2_0/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K/MXFP4/"
                        "IQ4_NL/IQ4_XS)." + hint)
     # llama.cpp's quantizers MIX types by importance: the body at the named quant,
     # the output projection and the attention V at a finer one (a Q4_1 file holds

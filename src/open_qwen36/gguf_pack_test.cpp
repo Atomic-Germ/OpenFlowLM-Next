@@ -9,6 +9,7 @@
 ///
 ///     cmake -S . -B build && cmake --build build && ctest --test-dir build
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -988,6 +989,190 @@ int main() {
         }
         std::printf("%s split GGUF (Unsloth 0-based split.no)\n", badzero ? "FAIL" : "ok");
         if (badzero) return 1;
+    }
+
+    // ---- GPT-OSS gx ops (OPEN-FAMILY-GPTOSS): gx_q8 (Q8_0 + bias-in-pad), gx_ug_mx4
+    // (MXFP4 experts as mx4 half-tiles) and gx_lmhead (Q8_0 -> f32-scale chunks) must
+    // dequantize to the GGUF tensors' values under the laws gemv_q8.h / gemv_mx4.h /
+    // lm_head_q8.h document -- the same laws recipes/gptoss_pack.py writes in NumPy.
+    {
+        bool bad = false;
+        Blocks q8 = make_blocks(128, 512, "Q8_0", rng);          // attn_q-shaped
+        std::vector<float> qbias(128);
+        for (float& v : qbias) v = 0.01f * (rng() % 200) - 1.f;
+        std::vector<uint8_t> bias_bytes(128 * 4);
+        std::memcpy(bias_bytes.data(), qbias.data(), bias_bytes.size());
+        GgufFile gx(write_gguf_tensors(dir, "test-gx.gguf",
+            {{"blk.0.attn_q.weight", {512, 128}, 8, q8.bytes},
+             {"blk.0.attn_q.bias", {128}, 0, bias_bytes}}));
+        PackOp op;
+        op.op = "gx_q8"; op.tensor = "blk.0.attn_q.weight"; op.bias = "blk.0.attn_q.bias";
+        op.rows = 128; op.in_dim = 512; op.dst = 0;
+        std::vector<uint8_t> pool(2 * 8 * 5120, 0xEE);           // 2 bands x 8 half-tiles
+        pools::apply(op, gx, 0, pool.data(), pool.size(), 5120);
+        auto q8_value = [&](size_t r, size_t k) -> float {
+            const size_t b = r / 64, part = (r % 64) / 16, r2 = r % 16, kt = k / 256, kb = (k % 256) / 32, i = k % 32;
+            const uint8_t* t = pool.data() + ((b * 2 + kt) * 4 + part) * 5120;
+            uint16_t sb; std::memcpy(&sb, t + 2 * (kb * 16 + r2), 2);
+            return static_cast<float>(static_cast<int8_t>(t[256 + (kb * 32 + i) * 16 + r2])) * bf16_to_f32(sb);
+        };
+        for (size_t r = 0; r < 128 && !bad; ++r)
+            for (size_t k = 0; k < 512; ++k) {
+                const uint8_t* src = q8.bytes.data() + (r * 16 + k / 32) * 34;
+                uint16_t dh; std::memcpy(&dh, src, 2);
+                const float want = static_cast<float>(static_cast<int8_t>(src[2 + k % 32])) *
+                                   bf16_to_f32(f32_to_bf16(fp16_to_f32(dh)));
+                if (f32_bits(q8_value(r, k)) != f32_bits(want)) {
+                    std::printf("FAIL gx_q8 value r%zu k%zu\n", r, k); bad = true; break;
+                }
+            }
+        for (size_t r = 0; r < 128 && !bad; ++r) {               // bias: k-tile-0 tiles only
+            const size_t b = r / 64, part = (r % 64) / 16, r2 = r % 16;
+            const uint8_t* t = pool.data() + (b * 8 + part) * 5120 + 4352;
+            float got; std::memcpy(&got, t + 4 * r2, 4);
+            if (f32_bits(got) != f32_bits(qbias[r])) { std::printf("FAIL gx_q8 bias r%zu\n", r); bad = true; }
+            const uint8_t* t1 = pool.data() + (b * 8 + 4 + part) * 5120 + 4352;
+            for (int j = 0; j < 64; ++j) if (t1[j]) { std::printf("FAIL gx_q8 bias pad nonzero r%zu\n", r); bad = true; break; }
+        }
+
+        // MXFP4 experts: [cols, rows, experts], e8m0 exponent + 16 nibble bytes per 32.
+        const unsigned ER = 64, EC = 256;
+        auto mxfp4_bytes = [&](std::mt19937_64& r2) {
+            std::vector<uint8_t> b(static_cast<size_t>(1) * ER * EC / 32 * 17);
+            for (size_t i = 0; i < ER * EC / 32; ++i) {
+                b[i * 17] = static_cast<uint8_t>(118 + r2() % 16);
+                for (int j = 1; j < 17; ++j) b[i * 17 + j] = static_cast<uint8_t>(r2() % 256);
+            }
+            return b;
+        };
+        static const int8_t kMx4Code[16] = {0, 1, 2, 3, 4, 6, 8, 12, -12, 0, -8, -6, -4, -3, -2, -1};
+        std::vector<uint8_t> upb = mxfp4_bytes(rng), gateb = mxfp4_bytes(rng);
+        { const auto u2 = mxfp4_bytes(rng); upb.insert(upb.end(), u2.begin(), u2.end()); }
+        { const auto g2 = mxfp4_bytes(rng); gateb.insert(gateb.end(), g2.begin(), g2.end()); }
+        std::vector<float> upbias(2 * ER), gatebias(2 * ER);
+        for (float& v : upbias) v = 0.02f * (rng() % 100) - 1.f;
+        for (float& v : gatebias) v = 0.02f * (rng() % 100) - 1.f;
+        auto f32bytes = [](const std::vector<float>& v) {
+            std::vector<uint8_t> b(v.size() * 4);
+            std::memcpy(b.data(), v.data(), b.size());
+            return b;
+        };
+        GgufFile gm4(write_gguf_tensors(dir, "test-gx-mx4.gguf",
+            {{"blk.0.ffn_up_exps.weight", {EC, ER, 2}, 39, upb},
+             {"blk.0.ffn_gate_exps.weight", {EC, ER, 2}, 39, gateb},
+             {"blk.0.ffn_up_exps.bias", {ER, 2}, 0, f32bytes(upbias)},
+             {"blk.0.ffn_gate_exps.bias", {ER, 2}, 0, f32bytes(gatebias)}}));
+        PackOp ug;
+        ug.op = "gx_ug_mx4"; ug.up = "blk.0.ffn_up_exps.weight"; ug.gate = "blk.0.ffn_gate_exps.weight";
+        ug.up_bias = "blk.0.ffn_up_exps.bias"; ug.gate_bias = "blk.0.ffn_gate_exps.bias";
+        ug.experts = 2; ug.rows = ER; ug.in_dim = EC; ug.expert_bytes = 2 * 4 * 2560; ug.dst = 0;
+        std::vector<uint8_t> epool(2 * static_cast<size_t>(ug.expert_bytes), 0xEE);
+        pools::apply(ug, gm4, 0, epool.data(), epool.size(), 5120);
+        auto mx4_value = [&](const uint8_t* base, size_t r, size_t k) -> float {
+            const size_t part = r / 16, r2 = r % 16, kb = k / 32, g = kb / 2, kbp = kb % 2;
+            const uint8_t* t = base + part * 2560;               // one k-tile (EC = 256)
+            uint16_t sb; std::memcpy(&sb, t + 576 * g + 2 * (kbp * 16 + r2), 2);
+            const size_t j = (k % 8) * 8 + r2 % 8;
+            const uint8_t* oct = t + 576 * g + 64 + 256 * kbp + ((k % 32) / 8) * 64 + (r2 / 8) * 32;
+            const uint8_t byte = oct[j / 2];
+            const int nib = (j % 2) ? byte >> 4 : byte & 15;
+            return static_cast<float>(kMx4Code[nib]) * bf16_to_f32(sb);
+        };
+        auto mxfp4_value = [&](const std::vector<uint8_t>& b, size_t e, size_t r, size_t k) -> float {
+            const size_t per = ER * EC / 32 * 17;
+            const size_t blk = (r * (EC / 32) + k / 32) * 17;
+            const uint8_t* p = b.data() + e * per + blk;
+            const int nib = (k % 32 < 16) ? (p[1 + k % 16] & 15) : (p[1 + k % 16] >> 4);
+            return static_cast<float>(kMx4Code[0] * 0 + [&] {
+                static const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+                return kv[nib];
+            }()) * std::ldexp(1.f, static_cast<int>(p[0]) - 128);
+        };
+        for (size_t e = 0; e < 2 && !bad; ++e)
+            for (size_t r = 0; r < ER && !bad; ++r)
+                for (size_t k = 0; k < EC; ++k) {
+                    const float wu = mx4_value(epool.data() + e * ug.expert_bytes, r, k);
+                    const float wg = mx4_value(epool.data() + e * ug.expert_bytes + 10240, r, k);
+                    if (f32_bits(wu) != f32_bits(mxfp4_value(upb, e, r, k)) ||
+                        f32_bits(wg) != f32_bits(mxfp4_value(gateb, e, r, k))) {
+                        std::printf("FAIL gx_ug_mx4 e%zu r%zu k%zu\n", e, r, k); bad = true; break;
+                    }
+                }
+        for (size_t e = 0; e < 2 && !bad; ++e)                   // expert biases at tile pad 2304
+            for (size_t r = 0; r < ER; ++r) {
+                const size_t part = r / 16, r2 = r % 16;
+                float bu, bg;
+                std::memcpy(&bu, epool.data() + e * ug.expert_bytes + part * 2560 + 2304 + 4 * r2, 4);
+                std::memcpy(&bg, epool.data() + e * ug.expert_bytes + 10240 + part * 2560 + 2304 + 4 * r2, 4);
+                if (f32_bits(bu) != f32_bits(upbias[e * ER + r]) || f32_bits(bg) != f32_bits(gatebias[e * ER + r])) {
+                    std::printf("FAIL gx_ug_mx4 bias e%zu r%zu\n", e, r); bad = true; break;
+                }
+            }
+
+        // Q4_1 experts (an i1 GGUF) requantize into the same mx4 tiles: every packed
+        // value lands within one e2m1 level step of the decoded source value.
+        {
+            Blocks qup = make_blocks(ER * 2, EC, "Q4_1", rng), qgate = make_blocks(ER * 2, EC, "Q4_1", rng);
+            GgufFile gq4(write_gguf_tensors(dir, "test-gx-q41.gguf",
+                {{"blk.0.ffn_up_exps.weight", {EC, ER, 2}, 3, qup.bytes},
+                 {"blk.0.ffn_gate_exps.weight", {EC, ER, 2}, 3, qgate.bytes},
+                 {"blk.0.ffn_up_exps.bias", {ER, 2}, 0, f32bytes(upbias)},
+                 {"blk.0.ffn_gate_exps.bias", {ER, 2}, 0, f32bytes(gatebias)}}));
+            std::vector<uint8_t> qpool(2 * static_cast<size_t>(ug.expert_bytes), 0xEE);
+            pools::apply(ug, gq4, 0, qpool.data(), qpool.size(), 5120);
+            auto tile_scale = [&](const uint8_t* base, size_t r, size_t k) {
+                const size_t part = r / 16, r2 = r % 16, kb = k / 32, g = kb / 2, kbp = kb % 2;
+                uint16_t sb; std::memcpy(&sb, base + part * 2560 + 576 * g + 2 * (kbp * 16 + r2), 2);
+                return bf16_to_f32(sb);
+            };
+            for (size_t e = 0; e < 2 && !bad; ++e)
+                for (size_t r = 0; r < ER && !bad; ++r)
+                    for (size_t k = 0; k < EC; ++k) {
+                        const uint8_t* ub_ = qpool.data() + e * ug.expert_bytes;
+                        const float want = qup.values[(e * ER + r) * EC + k];
+                        const float got = mx4_value(ub_, r, k);
+                        if (std::fabs(got - want) > 2.0f * tile_scale(ub_, r, k) + 1e-6f) {
+                            std::printf("FAIL gx_ug_mx4 q4_1 requant e%zu r%zu k%zu got %g want %g\n", e, r, k, got, want);
+                            bad = true; break;
+                        }
+                    }
+        }
+
+        // Q4_1 attention (the i1 GGUFs store attn at Q4_1) requantizes to q8 tiles:
+        // every packed value within half a code of the decoded source value.
+        {
+            Blocks q4 = make_blocks(128, 512, "Q4_1", rng);
+            GgufFile gq(write_gguf_tensors(dir, "test-gx-q41-attn.gguf",
+                {{"blk.0.attn_q.weight", {512, 128}, 3, q4.bytes},
+                 {"blk.0.attn_q.bias", {128}, 0, bias_bytes}}));
+            PackOp qo;
+            qo.op = "gx_q8"; qo.tensor = "blk.0.attn_q.weight"; qo.bias = "blk.0.attn_q.bias";
+            qo.rows = 128; qo.in_dim = 512;
+            std::vector<uint8_t> qpool2(2 * 8 * 5120, 0xEE);
+            pools::apply(qo, gq, 0, qpool2.data(), qpool2.size(), 5120);
+            for (size_t r = 0; r < 128 && !bad; ++r)
+                for (size_t k = 0; k < 512; ++k) {
+                    const size_t b = r / 64, part = (r % 64) / 16, r2 = r % 16, kt = k / 256, kb = (k % 256) / 32, i = k % 32;
+                    const uint8_t* t = qpool2.data() + ((b * 2 + kt) * 4 + part) * 5120;
+                    uint16_t sb; std::memcpy(&sb, t + 2 * (kb * 16 + r2), 2);
+                    const float sc = bf16_to_f32(sb);
+                    const float got = static_cast<float>(static_cast<int8_t>(t[256 + (kb * 32 + i) * 16 + r2])) * sc;
+                    const float want = q4.values[r * 512 + k];
+                    if (std::fabs(got - want) > 0.51f * sc + 1e-6f) {
+                        std::printf("FAIL gx_q8 q4_1 requant r%zu k%zu got %g want %g\n", r, k, got, want);
+                        bad = true; break;
+                    }
+                }
+        }
+
+        {   // embed_row pads a narrower stored row with exact zeros (2880 in a 3072 lane)
+            std::vector<float> wide(1024, -1.f);
+            gx.embed_row("blk.0.attn_q.weight", 0, 1024, wide.data());
+            for (size_t i = 512; i < 1024 && !bad; ++i)
+                if (wide[i] != 0.0f) { std::printf("FAIL embed_row pad at %zu\n", i); bad = true; }
+        }
+
+        std::printf("%s GPT-OSS gx pack ops (gx_q8 bias-in-pad, gx_ug_mx4 experts)\n", bad ? "FAIL" : "ok");        if (bad) return 1;
     }
 
     std::printf("GGUF-PACK OK\n");

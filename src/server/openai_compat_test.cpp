@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -183,15 +184,28 @@ static void test_model_error() {
 // ---------------------------------------------------------------------------
 // is_chat_model: the predicate the server asks BEFORE it evicts. Reads the real
 // model_list.json, because the whole defect was that the catalogue and the engine
-// families disagree and only the catalogue was consulted.
+// families disagree and only the catalogue was consulted. The shipped list no
+// longer curates chat LLMs (oflm add installs those; the list is a mechanical
+// catalogue), so the chat-positive cases run against a fixture list written
+// here -- the predicate, not the curation, is what is under test.
 // ---------------------------------------------------------------------------
 static void test_is_chat_model(const std::string& list_path) {
     std::printf("\n-- is_chat_model (%s) --\n", list_path.c_str());
     std::string path = list_path, exe_dir = ".";   // the ctor takes non-const references
     model_list ml(path, exe_dir);
 
-    ok(ml.is_model_supported("llama3.2:1b"), "precondition: llama3.2:1b is in the list");
-    ok(is_chat_model("llama3.2:1b", ml), "llama3.2:1b IS a chat model");
+    // A one-chat-model catalogue in the shipped list's own shape.
+    const fs::path fixture = fs::temp_directory_path() / "oflm_openai_compat_fixture.json";
+    {
+        std::ofstream out(fixture);
+        out << R"({"model_path":"models","models":{"llama3.2":{"1b":{"name":"Llama-3.2-1B-NPU2",)"
+               R"("size":1000000000,"details":{"family":"llama3"}}}}})";
+    }
+    std::string fixture_path = fixture.string(), fixture_dir = ".";
+    model_list ml_fixture(fixture_path, fixture_dir);
+
+    ok(ml_fixture.is_model_supported("llama3.2:1b"), "precondition: llama3.2:1b is in the list");
+    ok(is_chat_model("llama3.2:1b", ml_fixture), "llama3.2:1b IS a chat model");
 
     // The GGUF-direct LFM hybrids (oflm add writes their GGUF architecture into
     // details.family) resolve to the generic LFM2 adapter. A missing entry here
@@ -222,26 +236,33 @@ static void test_is_chat_model(const std::string& list_path) {
     //
     // The bare tag is DISCOVERED rather than named, so this cannot quietly skip
     // when the catalogue changes (it already did once: the hardcoded "granite" is
-    // not in this build's list).
+    // not in this build's list). The shipped list curates no chat LLMs any more,
+    // so discovery falls back to the fixture catalogue above.
     std::string bare;
+    model_list* cat = &ml;
     for (const auto& t : ml.all_tags)
         if (t.find(':') == std::string::npos && is_chat_model(t, ml)) { bare = t; break; }
+    if (bare.empty()) {
+        cat = &ml_fixture;
+        for (const auto& t : ml_fixture.all_tags)
+            if (t.find(':') == std::string::npos && is_chat_model(t, ml_fixture)) { bare = t; break; }
+    }
     ok(!bare.empty(), "the catalogue has at least one bare chat tag to test with");
     if (!bare.empty()) {
-        const std::string resolved = ml.rectify_model_tag(bare);
+        const std::string resolved = cat->rectify_model_tag(bare);
         std::printf("      using bare tag \"%s\" -> \"%s\"\n", bare.c_str(), resolved.c_str());
         ok(resolved.find(':') != std::string::npos, "a bare tag resolves to <type>:<size>");
-        eq(ml.cut_tag("Ollama/" + resolved), resolved, "cut_tag strips a client prefix");
-        eq(ml.rectify_model_tag(bare), ml.rectify_model_tag(resolved),
+        eq(cat->cut_tag("Ollama/" + resolved), resolved, "cut_tag strips a client prefix");
+        eq(cat->rectify_model_tag(bare), cat->rectify_model_tag(resolved),
            "a bare tag and its resolved form normalise to ONE string");
-        eq(ml.rectify_model_tag(ml.cut_tag("Ollama/" + bare)), resolved,
+        eq(cat->rectify_model_tag(cat->cut_tag("Ollama/" + bare)), resolved,
            "...and so does the prefixed spelling");
-        ok(is_chat_model(resolved, ml), "the normalised tag is still a chat model");
+        ok(is_chat_model(resolved, *cat), "the normalised tag is still a chat model");
         // The exact lookup that made the prefixed spelling read as unknown.
-        ok(!ml.is_model_supported("Ollama/" + resolved),
+        ok(!cat->is_model_supported("Ollama/" + resolved),
            "is_model_supported() alone still rejects the prefixed spelling -- which is "
            "why ensure_model_loaded() must normalise BEFORE it asks");
-        ok(ml.is_model_supported(ml.cut_tag("Ollama/" + resolved)),
+        ok(cat->is_model_supported(cat->cut_tag("Ollama/" + resolved)),
            "...and accepts it once normalised");
     }
 }

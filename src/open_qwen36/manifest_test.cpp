@@ -407,13 +407,13 @@ int main(int argc, char** argv) {
     bad = ok; bad["num_hidden_layers"] = 24;
     refused(m, bad, "num_hidden_layers", "a 24-layer slice config is refused (the manifest is the 40-layer set)");
 
-    // ---- a broken manifest
-    json j = json::parse(std::string("{\"manifest_version\": 8}"));
+    // ---- a broken manifest (version 9 is GPT-OSS block prefill; 10 is beyond every engine)
+    json j = json::parse(std::string("{\"manifest_version\": 10}"));
     try {
         Manifest::parse(j, "broken");
-        check(false, "manifest_version 8 is refused");
+        check(false, "manifest_version 10 is refused");
     } catch (const std::runtime_error& e) {
-        check(std::string(e.what()).find("manifest_version 8") != std::string::npos, std::string("manifest_version 8 is refused: ") + e.what());
+        check(std::string(e.what()).find("manifest_version 10") != std::string::npos, std::string("manifest_version 10 is refused: ") + e.what());
     }
     // OPEN-MANIFEST: the bf16 GEMM pool op needs version 3, and one weight reads one format
     auto bf16_weight = [](json& j, int version, bool mixed) {

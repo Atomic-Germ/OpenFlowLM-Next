@@ -40,7 +40,7 @@ target_link_directories(open_qwen36_cli PRIVATE "${XRT_LIB_DIR}")
 target_link_libraries(open_qwen36_cli PRIVATE xrt_coreutil)
 
 add_executable(manifest_test manifest_test.cpp manifest.cpp ../gguf/gguf_file.cpp q4nx_file.cpp)
-add_executable(gguf_pack_test gguf_pack_test.cpp ../gguf/gguf_file.cpp pools.cpp manifest.cpp q4nx_file.cpp)
+add_executable(gguf_pack_test gguf_pack_test.cpp ../gguf/gguf_file.cpp pools.cpp manifest.cpp q4nx_file.cpp block_host.cpp)
 foreach(t gguf_pack_test)
     target_include_directories(${t} PRIVATE ${_inc})
 endforeach()
@@ -71,7 +71,7 @@ endif()
 
 # block_host.cpp uses AVX2/FMA intrinsics in both targets. The parent app and
 # Windows build.cmd already enable them; the standalone CMake build must too.
-foreach(t open_qwen36_cli block_host_test)
+foreach(t open_qwen36_cli block_host_test gguf_pack_test)
     target_link_libraries(${t} PRIVATE OpenMP::OpenMP_CXX)
     if(MSVC)
         target_compile_options(${t} PRIVATE /arch:AVX2)

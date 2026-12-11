@@ -1394,6 +1394,105 @@ def _gptoss_hf(cfg: Mapping[str, Any], real_vocab: int | None) -> ModelSpec:
     )
 
 
+def _gptoss_gguf(md: Mapping[str, Any]) -> ModelSpec:
+    """GPT-OSS from the GGUF header (llama.cpp's `gpt-oss` arch), the same fields
+    `_gptoss_hf` derives from config.json.
+
+    The converter writes `intermediate_size` as `expert_feed_forward_length`
+    (there is no dense FFN) and the window as `attention.sliding_window`; the
+    per-layer pattern is not a header key, so the HF law applies: sliding
+    first, alternating. A `attention.sliding_window_pattern` list, when a
+    converter writes one, wins over that default. YaRN rides the standard
+    `rope.scaling.*` keys; a non-yarn type is refused by name, as in the HF
+    builder, never silently dropped. A header with no scaling derives
+    `rope_scaling=None` -- the file is the authority, and a different rope law
+    is a different geometry (the translategemma lesson), not a defect here.
+    """
+    a = md["general.architecture"]
+
+    def k(name: str):
+        return _need(md, f"{a}.{name}", "GGUF metadata")
+
+    n = _spec_layers(md, a, k("block_count"))
+    heads = k("attention.head_count")
+    hidden = k("embedding_length")
+    vocab = md.get(f"{a}.vocab_size")
+    if vocab is None:
+        toks = md.get("tokenizer.ggml.tokens")
+        if toks is None:
+            raise SpecError(f"GGUF metadata lacks '{a}.vocab_size' and 'tokenizer.ggml.tokens'")
+        vocab = len(toks)
+    if f"{a}.attention.key_length" in md:
+        hd = md[f"{a}.attention.key_length"]
+    elif hidden % heads:
+        raise SpecError(f"gptoss: no attention.key_length in GGUF metadata and embedding_length "
+                        f"{hidden} is not a multiple of attention.head_count {heads}")
+    else:
+        hd = hidden // heads
+    window = int(md.get(f"{a}.attention.sliding_window", 0) or 0)
+    pattern = md.get(f"{a}.attention.sliding_window_pattern")
+    if isinstance(pattern, (list, tuple)):
+        if len(pattern) != n:
+            raise SpecError(f"gptoss: attention.sliding_window_pattern has {len(pattern)} entries, "
+                            f"block_count is {n}")
+        layers = tuple(DENSE_LOCAL if bool(p) else DENSE for p in pattern)
+    else:
+        layers = tuple(DENSE_LOCAL if l % 2 == 0 else DENSE for l in range(n))
+    if DENSE_LOCAL in layers and window <= 0:
+        raise SpecError("gptoss: the sliding layers need a positive 'attention.sliding_window'")
+    scaling = None
+    stype = md.get(f"{a}.rope.scaling.type")
+    if stype is not None and stype != "yarn":
+        raise SpecError(f"gptoss: rope.scaling.type {stype!r} is not supported (yarn only)")
+    if stype == "yarn" or f"{a}.rope.scaling.factor" in md:
+        if f"{a}.rope.scaling.factor" not in md:
+            raise SpecError("gptoss: yarn rope.scaling lacks 'rope.scaling.factor'")
+        orig = md.get(f"{a}.rope.scaling.original_context_length",
+                      md.get(f"{a}.rope.scaling.original_max_position_embeddings"))
+        if orig is None:
+            raise SpecError("gptoss: yarn rope.scaling lacks "
+                            "'rope.scaling.original_context_length'")
+        # llama.cpp's converter writes yarn_beta_fast / yarn_beta_slow (verified
+        # against ggml-org's gpt-oss-20b-MXFP4.gguf header) and no truncate key:
+        # its YaRN ramp truncates, which is the `True` default. A config with
+        # truncate=false therefore derives a *different* spec from its GGUF --
+        # correct here: the rope law is part of the geometry, and the file wins.
+        scaling = {"rope_type": "yarn", "factor": float(md[f"{a}.rope.scaling.factor"]),
+                   "beta_fast": float(md.get(f"{a}.rope.scaling.yarn_beta_fast",
+                                             md.get(f"{a}.rope.scaling.beta_fast", 32))),
+                   "beta_slow": float(md.get(f"{a}.rope.scaling.yarn_beta_slow",
+                                             md.get(f"{a}.rope.scaling.beta_slow", 1))),
+                   "truncate": bool(md.get(f"{a}.rope.scaling.truncate", True)),
+                   "original_max_position_embeddings": int(orig)}
+        if f"{a}.rope.scaling.attention_factor" in md:
+            scaling["attention_factor"] = float(md[f"{a}.rope.scaling.attention_factor"])
+    return ModelSpec(
+        family="gptoss",
+        hidden=hidden,
+        num_layers=n,
+        layer_types=layers,
+        vocab=vocab,
+        real_vocab=int(md.get(f"{a}.vocab_size_unpadded", vocab)),
+        num_heads=heads,
+        num_kv_heads=k("attention.head_count_kv"),
+        head_dim=hd,
+        rotary_dim=md.get(f"{a}.rope.dimension_count", hd),
+        rope_theta=float(k("rope.freq_base")),
+        rope_scaling=scaling,
+        sliding_window=window,
+        qk_norm=False,
+        attn_gate=False,
+        intermediate=0,
+        activation="clamped_swiglu",
+        num_experts=k("expert_count"),
+        experts_per_tok=k("expert_used_count"),
+        moe_intermediate=k("expert_feed_forward_length"),
+        norm_eps=float(md.get(f"{a}.attention.layer_norm_rms_epsilon", 1e-5)),
+        quant="q4_1",
+        extra={"architecture": a, "source": "gguf"},
+    )
+
+
 def _phi3_hf(cfg: Mapping[str, Any], real_vocab: int | None) -> ModelSpec:
     """Phi-3 / Phi-4-mini: GQA without q/k norms, a PARTIAL rotation (`partial_rotary_factor`
     of the head, 96 of 128 on Phi-4-mini), longrope scaling (a short and a long factor list
@@ -2367,7 +2466,8 @@ GGUF_FAMILIES = {"qwen35moe": _qwen36moe_gguf, "qwen3next": _qwen36moe_gguf, "qw
                  # The LFM hybrids: one head_count_kv entry per layer (0 = short conv) is
                  # the layer law, and lfm3's sliding_window_pattern adds the third kind.
                  "lfm2": _lfm2_gguf, "lfm2moe": _lfm2moe_gguf, "lfm3": _lfm3_gguf,
-    "nanbeige": "_llama3_gguf",  # oflm dev register-alias
+    "gpt-oss": _gptoss_gguf,
+     "nanbeige": _llama3_gguf,  # oflm dev register-alias
 }
 _FAMILY_OF = {_qwen36moe_hf: "qwen36moe", _qwen36moe_gguf: "qwen36moe", _qwen35_hf: "qwen35",
               _qwen35_gguf: "qwen35",
@@ -2379,7 +2479,7 @@ _FAMILY_OF = {_qwen36moe_hf: "qwen36moe", _qwen36moe_gguf: "qwen36moe", _qwen35_
               _granite_hf: "granite", _granite_gguf: "granite", _phi3_hf: "phi3",
               _lfm2_hf: "lfm2", _lfm2moe_hf: "lfm2moe", _lfm3_hf: "lfm3",
               _lfm2_gguf: "lfm2", _lfm2moe_gguf: "lfm2moe", _lfm3_gguf: "lfm3",
-              _gptoss_hf: "gptoss", _k2_hf: "k2",
+              _gptoss_hf: "gptoss", _gptoss_gguf: "gptoss", _k2_hf: "k2",
               _gemma4_hf: "gemma4", _gemma4_unsupported: "gemma4", _gemma4_gguf: "gemma4"}
 
 

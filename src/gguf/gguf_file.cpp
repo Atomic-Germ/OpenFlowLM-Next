@@ -109,6 +109,7 @@ uint64_t gguf_type_bytes(uint32_t t, uint64_t values) {
         case 14: return values / 256 * 210;               // q6_k
         case 13: return values / 256 * 176;               // q5_k
         case 20: return values / 32 * 18;                 // iq4_nl
+        case 39: return values / 32 * 17;                 // mxfp4 (e8m0 exponent + 16 nibble bytes; GPT-OSS's experts)
         case 23: return values / 256 * 136;               // iq4_xs
         default: return 0;                                // unsupported
     }
@@ -294,6 +295,7 @@ const char* GgufFile::type_name(Type t) {
         case Type::I32: return "I32"; case Type::I64: return "I64"; case Type::F64: return "F64";
         case Type::IQ1_M: return "IQ1_M"; case Type::BF16: return "BF16";
         case Type::Q1_0: return "Q1_0"; case Type::Q2_0: return "Q2_0";
+        case Type::MXFP4: return "MXFP4";
     }
     return "type?";
 }
@@ -1004,6 +1006,14 @@ void GgufFile::dequant_row(const TensorInfo& t, size_t row, size_t dim, float* o
 void GgufFile::embed_row(const std::string& name, size_t row, size_t dim, float* out) const {
     const TensorInfo& t = tensor(name);
     const uint64_t cols = t.dims[0];               // fastest dim: the hidden size
+    if (cols < dim) {
+        // A width padded past the model's (GPT-OSS: 2880 stored lanes in a 3072-wide
+        // residual): the stored values, then exact zeros -- the norm's LN_DIV keeps
+        // the mean over the real width, and the padded lanes stay zero by construction.
+        embed_row(name, row, static_cast<size_t>(cols), out);
+        std::fill(out + cols, out + dim, 0.0f);
+        return;
+    }
     if (cols != dim) fail(name + " has " + std::to_string(cols) + " cols, the row wants " + std::to_string(dim));
     // A row index is a FLAT row of the tensor: for a 2-D [rows, cols] it is dims[1], but a
     // MoE expert tensor is 3-D ([in, n, experts]) and its rows are n * experts. Counting

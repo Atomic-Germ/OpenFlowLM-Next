@@ -44,7 +44,16 @@ def update_frozen_hash(path: Path, filename: str, spec_hash: str) -> str:
     lines = path.read_text().splitlines(keepends=True)
     entries = [i for i, ln in enumerate(lines) if HASH_ENTRY.match(ln)]
     if not entries:
-        raise SystemExit(f"register-spec: no frozen hash entries found in {path}")
+        # An emptied frozen map (the 0.1.0 tree ships `frozen = {}`): seed it
+        # with this entry instead of refusing -- registration is a build step,
+        # and a full sweep registers every shipped spec the same way.
+        start = next((i for i, ln in enumerate(lines) if "frozen = {" in ln), None)
+        if start is None:
+            raise SystemExit(f"register-spec: no frozen hash entries found in {path} "
+                             f"and no `frozen = {{` dict to seed")
+        lines.insert(start + 1, f'        "{filename}": "{spec_hash}",\n')
+        path.write_text("".join(lines))
+        return "registered (seeded empty frozen map)"
     for i in entries:
         m = HASH_ENTRY.match(lines[i])
         if m["name"] == filename:

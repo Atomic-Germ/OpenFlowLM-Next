@@ -38,6 +38,16 @@ BFP16_MANIFEST_VERSION = 5
 GLU_MANIFEST_VERSION = 6
 # 6 plus OPEN-PREFILL-GLUE-PREP: every attn_fa stream takes a fourth buffer, which an engine that reads 6 would not pass
 PREP_MANIFEST_VERSION = 7
+# 7 plus GPT-OSS (OPEN-FAMILY-GPTOSS): the `gptoss_route` host step and the gx_* pack ops
+# (gx_q8 / gx_ug[_mx4] / gx_down[_mx4] / gx_lmhead). An engine that reads 7 has no gx packer
+# and no GPT-OSS router, so it must refuse by name. Appended at the end of the ladder: no
+# existing version's meaning moves.
+GPTOSS_MANIFEST_VERSION = 8
+# 8 plus the GPT-OSS block prefill (OPEN-PREFILL-GPTOSS): the `gptoss_prefill` section
+# (gp_* GEMM kernels, gp_bfp16/gp_mx4 pack ops, the gxexpert patch). An engine that
+# reads 8 would run a prefill prompt token-by-token and never notice the section --
+# wrong answers at block-prefill speed claims, so it refuses by name instead.
+GPTOSS_PREFILL_MANIFEST_VERSION = 9
 
 
 def has_attn_fa_prep(layer_types: dict) -> bool:
@@ -71,6 +81,18 @@ def has_bfp16_route(layer_types: dict) -> bool:
                for key in ("weights", "shared_weights", "ffn_weights")
                for w in (g.get(key) or {}).values()
                for op in w.get("pack", []))
+
+
+def has_gptoss_route(layer_types: dict) -> bool:
+    return any(st.get("op") == "gptoss_route"
+               for lt in layer_types.values()
+               for st in lt.get("program", []))
+
+
+def has_gx_pack_op(layer_types: dict) -> bool:
+    return any(op.get("op", "").startswith("gx_")
+               for lt in layer_types.values()
+               for op in (lt.get("pack") or {}).get("pool", []))
 
 
 def has_split_step(layer_types: dict) -> bool:
@@ -107,6 +129,8 @@ def manifest(spec: ModelSpec, max_ctx: int = 4096, key: str | None = None) -> di
     }
     if "rows" in prog:
         m["rows"] = prog["rows"]
+    if "gptoss_prefill" in prog:
+        m["gptoss_prefill"] = prog["gptoss_prefill"]
     plan = F.pack_plan(spec)
     for lt, d in plan.pop("layer_types").items():
         m["layer_types"][lt]["pack"] = d
@@ -139,6 +163,11 @@ def manifest(spec: ModelSpec, max_ctx: int = 4096, key: str | None = None) -> di
         m["manifest_version"] = GLU_MANIFEST_VERSION
     if has_attn_fa_prep(m["layer_types"]):
         m["manifest_version"] = PREP_MANIFEST_VERSION
+    if has_gptoss_route(m["layer_types"]) or has_gx_pack_op(m["layer_types"]) or \
+            any(op.get("op", "").startswith("gx_") for op in m["pack"]["lm_head"]["ops"]):
+        m["manifest_version"] = GPTOSS_MANIFEST_VERSION
+    if "gptoss_prefill" in m:
+        m["manifest_version"] = GPTOSS_PREFILL_MANIFEST_VERSION
     # A family whose GGUF view is the manifest itself (LFM2.5 / LFM3: there is no q4nx
     # container) and whose per-layer type names are not the spec's raw names.
     finalize = getattr(F, "finalize_gguf_manifest", None)

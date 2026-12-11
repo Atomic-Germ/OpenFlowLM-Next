@@ -49,6 +49,11 @@ target_compile_definitions(test_downloader_pinning PRIVATE
     __OFLM_VERSION__="0.9.34"
     __NPU_VERSION__="32.0.203.304"
     DISABLE_ABI_CHECK=1)
+# typedef.hpp's bf16o_fp32 is an AVX intrinsic: without flags this TU warns
+# (-Wpsabi: AVX vector return without AVX enabled changes the ABI).
+if(NOT WIN32)
+    target_compile_options(test_downloader_pinning PRIVATE -mavx -mavx2)
+endif()
 
 if(WIN32)
     target_link_directories(test_downloader_pinning PRIVATE "${XRT_INCLUDE_DIR}/../lib")
