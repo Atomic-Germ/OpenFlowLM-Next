@@ -23,6 +23,7 @@
 #include <ctime>
 #include <filesystem>
 #include "server.hpp"
+#include "model_residency.hpp"
 #include "base64.hpp"
 #include "open_diffusion/engine.hpp"
 #include "open_diffusion/prompt.hpp"
@@ -533,7 +534,7 @@ RestHandler::ModelLoad RestHandler::ensure_model_loaded(const std::string& model
         // thread, and between the two it would report a model that is not loaded.
         set_current_model_tag("model-faker");
         if (auto_chat_engine != nullptr) {
-            auto_chat_engine.reset();
+            oflm::server::replace_chat_engine(current_model_tag_mutex, auto_chat_engine, std::unique_ptr<AutoModel>{});
         }
         // The settings of the model being loaded have to be in the environment
         // BEFORE the engine is built: the engine reads the env-var-delivered
@@ -551,7 +552,7 @@ RestHandler::ModelLoad RestHandler::ensure_model_loaded(const std::string& model
         }
 
         std::pair<std::string, std::unique_ptr<AutoModel>> auto_model = get_auto_model(ensure_tag, this->supported_models, &this->npu_device_inst);
-        auto_chat_engine = std::move(auto_model.second);
+        oflm::server::replace_chat_engine(current_model_tag_mutex, auto_chat_engine, std::move(auto_model.second));
         ensure_tag = auto_model.first;
         if (auto_chat_engine == nullptr) {
             // The factory's contract is null-on-failure and this was the one caller that
@@ -574,7 +575,7 @@ RestHandler::ModelLoad RestHandler::ensure_model_loaded(const std::string& model
             case ModelDownloader::ModelStatus::Incompatible:
                 header_print("ERROR", "model '" + ensure_tag + "' is not compatible with this "
                                       "version of OpenFlowLM; nothing is loaded now");
-                this->auto_chat_engine.reset();
+                oflm::server::replace_chat_engine(current_model_tag_mutex, auto_chat_engine, std::unique_ptr<AutoModel>{});
                 set_current_model_tag("model-faker");
                 return ModelLoad::LoadFailed;
         }
@@ -615,7 +616,7 @@ RestHandler::ModelLoad RestHandler::ensure_model_loaded(const std::string& model
         }
         catch (const std::exception& e) {
             header_print("ERROR", "Failed to load model: " + std::string(e.what()));
-            this->auto_chat_engine.reset();
+            oflm::server::replace_chat_engine(current_model_tag_mutex, auto_chat_engine, std::unique_ptr<AutoModel>{});
             this->npu_device_inst.reset();
             this->npu_device_inst = oflm_rt::device(0);
             set_current_model_tag("model-faker");
@@ -636,6 +637,10 @@ void RestHandler::set_current_model_tag(const std::string& tag) {
 std::string RestHandler::loaded_model_tag() const {
     std::lock_guard<std::mutex> lock(this->current_model_tag_mutex);
     return this->current_model_tag;
+}
+
+std::string RestHandler::resident_chat_model_tag() const {
+    return oflm::server::resident_chat_tag(current_model_tag_mutex, auto_chat_engine, current_model_tag);
 }
 
 ///@brief Ensure the asr model is loaded
@@ -2271,11 +2276,10 @@ std::string RestHandler::ensure_image_engine_loaded(const std::string& tag) {
                              "' is loaded -- switching");
         unload_image_engine();
     }
-    if (!this->image_resident && this->auto_chat_engine) {
+    if (oflm::server::evict_chat_for_image(current_model_tag_mutex, auto_chat_engine, image_resident)) {
         // current_model_tag stays: a chat request naming it (or naming nothing) reloads it
         header_print("OFLM", "swapping the chat model ('" + this->current_model_tag + "') off the NPU "
                              "for the image engine (--imagegen 1 keeps both)");
-        this->auto_chat_engine.reset();
     }
     switch (this->downloader.is_model_downloaded(tag)) {
         case ModelDownloader::ModelStatus::Ready:

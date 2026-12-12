@@ -1185,10 +1185,9 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         live.npu_available = NPUAccessManager::is_npu_available();
         live.npu_active_requests = NPUAccessManager::get_active_npu_requests();
         live.npu_queued_requests = srv->get_npu_queued_requests();
-        // "model-faker" is the sentinel for a server started without a chat
-        // model, and also what the tag holds after a failed load; neither is a
-        // resident model, so neither is reported as one.
-        const std::string loaded_tag = rest_handler->loaded_model_tag();
+        // A selected tag survives an image swap, but is resident only while its
+        // chat engine exists. Never publish the no-model sentinel either.
+        const std::string loaded_tag = rest_handler->resident_chat_model_tag();
         live.loaded_model = oflm::metrics::is_model_sentinel(loaded_tag) ? std::string{} : loaded_tag;
 
         auto snap = oflm::metrics::Collector::instance().snapshot(live);

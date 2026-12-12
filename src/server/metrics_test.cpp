@@ -2,8 +2,10 @@
 /// \brief Unit tests for Prometheus text exposition and the JSON summary.
 #include <cstdio>
 #include <string>
+#include <thread>
 
 #include "server/metrics.hpp"
+#include "server/model_residency.hpp"
 
 static int failures = 0;
 static int checks = 0;
@@ -135,6 +137,67 @@ static void test_response_accounting_once() {
        "response and later exception count as one error request");
 }
 
+static void test_chat_residency() {
+    struct FakeEngine {};
+    std::mutex mutex;
+    std::unique_ptr<FakeEngine> engine;
+    std::string selected = "model-faker";
+    auto resident = [&] {
+        auto tag = oflm::server::resident_chat_tag(mutex, engine, selected);
+        return oflm::metrics::is_model_sentinel(tag) ? std::string{} : tag;
+    };
+    auto verify = [&](const std::string& expected, const std::string& label) {
+        oflm::metrics::LiveState live;
+        live.loaded_model = resident();
+        const auto snap = oflm::metrics::Collector().snapshot(live);
+        const auto prom = oflm::metrics::render_prometheus(snap);
+        const auto summary = oflm::metrics::render_json_summary(snap);
+        const auto& json_live = summary["oflm"]["live"];
+        ok(expected.empty() ? prom.find("oflm_loaded_model_info{") == std::string::npos
+                            : prom.find("oflm_loaded_model_info{model=\"" + expected + "\"} 1") != std::string::npos,
+           label + " Prometheus");
+        ok(expected.empty() ? !json_live.contains("loaded_model")
+                            : json_live.contains("loaded_model") && json_live["loaded_model"] == expected,
+           label + " JSON");
+    };
+    verify("", "no model");
+    oflm::server::replace_chat_engine(mutex, engine, std::make_unique<FakeEngine>());
+    verify("", "sentinel and not-yet-loaded engine");
+    { std::lock_guard<std::mutex> lock(mutex); selected.clear(); }
+    verify("", "empty selected tag");
+    { std::lock_guard<std::mutex> lock(mutex); selected = "chat:1b"; }
+    verify("chat:1b", "loaded chat");
+    ok(oflm::server::evict_chat_for_image(mutex, engine, false), "swap mode evicts chat");
+    verify("", "image swap before image initialization");
+    ok(selected == "chat:1b", "image swap preserves the selected model for reload");
+    ok(!oflm::server::evict_chat_for_image(mutex, engine, false), "no chat engine remains after swap");
+    { std::lock_guard<std::mutex> lock(mutex); selected = "model-faker"; }
+    oflm::server::replace_chat_engine(mutex, engine, std::make_unique<FakeEngine>());
+    verify("", "reload in progress");
+    { std::lock_guard<std::mutex> lock(mutex); selected = "chat:1b"; }
+    verify("chat:1b", "chat reload");
+    ok(!oflm::server::evict_chat_for_image(mutex, engine, true), "persistent image mode keeps chat");
+    verify("chat:1b", "persistent image engine keeps resident chat");
+    { std::lock_guard<std::mutex> lock(mutex); selected = "model-faker"; }
+    oflm::server::replace_chat_engine(mutex, engine, std::unique_ptr<FakeEngine>{});
+    verify("", "failed chat initialization");
+
+    { std::lock_guard<std::mutex> lock(mutex); selected = "chat:1b"; }
+    std::atomic<bool> bad{false};
+    std::thread reader([&] {
+        for (int i = 0; i < 10000; ++i) {
+            const auto tag = resident();
+            if (!tag.empty() && tag != "chat:1b") bad = true;
+        }
+    });
+    for (int i = 0; i < 10000; ++i) {
+        oflm::server::replace_chat_engine(mutex, engine, std::make_unique<FakeEngine>());
+        oflm::server::replace_chat_engine(mutex, engine, std::unique_ptr<FakeEngine>{});
+    }
+    reader.join();
+    ok(!bad && resident().empty(), "concurrent snapshots remain valid after completed unload");
+}
+
 static void test_stream_frame_error_detection() {
     std::printf("\n-- stream frame error detection --\n");
     using oflm::metrics::stream_frame_reports_error;
@@ -235,6 +298,7 @@ int main() {
     test_json_summary();
     test_stream_outcome_accounting();
     test_response_accounting_once();
+    test_chat_residency();
     test_stream_frame_error_detection();
     test_model_sentinel();
     test_rejected_route_label();
