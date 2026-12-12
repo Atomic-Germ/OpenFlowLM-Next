@@ -29,6 +29,7 @@
 #include "streaming_ostream.hpp"
 #include "model_downloader.hpp"
 #include "multipart.hpp"
+#include "server/metrics.hpp"
 #include <queue>
 #include <functional>
 
@@ -80,8 +81,8 @@ struct CancellationToken {
     void complete() {
         is_completed.store(true);
     }
-    void reset() noexcept { 
-        is_cancelled.store(false, std::memory_order_relaxed); 
+    void reset() noexcept {
+        is_cancelled.store(false, std::memory_order_relaxed);
         is_completed.store(false, std::memory_order_relaxed);
     }
     bool cancelled() const {
@@ -92,13 +93,31 @@ struct CancellationToken {
     }
 };
 
+/// The logical outcome of a request that may stream, for HTTP metrics.
+///
+/// The HTTP status cannot carry it: the 200 went out with the first frame, and
+/// an in-stream error is a serialized STRING the final frame carries. The
+/// handler reports the outcome explicitly through its outcome pointer, and the
+/// server records the request exactly once with it.
+enum class StreamOutcome {
+    Success,   ///< completed normally, or failed before any frame was sent
+    Failed,    ///< a frame carried an error, or generation threw after frames
+};
+
 // Request handler callback type
+//
+// `outcome` is the per-request logical streaming outcome: a streaming handler
+// sets it to StreamOutcome::Failed when an in-stream error reaches the client
+// or generation throws after frames; the server records the request exactly
+// once with it. Non-streaming handlers ignore it.
 using RequestHandler = std::function<void(
     const http::request<http::string_body>& req,
     std::function<void(const json&)> send_response,
     std::function<void(const json&, bool)> send_streaming_response,  // data, is_final
+    std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,  // body, content_type, status
     std::shared_ptr<HttpSession> session,  // for streaming support
-    std::shared_ptr<CancellationToken> cancellation_token  // for cancellation support
+    std::shared_ptr<CancellationToken> cancellation_token,  // for cancellation support
+    StreamOutcome* outcome  // per-request streaming outcome, may be null
 )>;
 
 
@@ -138,6 +157,10 @@ public:
     size_t get_active_requests() const { 
         std::lock_guard<std::mutex> lock(active_requests_mutex_);
         return active_requests_.size(); 
+    }
+    size_t get_npu_queued_requests() {
+        std::lock_guard<std::mutex> lock(npu_queue_mutex_);
+        return npu_request_queue_.size();
     }
 
 private:

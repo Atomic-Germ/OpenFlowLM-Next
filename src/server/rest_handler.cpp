@@ -23,6 +23,7 @@
 #include <ctime>
 #include <filesystem>
 #include "server.hpp"
+#include "model_residency.hpp"
 #include "base64.hpp"
 #include "open_diffusion/engine.hpp"
 #include "open_diffusion/prompt.hpp"
@@ -36,6 +37,9 @@
 ///@param body the error body to send when nothing is on the wire yet
 ///@param send_response the non-streaming transport
 ///@param sink the handler's own stream callback -- the one that updates `stream`
+///@param outcome set to Failed when the error could not reach a status of its own:
+///        an in-stream frame (the 200 already went out with the first frame) or a
+///        stream that already ended. The server records those as failures.
 ///@note Which route applies is openai_compat::error_route(), unit-tested there.
 template <class FrameSink>
 static void send_error(const openai_compat::StreamState& stream,
@@ -43,12 +47,15 @@ static void send_error(const openai_compat::StreamState& stream,
                        const std::string& message,
                        const json& body,
                        const std::function<void(const json&)>& send_response,
-                       FrameSink& sink) {
+                       FrameSink& sink,
+                       StreamOutcome* outcome = nullptr) {
     switch (openai_compat::error_route(stream)) {
         case openai_compat::ErrorRoute::Body:
+            // The error body goes out with its own status; not a stream failure.
             send_response(body);
             return;
         case openai_compat::ErrorRoute::Frame: {
+            if (outcome) *outcome = StreamOutcome::Failed;
             const std::vector<std::string> frames = openai_compat::stream_error_frames(wire, message);
             for (size_t i = 0; i < frames.size(); ++i) {
                 sink(frames[i], i + 1 == frames.size());
@@ -56,6 +63,7 @@ static void send_error(const openai_compat::StreamState& stream,
             return;
         }
         case openai_compat::ErrorRoute::Unreportable:
+            if (outcome) *outcome = StreamOutcome::Failed;
             header_print("OFLM", "Error after the stream ended; the client cannot be told: " + message);
             return;
     }
@@ -526,7 +534,7 @@ RestHandler::ModelLoad RestHandler::ensure_model_loaded(const std::string& model
         // thread, and between the two it would report a model that is not loaded.
         set_current_model_tag("model-faker");
         if (auto_chat_engine != nullptr) {
-            auto_chat_engine.reset();
+            oflm::server::replace_chat_engine(current_model_tag_mutex, auto_chat_engine, std::unique_ptr<AutoModel>{});
         }
         // The settings of the model being loaded have to be in the environment
         // BEFORE the engine is built: the engine reads the env-var-delivered
@@ -544,7 +552,7 @@ RestHandler::ModelLoad RestHandler::ensure_model_loaded(const std::string& model
         }
 
         std::pair<std::string, std::unique_ptr<AutoModel>> auto_model = get_auto_model(ensure_tag, this->supported_models, &this->npu_device_inst);
-        auto_chat_engine = std::move(auto_model.second);
+        oflm::server::replace_chat_engine(current_model_tag_mutex, auto_chat_engine, std::move(auto_model.second));
         ensure_tag = auto_model.first;
         if (auto_chat_engine == nullptr) {
             // The factory's contract is null-on-failure and this was the one caller that
@@ -567,7 +575,7 @@ RestHandler::ModelLoad RestHandler::ensure_model_loaded(const std::string& model
             case ModelDownloader::ModelStatus::Incompatible:
                 header_print("ERROR", "model '" + ensure_tag + "' is not compatible with this "
                                       "version of OpenFlowLM; nothing is loaded now");
-                this->auto_chat_engine.reset();
+                oflm::server::replace_chat_engine(current_model_tag_mutex, auto_chat_engine, std::unique_ptr<AutoModel>{});
                 set_current_model_tag("model-faker");
                 return ModelLoad::LoadFailed;
         }
@@ -608,7 +616,7 @@ RestHandler::ModelLoad RestHandler::ensure_model_loaded(const std::string& model
         }
         catch (const std::exception& e) {
             header_print("ERROR", "Failed to load model: " + std::string(e.what()));
-            this->auto_chat_engine.reset();
+            oflm::server::replace_chat_engine(current_model_tag_mutex, auto_chat_engine, std::unique_ptr<AutoModel>{});
             this->npu_device_inst.reset();
             this->npu_device_inst = oflm_rt::device(0);
             set_current_model_tag("model-faker");
@@ -629,6 +637,10 @@ void RestHandler::set_current_model_tag(const std::string& tag) {
 std::string RestHandler::loaded_model_tag() const {
     std::lock_guard<std::mutex> lock(this->current_model_tag_mutex);
     return this->current_model_tag;
+}
+
+std::string RestHandler::resident_chat_model_tag() const {
+    return oflm::server::resident_chat_tag(current_model_tag_mutex, auto_chat_engine, current_model_tag);
 }
 
 ///@brief Ensure the asr model is loaded
@@ -883,7 +895,8 @@ void RestHandler::handle_show(const json& request,
 void RestHandler::handle_generate(const json& request,
                                  std::function<void(const json&)> send_response,
                                  StreamResponseCallback send_streaming_response,
-                                 std::shared_ptr<CancellationToken> cancellation_token) {
+                                 std::shared_ptr<CancellationToken> cancellation_token,
+                                 StreamOutcome* outcome) {
     // A client disconnect or POST /api/cancel sets the token; prefill and decode
     // both poll it, so a cancelled request stops using the NPU (#135).
     auto is_cancelled = [&cancellation_token] { return cancellation_token && cancellation_token->cancelled(); };
@@ -955,7 +968,7 @@ void RestHandler::handle_generate(const json& request,
                 const json error_response = exception_error("handle_generate", e);
                 // Tokens may already be on the wire, and then only a frame reaches the client.
                 send_error(stream_state, openai_compat::StreamWire::Ndjson, error_response["error"]["message"].get<std::string>(),
-                           error_response, send_response, ndjson_stream_callback);
+                           error_response, send_response, ndjson_stream_callback, outcome);
                 this->auto_chat_engine->clear_context();
                 return;
             }
@@ -967,6 +980,10 @@ void RestHandler::handle_generate(const json& request,
                 header_print("❌ ", "Request cancelled; clearing its context");
                 this->auto_chat_engine->clear_context();
             }
+            oflm::metrics::Collector::instance().record_generation(
+                model, meta_info.prompt_tokens, meta_info.generated_tokens,
+                meta_info.prefill_duration, meta_info.decoding_duration,
+                meta_info.load_duration, meta_info.total_duration);
             ostream.finalize_generate(meta_info, history.second);
         } else {
             // Non-streaming response
@@ -1025,13 +1042,17 @@ void RestHandler::handle_generate(const json& request,
                 header_print("❌ ", "Request cancelled; clearing its context");
                 this->auto_chat_engine->clear_context();
             }
+            oflm::metrics::Collector::instance().record_generation(
+                model, meta_info.prompt_tokens, meta_info.generated_tokens,
+                meta_info.prefill_duration, meta_info.decoding_duration,
+                meta_info.load_duration, meta_info.total_duration);
             // std::cout << "history: " << history.first << std::endl;
             send_response(response);
         }
     } catch (const std::exception& e) {
         const json error_response = exception_error("handle_generate", e);
         send_error(stream_state, openai_compat::StreamWire::Ndjson, error_response["error"]["message"].get<std::string>(),
-                   error_response, send_response, ndjson_stream_callback);
+                   error_response, send_response, ndjson_stream_callback, outcome);
     }
 }
 
@@ -1042,7 +1063,8 @@ void RestHandler::handle_generate(const json& request,
 void RestHandler::handle_chat(const json& request,
                              std::function<void(const json&)> send_response,
                              StreamResponseCallback send_streaming_response,
-                             std::shared_ptr<CancellationToken> cancellation_token) {
+                             std::shared_ptr<CancellationToken> cancellation_token,
+                             StreamOutcome* outcome) {
     // A client disconnect or POST /api/cancel sets the token; prefill and decode
     // both poll it, so a cancelled request stops using the NPU (#135).
     auto is_cancelled = [&cancellation_token] { return cancellation_token && cancellation_token->cancelled(); };
@@ -1119,7 +1141,7 @@ void RestHandler::handle_chat(const json& request,
                 const json error_response = exception_error("handle_chat", e);
                 // Tokens may already be on the wire, and then only a frame reaches the client.
                 send_error(stream_state, openai_compat::StreamWire::Ndjson, error_response["error"]["message"].get<std::string>(),
-                           error_response, send_response, ndjson_stream_callback);
+                           error_response, send_response, ndjson_stream_callback, outcome);
                 this->auto_chat_engine->clear_context();
                 return;
             }
@@ -1128,6 +1150,10 @@ void RestHandler::handle_chat(const json& request,
             }
             auto total_end_time = time_utils::now();
             meta_info.total_duration = (uint64_t)time_utils::duration_ns(total_start_time, total_end_time).first;
+            oflm::metrics::Collector::instance().record_generation(
+                model, meta_info.prompt_tokens, meta_info.generated_tokens,
+                meta_info.prefill_duration, meta_info.decoding_duration,
+                meta_info.load_duration, meta_info.total_duration);
             
             ostream.finalize_chat(meta_info);
             // auto history = this->chat_engine->get_history();
@@ -1155,6 +1181,10 @@ void RestHandler::handle_chat(const json& request,
             //std::string response_text = chat_engine->generate_with_prompt(meta_info, prompts, length_limit, std::cout, payload);
             auto total_end_time = time_utils::now();
             meta_info.total_duration = (uint64_t)time_utils::duration_ns(total_start_time, total_end_time).first;
+            oflm::metrics::Collector::instance().record_generation(
+                model, meta_info.prompt_tokens, meta_info.generated_tokens,
+                meta_info.prefill_duration, meta_info.decoding_duration,
+                meta_info.load_duration, meta_info.total_duration);
             
             json response = {
                 {"model", model},
@@ -1181,7 +1211,7 @@ void RestHandler::handle_chat(const json& request,
     } catch (const std::exception& e) {
         const json error_response = exception_error("handle_chat", e);
         send_error(stream_state, openai_compat::StreamWire::Ndjson, error_response["error"]["message"].get<std::string>(),
-                   error_response, send_response, ndjson_stream_callback);
+                   error_response, send_response, ndjson_stream_callback, outcome);
     }
 }
 
@@ -1491,6 +1521,8 @@ void RestHandler::handle_embeddings(const json& request,
                     {"total_tokens",  prompt_tokens < 0 ? 0 : prompt_tokens}
                 }}
             };
+            oflm::metrics::Collector::instance().record_embeddings(
+                response_model, static_cast<uint64_t>(prompt_tokens < 0 ? 0 : prompt_tokens));
         }
         else {
             header_print("Warning", "No embedding model loaded");
@@ -1697,7 +1729,8 @@ void RestHandler::handle_create(const json& request,
 void RestHandler::handle_openai_chat_completion(const json& request,
                                                std::function<void(const json&)> send_response,
                                                StreamResponseCallback send_streaming_response,
-                                               std::shared_ptr<CancellationToken> cancellation_token) {
+                                               std::shared_ptr<CancellationToken> cancellation_token,
+                                               StreamOutcome* outcome) {
     static std::string model_used_for_last_message = "model-faker";
     // Every frame goes through this, so an error knows whether the stream is open.
     openai_compat::StreamState stream_state;
@@ -1813,7 +1846,7 @@ void RestHandler::handle_openai_chat_completion(const json& request,
                 const json error_response = exception_error("handle_openai_chat_completion", e);
                 // Tokens may already be on the wire, and then only a frame reaches the client.
                 send_error(stream_state, openai_compat::StreamWire::Sse, error_response["error"]["message"].get<std::string>(),
-                           error_response, send_response, openai_stream_callback);
+                           error_response, send_response, openai_stream_callback, outcome);
                 this->auto_chat_engine->clear_context();
                 this->prompt_cache.reset();
                 return;
@@ -1822,6 +1855,10 @@ void RestHandler::handle_openai_chat_completion(const json& request,
                 header_print("❌ ", "Generation Cancelled!");
                 this->prompt_cache.reset();
             }
+            oflm::metrics::Collector::instance().record_generation(
+                model, meta_info.prompt_tokens, meta_info.generated_tokens,
+                meta_info.prefill_duration, meta_info.decoding_duration,
+                meta_info.load_duration, meta_info.total_duration);
                         
             ostream.finalize(meta_info);
         }
@@ -1896,13 +1933,17 @@ void RestHandler::handle_openai_chat_completion(const json& request,
                 header_print("❌ ", "Generation Cancelled!");
                 this->prompt_cache.reset();
             }
+            oflm::metrics::Collector::instance().record_generation(
+                model, meta_info.prompt_tokens, meta_info.generated_tokens,
+                meta_info.prefill_duration, meta_info.decoding_duration,
+                meta_info.load_duration, meta_info.total_duration);
             send_response(response);
         }
 
     } catch (const std::exception& e) {
         const json error_response = exception_error("handle_openai_chat_completion", e);
         send_error(stream_state, openai_compat::StreamWire::Sse, error_response["error"]["message"].get<std::string>(),
-                   error_response, send_response, openai_stream_callback);
+                   error_response, send_response, openai_stream_callback, outcome);
     }
 }
 
@@ -2008,7 +2049,8 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
 void RestHandler::handle_openai_completion(const json& request,
     std::function<void(const json&)> send_response,
     StreamResponseCallback send_streaming_response,
-    std::shared_ptr<CancellationToken> cancellation_token) {
+    std::shared_ptr<CancellationToken> cancellation_token,
+    StreamOutcome* outcome) {
     // A client disconnect or POST /api/cancel sets the token; prefill and decode
     // both poll it, so a cancelled request stops using the NPU (#135).
     auto is_cancelled = [&cancellation_token] { return cancellation_token && cancellation_token->cancelled(); };
@@ -2087,13 +2129,17 @@ void RestHandler::handle_openai_completion(const json& request,
                 const json error_response = exception_error("handle_openai_completion", e);
                 // Tokens may already be on the wire, and then only a frame reaches the client.
                 send_error(stream_state, openai_compat::StreamWire::Sse, error_response["error"]["message"].get<std::string>(),
-                           error_response, send_response, openai_stream_callback);
+                           error_response, send_response, openai_stream_callback, outcome);
                 this->auto_chat_engine->clear_context();
                 return;
             }
             if (meta_info.stop_reason == CANCEL_DETECTED) {
                 header_print("❌ ", "Generation Cancelled!");
             }
+            oflm::metrics::Collector::instance().record_generation(
+                model, meta_info.prompt_tokens, meta_info.generated_tokens,
+                meta_info.prefill_duration, meta_info.decoding_duration,
+                meta_info.load_duration, meta_info.total_duration);
             ostream.finalize(meta_info);
 
             this->auto_chat_engine->clear_context();
@@ -2161,13 +2207,17 @@ void RestHandler::handle_openai_completion(const json& request,
                 header_print("❌ ", "Request cancelled; clearing its context");
                 this->auto_chat_engine->clear_context();
             }
+            oflm::metrics::Collector::instance().record_generation(
+                model, meta_info.prompt_tokens, meta_info.generated_tokens,
+                meta_info.prefill_duration, meta_info.decoding_duration,
+                meta_info.load_duration, meta_info.total_duration);
             send_response(response);
         }
     }
     catch (const std::exception& e) {
         const json error_response = exception_error("handle_openai_completion", e);
         send_error(stream_state, openai_compat::StreamWire::Sse, error_response["error"]["message"].get<std::string>(),
-                   error_response, send_response, openai_stream_callback);
+                   error_response, send_response, openai_stream_callback, outcome);
     }
 }
 
@@ -2226,11 +2276,10 @@ std::string RestHandler::ensure_image_engine_loaded(const std::string& tag) {
                              "' is loaded -- switching");
         unload_image_engine();
     }
-    if (!this->image_resident && this->auto_chat_engine) {
+    if (oflm::server::evict_chat_for_image(current_model_tag_mutex, auto_chat_engine, image_resident)) {
         // current_model_tag stays: a chat request naming it (or naming nothing) reloads it
         header_print("OFLM", "swapping the chat model ('" + this->current_model_tag + "') off the NPU "
                              "for the image engine (--imagegen 1 keeps both)");
-        this->auto_chat_engine.reset();
     }
     switch (this->downloader.is_model_downloaded(tag)) {
         case ModelDownloader::ModelStatus::Ready:
