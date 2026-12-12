@@ -59,6 +59,47 @@ inline uint64_t current_unix_nano() {
         std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
 }
 
+/// The internal sentinel `oflm serve` uses when started without a chat model
+/// (program_args.hpp). It is not a model: it must never surface as a loaded
+/// model, and it is also what current_model_tag holds after a failed load.
+inline bool is_model_sentinel(const std::string& tag) {
+    return tag.empty() || tag == "model-faker";
+}
+
+/// The route label for a request rejected before the router could run (HTTP
+/// 413 body-limit rejections). The target is not parsed yet on that path and
+/// can be any arbitrary string, so it never becomes a label: one bounded
+/// label keeps the series count fixed.
+inline std::string rejected_route_label() {
+    return "rejected";
+}
+
+/// Whether a streamed frame reported an error in-band.
+///
+/// Ollama NDJSON errors arrive as the JSON STRING `{"error": "<text>"}` -- the
+/// object was serialized before the frame reached the callback -- so testing
+/// the frame for an "error" KEY misses them (is_object() is false). SSE errors
+/// arrive as "data: <json>\n\n" strings, then "data: [DONE]\n\n". Both forms
+/// are recognised here; a plain success frame matches neither.
+inline bool stream_frame_reports_error(const json& frame) {
+    if (frame.is_object()) return frame.contains("error");
+    if (!frame.is_string()) return false;
+    std::string text = frame.get<std::string>();
+    if (text.compare(0, 6, "data: ") == 0) {
+        // SSE: [DONE] is the terminator, not an error. The frame before it may
+        // carry the error object; look for its "error" key.
+        if (text.compare(6, 7, "[DONE]") == 0)
+            return false;
+        text = text.substr(6);
+    }
+    try {
+        const json parsed = json::parse(text);
+        return parsed.is_object() && parsed.contains("error");
+    } catch (const json::exception&) {
+        return false;
+    }
+}
+
 /// Thread-safe metrics collector.
 class Collector {
 public:
@@ -69,13 +110,34 @@ public:
         return inst;
     }
 
-    void record_http_request(const std::string& method_and_path, int status_code) {
+    void record_http_request(const std::string& method_and_path, int status_code, bool stream_failed = false) {
         http_requests_total_.fetch_add(1, std::memory_order_relaxed);
-        if (status_code >= 400) {
+        if (status_code >= 400 || stream_failed) {
             http_errors_total_.fetch_add(1, std::memory_order_relaxed);
         }
         std::lock_guard<std::mutex> lock(mutex_);
         requests_by_route_[method_and_path] += 1;
+    }
+
+    bool record_request_once(bool& recorded, const std::string& route, int status_code,
+                             bool stream_failed = false) {
+        if (recorded) return false;
+        recorded = true;
+        record_http_request(route, status_code, stream_failed);
+        return true;
+    }
+
+    /// Account one streaming request exactly once, with its logical outcome.
+    ///
+    /// A stream can fail after its HTTP 200 has been sent. Record its logical
+    /// outcome separately without changing the status, once per request.
+    ///
+    /// \param recorded  per-request state, owned by the request's session handling
+    /// \param route     the request's route label ("METHOD /path"), as registered
+    /// \param failed    the handler's reported outcome for this request
+    /// \return true when this call performed the recording
+    bool record_stream_outcome(bool& recorded, const std::string& route, bool failed) {
+        return record_request_once(recorded, route, 200, failed);
     }
 
     void record_generation(const std::string& model,

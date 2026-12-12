@@ -15,6 +15,7 @@
 #endif
 #include "model_list.hpp"
 #include "program_args.hpp"
+#include "server/server.hpp"
 
 
 #include "model_downloader.hpp"
@@ -54,15 +55,17 @@ public:
         std::function<void(const json&)> send_response,
         StreamResponseCallback send_streaming_response);
 
-    void handle_generate(const json& request, 
+    void handle_generate(const json& request,
                         std::function<void(const json&)> send_response,
                         StreamResponseCallback send_streaming_response,
-                        std::shared_ptr<CancellationToken> cancellation_token = nullptr);
+                        std::shared_ptr<CancellationToken> cancellation_token = nullptr,
+                        StreamOutcome* outcome = nullptr);
 
     void handle_chat(const json& request,
-                    std::function<void(const json&)> send_response, 
+                    std::function<void(const json&)> send_response,
                     StreamResponseCallback send_streaming_response,
-                    std::shared_ptr<CancellationToken> cancellation_token = nullptr);
+                    std::shared_ptr<CancellationToken> cancellation_token = nullptr,
+                    StreamOutcome* outcome = nullptr);
     
 
     void handle_embeddings(const json& request,
@@ -110,7 +113,8 @@ public:
     void handle_openai_chat_completion(const json& request,
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
-                                      std::shared_ptr<CancellationToken> cancellation_token = nullptr);
+                                      std::shared_ptr<CancellationToken> cancellation_token = nullptr,
+                                      StreamOutcome* outcome = nullptr);
     void handle_openai_audio_transcriptions(const json& request,
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
@@ -118,7 +122,8 @@ public:
     void handle_openai_completion(const json& request,
         std::function<void(const json&)> send_response,
         StreamResponseCallback send_streaming_response,
-        std::shared_ptr<CancellationToken> cancellation_token = nullptr);
+        std::shared_ptr<CancellationToken> cancellation_token = nullptr,
+        StreamOutcome* outcome = nullptr);
     // specs/server-api: SERVER-IMAGES-*
     void handle_openai_images_generations(const json& request,
         std::function<void(const json&)> send_response,

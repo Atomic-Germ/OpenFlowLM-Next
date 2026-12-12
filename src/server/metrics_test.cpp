@@ -85,6 +85,137 @@ static void test_json_summary() {
     ok(model["total_duration_seconds_total"] == 0.9, "total duration rendered in seconds");
 }
 
+static void test_stream_outcome_accounting() {
+    std::printf("\n-- streaming outcome accounting --\n");
+    // Issue 1: a streaming failure must be recorded as a failure, and each
+    // request exactly once. The outcome is reported by the handler; the frame
+    // inspector is the backstop for in-band errors. The collector is a
+    // singleton, so deltas are measured, not absolutes.
+    const uint64_t req0 = oflm::metrics::Collector::instance().snapshot(oflm::metrics::LiveState{}).http_requests_total;
+    const uint64_t err0 = oflm::metrics::Collector::instance().snapshot(oflm::metrics::LiveState{}).http_errors_total;
+    const auto route0 = oflm::metrics::Collector::instance().snapshot(oflm::metrics::LiveState{}).requests_by_route;
+
+    bool recorded = false;
+    auto& col = oflm::metrics::Collector::instance();
+    // A successful NDJSON stream: recorded once, as a success.
+    ok(col.record_stream_outcome(recorded, "POST /api/generate", false),
+       "successful stream is recorded");
+    ok(!col.record_stream_outcome(recorded, "POST /api/generate", false),
+       "a repeated terminal frame does not double count");
+    ok(!col.record_stream_outcome(recorded, "POST /api/generate", true),
+       "...nor does a later cleanup path, even one that reports a failure");
+    // A failed SSE stream: recorded once, as a failure.
+    recorded = false;
+    ok(col.record_stream_outcome(recorded, "POST /v1/chat/completions", true),
+       "failed stream is recorded");
+    ok(!col.record_stream_outcome(recorded, "POST /v1/chat/completions", true),
+       "the failed stream is not counted twice");
+
+    const auto snap = oflm::metrics::Collector::instance().snapshot(oflm::metrics::LiveState{});
+    ok(snap.http_requests_total - req0 == 2, "two streams are two requests");
+    ok(snap.http_errors_total - err0 == 1, "only the failed stream is an error");
+    const auto get = [&](const std::string& r) -> int64_t {
+        auto it = snap.requests_by_route.find(r);
+        auto it0 = route0.find(r);
+        const int64_t now = it == snap.requests_by_route.end() ? 0 : it->second;
+        const int64_t before = it0 == route0.end() ? 0 : it0->second;
+        return now - before;
+    };
+    ok(get("POST /api/generate") == 1, "NDJSON success is under its route");
+    ok(get("POST /v1/chat/completions") == 1, "SSE failure is under its route");
+}
+
+static void test_response_accounting_once() {
+    oflm::metrics::Collector col;
+    bool recorded = false;
+    ok(col.record_request_once(recorded, "POST /test", 400), "response is recorded");
+    ok(!col.record_request_once(recorded, "POST /test", 500), "exception after response is not counted twice");
+    const auto snap = col.snapshot({});
+    ok(snap.http_requests_total == 1 && snap.http_errors_total == 1,
+       "response and later exception count as one error request");
+}
+
+static void test_stream_frame_error_detection() {
+    std::printf("\n-- stream frame error detection --\n");
+    using oflm::metrics::stream_frame_reports_error;
+    // The old check was `data.is_object() && data.contains("error")`. An
+    // in-stream error is a serialized STRING, so it missed every one of these.
+    const oflm::metrics::json success_frame = {{"response", "hello"}, {"done", false}};
+    const oflm::metrics::json error_frame = {{"error", "model not found"}};
+    ok(!stream_frame_reports_error(success_frame),
+       "a successful NDJSON chunk is not an error");
+    ok(stream_frame_reports_error(error_frame),
+       "an error OBJECT frame is an error");
+    // Ollama NDJSON error: {"error": "<text>"} serialized to a string.
+    ok(stream_frame_reports_error(std::string("{\"error\": \"boom\"}\n")),
+       "a serialized NDJSON error string is an error");
+    // OpenAI SSE error event, then the [DONE] terminator.
+    ok(stream_frame_reports_error(std::string("data: {\"error\":{\"message\":\"boom\",\"type\":\"server_error\",\"code\":500}}\n\n")),
+       "an SSE error event is an error");
+    ok(!stream_frame_reports_error(std::string("data: [DONE]\n\n")),
+       "the SSE [DONE] terminator is not an error");
+    ok(!stream_frame_reports_error(std::string("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")),
+       "a successful SSE chunk is not an error");
+    const oflm::metrics::json done_frame = {{"done", true}};
+    ok(!stream_frame_reports_error(done_frame),
+       "a done-only final frame is not an error");
+    ok(!stream_frame_reports_error(std::string("not json at all")),
+       "an unparseable string is not an error");
+}
+
+static void test_model_sentinel() {
+    std::printf("\n-- loaded model sentinel --\n");
+    // Issue 2: the sentinel must never be reported as a loaded model.
+    ok(oflm::metrics::is_model_sentinel("model-faker"), "\"model-faker\" is the sentinel");
+    ok(oflm::metrics::is_model_sentinel(""), "the empty tag is not a model either");
+    ok(!oflm::metrics::is_model_sentinel("qwen3:1.7b"), "a real tag is not the sentinel");
+    ok(!oflm::metrics::is_model_sentinel("llama3.2:1b"), "...nor any other real tag");
+
+    // The renderers agree with the predicate: a sentinel live state renders as
+    // if no model were loaded, in both formats.
+    oflm::metrics::LiveState sentinel;
+    sentinel.loaded_model = oflm::metrics::is_model_sentinel("model-faker") ? std::string{} : std::string("model-faker");
+    oflm::metrics::LiveState real;
+    real.loaded_model = "qwen3:1.7b";
+
+    const auto snap_s = oflm::metrics::Collector().snapshot(sentinel, 1700000000000000000ULL);
+    const auto snap_r = oflm::metrics::Collector().snapshot(real, 1700000000000000000ULL);
+    const std::string prom_s = oflm::metrics::render_prometheus(snap_s);
+    const std::string prom_r = oflm::metrics::render_prometheus(snap_r);
+    // The TYPE/HELP header is always present; what must not appear is a sample.
+    ok(prom_s.find("oflm_loaded_model_info{") == std::string::npos,
+       "the sentinel is not exposed in Prometheus output");
+    ok(prom_r.find("oflm_loaded_model_info{model=\"qwen3:1.7b\"} 1") != std::string::npos,
+       "a real model is exposed in Prometheus output");
+    const auto json_s = oflm::metrics::render_json_summary(snap_s);
+    const auto json_r = oflm::metrics::render_json_summary(snap_r);
+    ok(!json_s["oflm"]["live"].contains("loaded_model"),
+       "the sentinel is not exposed in the JSON summary");
+    ok(json_r["oflm"]["live"]["loaded_model"] == "qwen3:1.7b",
+       "a real model is exposed in the JSON summary");
+}
+
+static void test_rejected_route_label() {
+    std::printf("\n-- rejected request accounting --\n");
+    // Issue 3: an HTTP 413 body-limit rejection is recorded under one bounded
+    // label, never under the arbitrary target. The collector is a singleton,
+    // so deltas are measured, not absolutes.
+    ok(oflm::metrics::rejected_route_label() == "rejected",
+       "the rejected route label is fixed");
+    const auto before = oflm::metrics::Collector::instance().snapshot(oflm::metrics::LiveState{});
+    const auto rejected_before = [&before] {
+        auto it = before.requests_by_route.find("rejected");
+        return it == before.requests_by_route.end() ? int64_t(0) : it->second;
+    }();
+    oflm::metrics::Collector::instance().record_http_request(oflm::metrics::rejected_route_label(), 413);
+    const auto snap = oflm::metrics::Collector::instance().snapshot(oflm::metrics::LiveState{});
+    ok(snap.http_requests_total - before.http_requests_total == 1, "the 413 is a request");
+    ok(snap.http_errors_total - before.http_errors_total == 1, "the 413 is an error");
+    const auto it = snap.requests_by_route.find("rejected");
+    ok(it != snap.requests_by_route.end() && it->second - rejected_before == 1,
+       "the 413 is under the bounded label");
+}
+
 static void test_content_negotiation() {
     std::printf("\n-- content negotiation --\n");
     using oflm::metrics::wants_json;
@@ -102,6 +233,11 @@ static void test_content_negotiation() {
 int main() {
     test_prometheus_exposition();
     test_json_summary();
+    test_stream_outcome_accounting();
+    test_response_accounting_once();
+    test_stream_frame_error_detection();
+    test_model_sentinel();
+    test_rejected_route_label();
     test_content_negotiation();
     std::printf("\n%d/%d checks passed\n", checks - failures, checks);
     return failures == 0 ? 0 : 1;
