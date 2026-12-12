@@ -110,6 +110,19 @@ REQUIRED_FILES = ["config.json", "modelname-quant.gguf", "tokenizer.json"]
 OPTIONAL_FILES = ["tokenizer_config.json", "chat_template.jinja", "mmproj-quant.gguf"]
 ALL_FILES = REQUIRED_FILES + OPTIONAL_FILES
 
+
+def _missing_required(target, required):
+    """Required files absent from target. `-quant.gguf` entries are patterns
+    (any shipped GGUF file satisfies them), everything else is a literal name."""
+    out = []
+    for f in required:
+        if "-quant.gguf" in f:
+            if not list(Path(target).glob("*.gguf")):
+                out.append(f)
+        elif not (Path(target) / f).is_file():
+            out.append(f)
+    return out
+
 # The GGUF-direct path: a repo that carries llama.cpp-style quantized weights
 # (e.g. mradermacher/*-i1-GGUF, Atomic-Germ/*-GGUF) can install one compatible
 # file as model.gguf beside the tokenizer files -- no q4nx conversion needed.
@@ -689,6 +702,62 @@ def scan_kernel_sets(spec, roots, source=None, need_gguf=False):
     return None, None, notes
 
 
+def find_compatible_set(spec, roots, source=None, need_gguf=False):
+    """The installed set whose SHAPE the packers can serve this model with,
+    when no set serves the exact geometry.
+
+    Compatibility is packer law, not name law: same family, hidden size, head
+    count, head dim and layer count, and a vocab at least the model's (the
+    packer zero-fills head rows past the file's own, and reads the plan's rows
+    from the file tensor where the file is wider). kv width, FFN width, rope
+    theta and vocab differences are tolerated and ranked -- a kernel that
+    fits by shape is used, deliberately: models run on neighbouring sets in
+    practice (a llama2-shape file on llama3.1 kernels, a 40B on 27B kernels),
+    and refusing them for a hash mismatch is stricter than the arithmetic.
+    Returns (dir, name) or (None, None)."""
+    ModelSpec = _model_spec_class()
+    if spec is None or ModelSpec is None:
+        return None, None
+    cands = []
+    seen = set()
+    for root in roots:
+        if not root:
+            continue
+        for m in sorted(Path(root).glob("*/open_kernels/manifest.json")):
+            try:
+                d = json.loads(m.read_text(encoding="utf-8"))
+                laid = d.get("spec")
+                if not laid:
+                    continue
+                ss = ModelSpec.from_dict(laid)
+            except (OSError, ValueError):
+                continue
+            name = m.parents[1].name
+            if name in seen:
+                continue
+            seen.add(name)
+            if need_gguf and "gguf" not in d:
+                continue
+            if not (ss.family == spec.family and ss.hidden == spec.hidden
+                    and ss.num_heads == spec.num_heads and ss.head_dim == spec.head_dim
+                    and ss.num_layers == spec.num_layers and ss.vocab >= spec.vocab):
+                continue
+            diffs = sum((ss.num_kv_heads != spec.num_kv_heads,
+                         ss.intermediate != spec.intermediate,
+                         ss.moe_intermediate != spec.moe_intermediate,
+                         ss.rope_theta != spec.rope_theta,
+                         ss.vocab != spec.vocab))
+            try:
+                stamp = m.stat().st_mtime
+            except OSError:
+                stamp = 0.0
+            cands.append((diffs, -stamp, m.parent, name))
+    if not cands:
+        return None, None
+    cands.sort(key=lambda c: (c[0], c[1]))
+    return cands[0][2], cands[0][3]
+
+
 def kernel_set_refusal(model_name, family, notes, bases=(), build=None):
     """The message when no installed set can run a model -- saying which reason.
 
@@ -705,23 +774,30 @@ def kernel_set_refusal(model_name, family, notes, bases=(), build=None):
     head = f"{model_name}: no open kernel set can run this model (family '{family}')."
     body = "".join(f"\n  {n}" for n in notes)
     if any("could not be read from its file" in n for n in notes):
-        # No recipe for the architecture: there is nothing to match, nothing to build, and
-        # no amount of retrying a spec will change that. Say so plainly instead of pointing
-        # at build-new-spec.py, which only adds a SIZE to a family that already has kernels.
+        # No recipe for the architecture: there is nothing to match, but the
+        # family door exists for exactly this -- build-new-family onboards the
+        # architecture (nearest recipe by geometry, capability-scored). Always
+        # end a refusal with the next command; a dead end trains users to
+        # give up on repos the system could have handled.
         return (f"{head}{body}\n"
-                f"This family is not supported yet -- https://github.com/Atomic-Germ/OpenFlowLM-Next to submit a request or PR.")
+                f"This family is not supported yet -- https://github.com/Atomic-Germ/OpenFlowLM-Next to submit a request or PR.\n"
+                f"Onboard it mechanically with `oflm dev build-new-family {model_name}`")
     if any("no GGUF-direct build" in n for n in notes):
         return (f"{head}{body}\n"
-                f"GGUF not yet implemented for this family.\n")
+                f"GGUF not yet implemented for this family.\n"
+                + (f"Try `{build}`\n" if build else
+                   f"Try `oflm dev build-new-spec --repo {model_name}`\n"))
     if any("row head" in n for n in notes):
+        suggestion = build or ("oflm dev build-new-spec --repo " + model_name)
         return (f"{head}{body}\n"
                 f"This family is supported, the size needs its own kernels.\n"
-                f"Try `oflm dev build-new-spec --repo <user>/<repo>" + (f"\n  {build}" if build else ""))
+                f"Try `{suggestion}`")
     if build:
         return (f"{head}{body}\n"
                 f"Assembling kernel failed. See errors above.\n  {build}")
     return (f"{head}{body}\n"
-            f"There are no kernels for the shape. If this is unexpected, \n"
+            f"There are no kernels for the shape yet. Build them with "
+            f"`oflm dev build-new-spec --repo {model_name}`, or if this is unexpected, "
             f"file a bug report at https://github.com/Atomic-Germ/OpenFlowLM-Next")
 
 
@@ -1904,7 +1980,7 @@ def spec_from_gguf_source(source):
         return None
     names = [x[0] if isinstance(x, (list, tuple)) else x for x in inv[1]]
     try:
-        return ModelSpec.from_gguf_metadata(inv[0])
+        return ModelSpec.from_gguf_metadata(inv[0], inv[1])
     except Exception:
         return None
 
@@ -2241,6 +2317,10 @@ def token_id_of(target, token):
     v = (t.get("model") or {}).get("vocab")
     if isinstance(v, dict) and isinstance(v.get(token), int):
         return v[token]
+    if isinstance(v, list):
+        for i, ent in enumerate(v):
+            if isinstance(ent, (list, tuple)) and ent and ent[0] == token:
+                return i
     return None
 
 
@@ -2491,9 +2571,17 @@ def normalize_tokenizer_config(target, repo, bases, modelscope=False, force=Fals
         if (isinstance(a, dict) and isinstance(a.get("content"), str)
                 and isinstance(a.get("id"), int)):
             name_to_id.setdefault(a["content"], a["id"])
-    for k, v in ((tj.get("model") or {}).get("vocab") or {}).items():
-        if isinstance(k, str) and isinstance(v, int):
-            name_to_id.setdefault(k, v)
+    _vocab = (tj.get("model") or {}).get("vocab") or {}
+    if isinstance(_vocab, dict):
+        for k, v in _vocab.items():
+            if isinstance(k, str) and isinstance(v, int):
+                name_to_id.setdefault(k, v)
+    elif isinstance(_vocab, list):
+        # Unigram form ([piece, score] pairs, index = id) -- what an SPM
+        # extraction writes; ids are the list positions.
+        for i, ent in enumerate(_vocab):
+            if isinstance(ent, (list, tuple)) and ent and isinstance(ent[0], str):
+                name_to_id.setdefault(ent[0], i)
 
     gguf_vocab = _gguf_vocab_size(target)
     installed_vocab = _tokenizer_vocab_size(target)
@@ -2523,11 +2611,29 @@ def normalize_tokenizer_config(target, repo, bases, modelscope=False, force=Fals
         for d in gen_docs + conf_docs:
             gen_eos |= _eos_ids_in(d)
     else:
+        # A size difference alone does not prove the vocabularies differ (the
+        # counters count added tokens differently across formats, and flagged
+        # identical vocabs as mismatched -- which then dropped id-only
+        # generation stops like llama3's <|eot_id|> 128009, so turns leaked
+        # their end token into the stream). Per id, identity is provable: when
+        # the GGUF's token at that id is the same string as the installed
+        # tokenizer's, the raw id names the same token in both vocabularies.
+        gguf_tokens = []
+        if (Path(target) / "model.gguf").is_file():
+            try:
+                _inv2 = read_gguf_inventory(str(Path(target) / "model.gguf"), limit_mb=32)
+            except Exception:
+                _inv2 = None
+            gguf_tokens = ((_inv2[0] if _inv2 else {}) or {}).get("tokenizer.ggml.tokens") or []
+        inv_name = {v: k for k, v in name_to_id.items()}
         for d in gen_docs + conf_docs:
             for nm in _end_token_strings(d):
                 tid = name_to_id.get(nm)
                 if tid is not None:
                     gen_eos.add(tid)
+            for gid in _eos_ids_in(d):
+                if gid < len(gguf_tokens) and inv_name.get(gid) == gguf_tokens[gid]:
+                    gen_eos.add(gid)
     if gguf_eos is not None or gen_eos:
         eos_ids = set(gen_eos)
         if gguf_eos is not None:
@@ -2535,6 +2641,18 @@ def normalize_tokenizer_config(target, repo, bases, modelscope=False, force=Fals
         et = _token_string(cfg.get("eos_token"))
         if et is not None and name_to_id.get(et) is not None:
             eos_ids.add(name_to_id[et])
+        # Turn-end tokens the installed tokenizer itself declares: correct ids by
+        # construction (same vocabulary), and the only stop source for GGUF-only
+        # repos whose base chain offers no generation_config (llama3's <|eot_id|>
+        # lives there). The vocabulary is deliberately turn-end-shaped --
+        # eot/im_end/end_of_turn/end_of_text -- NOT bare "end": harmony's
+        # <|end|> is a message separator mid-turn and must never join this set
+        # (the GGUF's own eos, <|return|>, covers gpt-oss's turn end).
+        for a in (tj.get("added_tokens") or []):
+            if isinstance(a, dict) and isinstance(a.get("id"), int) \
+                    and re.search(r"eot|im_end|end_of_turn|end_of_text|turn_end|endoftext",
+                                  a.get("content") or "", re.IGNORECASE):
+                eos_ids.add(a["id"])
     else:
         # The installed tokenizer's own control-token ids and every control token
         # NAME from any source (resolved into this vocabulary) are always safe to
@@ -3547,7 +3665,7 @@ def model_spec(model_dir):
                 inv = read_gguf_inventory(str(gguf))
                 if inv:
                     names = [x[0] if isinstance(x, (list, tuple)) else x for x in inv[1]]
-                    spec = ModelSpec.from_gguf_metadata(inv[0])
+                    spec = ModelSpec.from_gguf_metadata(inv[0], inv[1])
                     # the tokenizer's id count (the logits above it are undefined)
                     try:
                         spec = dataclasses.replace(spec, real_vocab=spec_from_model_dir(Path(model_dir)).real_vocab)
@@ -4181,10 +4299,106 @@ def _map_token(raw, table):
     return "".join(table[b] for b in raw)
 
 
+def _extract_spm_unigram(kv, tokens, scores, target, force=False):
+    """Sentencepiece-style embedded tokenizer (merges absent, scores present)
+    -> Unigram tokenizer.json at the GGUF's own token ids.
+
+    llama.cpp encodes these with a priority-merge walk over the stored scores,
+    which for BPE-converted files (llama2/3-era conversions, scores reaching
+    -1e9) are cumulative merge costs, not log-probs: HF Unigram Viterbi over
+    them shreds every word. Uniform scores make Viterbi fewest-pieces, which
+    tracks the BPE segmentation the vocabulary was built for (measured: exact
+    agreement with the HF tokenizer on ordinary text, round-trip exact).
+    Files whose scores are genuine log-probs keep them. Ids are preserved by
+    keeping every token in vocab order, specials included as added_tokens.
+    """
+    types = kv.get("tokenizer.ggml.token_type") or [1] * len(tokens)
+    eos_id = kv.get("tokenizer.ggml.eos_token_id")
+    if eos_id is None:
+        raise RuntimeError("the GGUF names no eos token; fetch the tokenizer from the base repo")
+    bos_id = kv.get("tokenizer.ggml.bos_token_id")
+    unk_id = next((i for i, t in enumerate(types) if t == 2),
+                  kv.get("tokenizer.ggml.unknown_token_id"))
+    if unk_id is None:
+        unk_id = eos_id
+    real_scores = bool(scores) and min(scores) >= -1000
+    vocab = []
+    added = []
+    for i, tok in enumerate(tokens):
+        typ = types[i] if i < len(types) else 1
+        sc = float(scores[i]) if real_scores and i < len(scores) else -1.0
+        if typ == 5:            # unused slot: keep the id, never let Viterbi pick it
+            sc = -1e9
+        vocab.append([tok, sc])
+        if typ in (2, 3, 4):
+            added.append({"id": i, "content": tok, "single_word": False,
+                          "lstrip": False, "rstrip": False, "normalized": False,
+                          "special": True})
+    bos_tok = tokens[bos_id] if isinstance(bos_id, int) and 0 <= bos_id < len(tokens) else None
+    add_bos = bool(kv.get("tokenizer.ggml.add_bos_token", True))
+    if add_bos and bos_tok:
+        post = {"type": "TemplateProcessing",
+                "single": [{"SpecialToken": {"id": bos_tok, "type_id": 0}},
+                           {"Sequence": {"id": "A", "type_id": 0}}],
+                "pair": [{"SpecialToken": {"id": bos_tok, "type_id": 0}},
+                         {"Sequence": {"id": "A", "type_id": 0}},
+                         {"SpecialToken": {"id": bos_tok, "type_id": 1}},
+                         {"Sequence": {"id": "B", "type_id": 1}}],
+                "special_tokens": {bos_tok: {"id": bos_tok, "ids": [bos_id], "tokens": [bos_tok]}}}
+    else:
+        post = {"type": "TemplateProcessing",
+                "single": [{"Sequence": {"id": "A", "type_id": 0}}],
+                "pair": [{"Sequence": {"id": "A", "type_id": 0}},
+                         {"Sequence": {"id": "B", "type_id": 1}}],
+                "special_tokens": {}}
+    tokenizer_json = {
+        "version": "1.0",
+        "truncation": None, "padding": None,
+        "added_tokens": sorted(added, key=lambda t: t["id"]),
+        "normalizer": {"type": "Sequence", "normalizers": [
+            {"type": "Prepend", "prepend": "▁"},
+            {"type": "Replace", "pattern": {"String": " "}, "content": "▁"}]},
+        "pre_tokenizer": None,
+        "post_processor": post,
+        "decoder": {"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+            {"type": "ByteFallback"}, {"type": "Fuse"},
+            {"type": "Strip", "content": " ", "start": 1, "stop": 0}]},
+        "model": {"type": "Unigram", "unk_id": unk_id, "byte_fallback": True,
+                  "vocab": vocab},
+    }
+    config_json = {
+        "bos_token": bos_tok,
+        "eos_token": tokens[eos_id] if 0 <= eos_id < len(tokens) else None,
+        "unk_token": tokens[unk_id] if 0 <= unk_id < len(tokens) else None,
+        "bos_token_id": bos_id,
+        "eos_token_id": [eos_id],
+        "add_bos_token": add_bos,
+        "tokenizer_class": "PreTrainedTokenizerFast",
+    }
+    template = kv.get("tokenizer.chat_template")
+    if template:
+        config_json["chat_template"] = template
+    written = []
+    for name, doc in (("tokenizer.json", tokenizer_json), ("tokenizer_config.json", config_json)):
+        dest = target / name
+        if dest.is_file() and not force:
+            continue
+        dest.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        written.append(name)
+    if template:
+        dest = target / "chat_template.jinja"
+        if not dest.is_file() or force:
+            dest.write_text(template if template.endswith("\n") else template + "\n", encoding="utf-8")
+            written.append("chat_template.jinja")
+    return written
+
+
 def extract_tokenizer_from_gguf(gguf_path, target, force=False):
     """tokenizer.json + tokenizer_config.json + chat_template.jinja from the
-    GGUF's embedded tokenizer. BPE (merges present) only: a mergeless
-    sentencepiece vocab cannot become a correct BPE file, and that raises.
+    GGUF's embedded tokenizer. BPE (merges present) builds a BPE file;
+    sentencepiece-style (scores present, no merges) builds a Unigram file at
+    the same token ids (see _extract_spm_unigram). Anything else raises.
     Returns the written file names."""
     # The vocab KV dominates the prefix; grow until the tensor infos parse.
     buf, inv = b"", None
@@ -4209,6 +4423,9 @@ def extract_tokenizer_from_gguf(gguf_path, target, force=False):
     if not tokens:
         raise RuntimeError("the GGUF carries no tokenizer.ggml.tokens; fetch the tokenizer from the base repo")
     if not merges:
+        scores = kv.get("tokenizer.ggml.scores") or []
+        if len(scores) == len(tokens):
+            return _extract_spm_unigram(kv, tokens, scores, target, force=force)
         raise RuntimeError(
             f"the embedded tokenizer ({model}) has no merges (sentencepiece-style); "
             "a BPE tokenizer.json cannot be derived from it -- fetch the tokenizer "
@@ -5411,11 +5628,24 @@ def main():
             else:
                 kdir = geom_dir
                 if kdir is None and not args.dry_run and spec is not None:
+                    # A shape-compatible installed set serves by packer law
+                    # (kv/vocab/rope may differ; the packer pads and slices) --
+                    # use it before building anything. Building is for
+                    # geometries nothing installed can run.
+                    kdir, _compat = find_compatible_set(spec, kernel_roots,
+                                                        source=gguf_source, need_gguf=gguf_mode)
+                    if kdir:
+                        geom_set = _compat
+                        geom_notes = []
+                        log(f"[INFO] compatible kernel set '{_compat}' serves this "
+                            f"geometry by shape (kv/vocab/rope may differ) -- linking "
+                            f"it instead of building")
+                if kdir is None and not args.dry_run and spec is not None:
                     # The geometry is known and this tree has the recipes, so the build
                     # is ours to run -- not a command to hand the user. `--dry-run` says
                     # it would happen and stops there.
                     kdir = build_geometry(spec, family, size_token, dir_name,
-                                         quiet=args.quiet)
+                                          quiet=args.quiet)
                     if kdir:
                         # kdir is <root>/<set name>/open_kernels, so the name is the
                         # directory that CONTAINS open_kernels.
@@ -5576,6 +5806,21 @@ def main():
                                  quiet=args.quiet, gguf_name=gguf_name if gguf_mode else None,
                                  want=NPU_EMBED_FILES if npue_embed else None, keep=keep_files)
 
+    # Offline heal: sidecars shipped with the geometry-matched kernel set
+    # (tokenizer/config files fetched at spec-build time by build-new-spec)
+    # fill whatever the repo climb and the embedded tokenizer could not --
+    # gated or vanished bases included. No manual downloads, ever.
+    if geom_dir and not npue_embed and not whisper_model:
+        _sc = Path(geom_dir) / "sidecars"
+        if _sc.is_dir():
+            for _f in ("config.json", "tokenizer.json", "tokenizer_config.json",
+                       "generation_config.json", "chat_template.jinja", "special_tokens_map.json"):
+                if not (target / _f).is_file() and (_sc / _f).is_file():
+                    shutil.copy2(_sc / _f, target / _f)
+                    if _f not in files:
+                        files.append(_f)
+                    log(f"[INFO]   {_f} <- kernel set sidecars (offline heal)")
+
     if npue_embed:
         if gguf_mode:
             # The engine stages a HuggingFace checkpoint from model.gguf on
@@ -5601,7 +5846,7 @@ def main():
                     else [] if whisper_open
                     else weights + ["tokenizer.json", "tokenizer_config.json"] if gguf_mode
                     else REQUIRED_FILES)
-    missing = [f for f in required if not (target / f).is_file()]
+    missing = _missing_required(target, required)
     if (not gguf_mode and whisper_model
             and missing == ["model.q4nx"]
             and (target / "model.open.safetensors").is_file()
@@ -5693,7 +5938,7 @@ def main():
                     log(f"[WARN] GGUF-embedded tokenizer unusable: {ex}")
                 else:
                     log(f"[INFO] tokenizer files from the GGUF itself: {', '.join(wrote)}")
-            missing = [f for f in required if not (target / f).is_file()]
+            missing = _missing_required(target, required)
     normalize_tokenizer_config(target, repo, get_base_chain(), modelscope, force=rebuild)
     # The chain ends at the OFFICIAL converted repo: a quant of a base whose own
     # tokenizer_config has no chat_template (Nanbeige 4.3-Base) still finds one in
@@ -5727,7 +5972,9 @@ def main():
         if missing:
             present = sorted(e.name for e in target.iterdir() if e.is_file())
             raise SystemExit(
-                f"Model is missing required files: {missing} (files present: {', '.join(present) or 'none'})")
+                f"Model is missing required files: {missing} (files present: {', '.join(present) or 'none'})\n"
+                f"Onboard it mechanically with `oflm dev build-new-family {repo_arg}` "
+                f"(climbs the base chain and derives what the repo lacks)")
     if gguf_mode and not npue_embed and not (target / "config.json").is_file():
         log("[WARN] No config.json in the repo; the engine will derive the config from the GGUF "
             "metadata (llama-family shapes only -- Granite etc. need a config.json).")

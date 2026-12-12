@@ -38,7 +38,7 @@ NON_SETTING_ENV_VARS = {
     "OFLM_PACK_SCRIPT", "OFLM_ADD_SCRIPT",
     # oflm dev source-tree plumbing (dev_command.cpp, not a user setting):
     # where the repo lives and an override for the built run_kernel harness.
-    "OFLM_REPO_ROOT", "OFLM_RUN_KERNEL",
+    "OFLM_REPO_ROOT", "OFLM_ROOT", "OFLM_RUN_KERNEL",
     # runtime plumbing
     "OFLM_BACKEND", "OFLM_PLATFORM", "OFLM_SERVE_PORT",
     "OFLM_DISABLE_UPDATE_CHECK", "OFLM_HF_OWNER",
@@ -89,6 +89,9 @@ NON_SETTING_ENV_VARS = {
     "OFLM_OPEN_GPTOSS_PREFILL", "OFLM_OPEN_GPTOSS_ATTN",
     "OFLM_OPEN_GPTOSS_HILO", "OFLM_OPEN_GPTOSS_HILO_EXPERTS", "OFLM_OPEN_PIPE_LOG",
     "OFLM_OPEN_HOST_ATTN", "OFLM_OPEN_HOST_ATTN_DECODE",
+    # Vision-output settle delay override (engine.cpp): a timing/bring-up knob
+    # for the post-output path, measured in ms, never a user setting.
+    "OFLM_OPEN_VISION_SETTLE_MS",
     # bring-up probes: dump a layer's activations / a packed pool, or opt back into the
     # f32 pool twin to isolate a numerics question. Diagnostics, never a preference.
     "OFLM_GGUF_POOL_F32", "OFLM_OPEN_DUMP_POOLS",

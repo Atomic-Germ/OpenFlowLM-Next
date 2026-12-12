@@ -308,7 +308,7 @@ def main():
             print(f"ERROR: could not read {args.gguf}", file=sys.stderr)
             return 1
         try:
-            spec = ModelSpec.from_gguf_metadata(inv[0]).to_dict()
+            spec = ModelSpec.from_gguf_metadata(inv[0], inv[1]).to_dict()
         except SpecError as exc:
             print(f"ERROR: the GGUF header cannot derive a spec ({exc})", file=sys.stderr)
             return 1
@@ -328,7 +328,7 @@ def main():
             try:
                 inv = read_gguf_inventory(url, limit_mb=96)
                 if inv:
-                    gguf_spec = ModelSpec.from_gguf_metadata(inv[0]).to_dict()
+                    gguf_spec = ModelSpec.from_gguf_metadata(inv[0], inv[1]).to_dict()
             except SpecError as exc:
                 gguf_error = exc
         if gguf_spec is not None:

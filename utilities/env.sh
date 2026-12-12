@@ -189,6 +189,10 @@ if [ -z "$OFLM_ROOT" ]; then
 fi
 OFLM_ROOT="$(cd -- "$OFLM_ROOT" 2>/dev/null && pwd)"
 export OFLM_ROOT
+# `oflm dev` reads OFLM_REPO_ROOT (dev_command.cpp); env.sh has always exported
+# OFLM_ROOT. Export both names for the same directory so the dev commands find
+# the tree from any cwd in a sourced shell, with no manual override to typo.
+export OFLM_REPO_ROOT="$OFLM_ROOT"
 
 # -----------------------------------------------------------------------------
 # 2. XRT (xrt-smi, xclbinutil, aiebu-asm, pyxrt)
@@ -457,7 +461,7 @@ fi
 # rather than tracked as it goes, so a variable that stops being set stops
 # being advertised.
 oflm_env_exported=(
-    OFLM_ROOT
+    OFLM_ROOT OFLM_REPO_ROOT
     XILINX_XRT XRT_ROOT
     PATH LD_LIBRARY_PATH PYTHONPATH
     ROCM_PATH ROCM_HOME ROCM_VERSION

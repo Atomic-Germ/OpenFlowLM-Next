@@ -113,6 +113,22 @@ def main() -> int:
         h = update_frozen_hash(TEST_LFM2, spec_path.name, spec.spec_hash())
         n = update_expected_name(TEST_NAMES, spec_path.stem, model)
         print(f"{spec_path.stem}: hash {h}; name {n}")
+    # Prune entries whose spec file no longer exists: specs are generated
+    # artifacts (wiped and rebuilt from repos), so a deleted spec must not
+    # leave a frozen entry pointing at nothing.
+    existing = {p.name for p in SPECS.glob("*.json")}
+    lines = TEST_LFM2.read_text().splitlines(keepends=True)
+    kept = []
+    pruned = []
+    for ln in lines:
+        m = HASH_ENTRY.match(ln)
+        if m and m["name"] not in existing:
+            pruned.append(m["name"])
+            continue
+        kept.append(ln)
+    if pruned:
+        TEST_LFM2.write_text("".join(kept))
+        print(f"pruned stale frozen entries: {', '.join(pruned)}")
     print("commit: specs/open-engine/tests/test_lfm2.py specs/open-engine/tests/test_spec_model_names.py")
     return 0
 

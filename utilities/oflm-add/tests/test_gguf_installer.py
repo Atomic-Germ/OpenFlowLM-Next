@@ -589,6 +589,8 @@ def _gguf_bytes(kv_items, tensors=()):
             return struct.pack("<I", val)
         if typ == 5:
             return struct.pack("<i", val)
+        if typ == 6:
+            return struct.pack("<f", val)
         if typ == 7:
             return bytes([1 if val else 0])
         if typ == 8:
@@ -865,6 +867,42 @@ def test_extract_tokenizer_refuses_mergeless_spm(tmp_path):
         assert "no merges" in str(ex)
     else:
         raise AssertionError("mergeless vocab must raise")
+
+
+def test_extract_mergeless_spm_writes_unigram_at_gguf_ids(tmp_path):
+    """Sentencepiece-style embedded tokenizer (scores, no merges): derive a
+    Unigram tokenizer.json at the GGUF's own token ids instead of refusing --
+    gated bases must not strand the install. Priority-style scores (llama.cpp
+    BPE conversions, reaching -1e9) become uniform: Viterbi over the raw
+    values shreds words; fewest-pieces tracks the BPE segmentation."""
+    kv = [
+        ("general.architecture", (8, "llama")),
+        ("tokenizer.ggml.model", (8, "llama")),
+        ("tokenizer.ggml.tokens", (9, (8, ["<unk>", "<s>", "</s>", "▁Hello", "▁world", "<0x00>"]))),
+        ("tokenizer.ggml.scores", (9, (6, [0.0, 0.0, 0.0, -14784.0, -2927.0, 0.0]))),
+        ("tokenizer.ggml.token_type", (9, (5, [2, 3, 3, 1, 1, 6]))),
+        ("tokenizer.ggml.bos_token_id", (4, 1)),
+        ("tokenizer.ggml.eos_token_id", (4, 2)),
+        ("tokenizer.ggml.add_bos_token", (7, True)),
+    ]
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(_gguf_bytes(kv))
+    out = tmp_path / "model"
+    out.mkdir()
+    wrote = oflm_add.extract_tokenizer_from_gguf(gguf, out)
+    assert wrote == ["tokenizer.json", "tokenizer_config.json"]
+
+    tok = json.loads((out / "tokenizer.json").read_text(encoding="utf-8"))
+    assert tok["model"]["type"] == "Unigram"
+    assert tok["model"]["unk_id"] == 0
+    # GGUF ids preserved: vocab is in GGUF order, specials keep their ids.
+    assert tok["model"]["vocab"][3] == ["▁Hello", -1.0]
+    specials = {t["content"]: t["id"] for t in tok["added_tokens"]}
+    assert specials == {"<unk>": 0, "<s>": 1, "</s>": 2}
+    cfg = json.loads((out / "tokenizer_config.json").read_text(encoding="utf-8"))
+    assert cfg["eos_token_id"] == [2]
+    assert cfg["bos_token_id"] == 1
+    assert cfg["add_bos_token"] is True
 
 
 def test_a_quant_can_be_named_at_the_repo():
