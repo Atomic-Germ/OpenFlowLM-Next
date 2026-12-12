@@ -277,9 +277,21 @@ q|k|v/o on gemm_bfp16 (hi/lo split), experts on its MXFP4 variant re-pointed per
 dispatch by the gxexpert patch, norms/rope/router/SwiGLU on the host, attention on
 the host or on attn_fa_gx tiers (GX_AF=0 keeps it host-side). Prefill numerics
 differ from the decode path's (bf16 GEMMs), so greedy continuations diverge while
-staying coherent — measured, not a bug. Catalogue points for gx/gp are unvalidated
-until a fixture/whole-layer gate runs at this geometry; do not ship a set that
-still needed `OPEN_KERNELS_UNVALIDATED=1` as "supported".
+staying coherent — measured, not a bug.
+
+Specs are generated artifacts, never shipped defaults: `oflm dev build-new-spec
+--repo <repo>` (or `--gguf <file>`) derives, builds, gates, registers and
+rebuilds with zero hand work. The dense attention probe cannot gate this family
+(gx worker + sinks; the probe compiles the dense worker and models no sink), so
+the recipe's WHOLE_LAYER_CHECK (`designs/gptoss/check_layer.py`, one layer vs
+the fp32 GGUF reference in `model/gptoss_gguf_reference.py`) is the attn gate:
+build-new-spec runs it when a local GGUF is at hand and registers the point on
+PASS (measured: res cos 0.999993, out_cond cos 1.0, experts match reference).
+Catalogue points are mechanical and happen on spec rebuilds; frozen lists are
+pruned/registered by register-spec.py on the same runs. Do not ship a set that
+still needed `OPEN_KERNELS_UNVALIDATED=1` as "supported" — but note a plain
+export only hits the catalogue wall for families whose recipe requires points;
+gptoss's does not.
 
 Load-time requant: a Q4_1/Q4_0 GGUF of this geometry (i1 files) installs and loads
 — experts snap to MXFP4 levels, attention requantizes to Q8_0 tiles — but that

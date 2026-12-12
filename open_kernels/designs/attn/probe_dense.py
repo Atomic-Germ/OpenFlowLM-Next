@@ -247,7 +247,7 @@ def probe(meta: In, qg: In, kvn: In, cache: In, new: Out, og: Out, *, key: Compi
                       tile=Tile(0, 2), stack_size=0x1800)]
     for c in range(1, ACORES):
         workers.append(Worker(make_attn_body(c), fn_args=[inp.cons()] + bc() + [ogs[c].prod()] + abufs(c) + afns,
-                              tile=Tile(c, 2), stack_size=0x1800))
+                              tile=Tile(c % 8, 2 + c // 8), stack_size=0x1800))
 
     def tap(n, o, l):
         return TensorAccessPattern((1, n), o, [1, 1, 1, l], [0, 0, 0, 1])
