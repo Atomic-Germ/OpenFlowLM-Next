@@ -182,7 +182,6 @@ def test_no_shipped_models_hash_moved():
         "gemma-3-12b-it-qat-int4-gguf.json": "sha256:2816c320d098ea1e351742478bc4a8a25de05d45c7ea37b5af36ac9c3fc5ce57",
         "gemma-3-4b-it-gguf.json": "sha256:9b406f66e69f19f5e250389e8e12cb940eca69cea1f5f9a95ee84092079a23aa",
         "gemma-3-4b-it-qat-gguf.json": "sha256:9b406f66e69f19f5e250389e8e12cb940eca69cea1f5f9a95ee84092079a23aa",
-        "gemma-3-4b-it-qat-int4-gguf.json": "sha256:9b406f66e69f19f5e250389e8e12cb940eca69cea1f5f9a95ee84092079a23aa",
         "gemma-4-12b-it-qat-q4_0-gguf.json": "sha256:47f6e4ed7aff6b93dc061750f41a8a5f0ae14d6fc4f31c1f716a5f70bc84a0da",
         "gpt-oss-20b-gguf.json": "sha256:3ccaa1bf5c4795eb7a6a15b51339b4d00527bda2112d6caac81a4c01a7396aec",
         "gpt-oss-20b-mxfp4-q4.json": "sha256:b6290eefd32af85c5ccdcc081f0ac6df2a50f6b9619520706f95ede29d19fe1d",
@@ -290,6 +289,8 @@ def test_no_shipped_models_hash_moved():
         "yi-9b-200k-gguf.json": "sha256:136ae347ad494fb5cb3b0f3ca3623b317d501015a71f49c971771ba6a51ac16e",
         "yi-coder-9b-chat-gguf.json": "sha256:eb2c470817d8c496c3c4c90d41b9d0fbfe61b6b800bce309322933654026a670",
         "yi-coder-9b-gguf.json": "sha256:eb2c470817d8c496c3c4c90d41b9d0fbfe61b6b800bce309322933654026a670",
+        "gpt-oss-gpt5.2-distill-npu2.json": "sha256:3ccaa1bf5c4795eb7a6a15b51339b4d00527bda2112d6caac81a4c01a7396aec",
+        "openai_gpt-oss-20b-gguf-mxfp4-experimental.json": "sha256:3ccaa1bf5c4795eb7a6a15b51339b4d00527bda2112d6caac81a4c01a7396aec",
     }
     specs = pathlib.Path(__file__).resolve().parents[3] / "open_kernels" / "recipes" / "specs"
     assert {p.name for p in specs.glob("*.json")} == set(frozen), "a new shipped spec wants a hash here"

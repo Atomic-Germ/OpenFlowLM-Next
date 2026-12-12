@@ -228,6 +228,7 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                  (64, 32, 4, 64, False, False, False, False),    # tinyllama-2b-gguf (the attention gate, designs/attn/probe_dense.py)
                  (128, 32, 4, 128, False, False, False, False),  # yi-9bx2-moe-i1-gguf (the attention gate, designs/attn/probe_dense.py)
                  (64, 16, 16, 64, False, False, False, True),    # qwen1.5-0.5b-gguf (the attention gate, designs/attn/probe_dense.py)
+                 (64, 64, 8, 64, False, False, False, False),    # gpt-oss-20b-gguf (whole-layer gate, designs/gptoss/check_layer.py)
                  keys=("head_dim", "num_heads", "num_kv_heads", "rotary_dim",
                        "qk_norm", "attn_gate", "qk_norm_post_rope", "qkv_bias"),
                  # the MoE and Qwen3.5 recipes predate the post-RoPE and bias knobs and never set them

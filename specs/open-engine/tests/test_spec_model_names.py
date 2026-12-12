@@ -26,7 +26,7 @@ SPECS = Path(__file__).resolve().parents[3] / "open_kernels" / "recipes" / "spec
 EXPECTED = {
     "deepseek-r1-0528-qwen3-8b-gguf": "DeepSeek-R1-0528-Qwen3-8B-GGUF-NPU2",
     "gemma-4-12b-it-qat-q4_0-gguf": "gemma-4-12B-it-qat-q4_0-gguf-NPU2",
-    "gpt-oss-20b-gguf": "GPT-OSS-20B-GGUF-NPU2",
+    "gpt-oss-20b-gguf": "gpt-oss-20b-NPU2",
     "gpt-oss-20b-mxfp4-q4": "gpt-oss-20b-MXFP4-Q4-NPU2",
     "hy-mt1.5-7b-gguf": "HY-MT1.5-7B-GGUF-NPU2",
     "hy-mt2-7b-gguf": "Hy-MT2-7B-GGUF-NPU2",
@@ -128,6 +128,8 @@ EXPECTED = {
     "yi-9b-200k-gguf": "Yi-9B-200K-GGUF-NPU2",
     "yi-coder-9b-chat-gguf": "Yi-Coder-9B-Chat-GGUF-NPU2",
     "yi-coder-9b-gguf": "Yi-Coder-9B-GGUF-NPU2",
+    "gpt-oss-gpt5.2-distill-npu2": "GPT-OSS-GPT5.2-Distill-NPU2-NPU2",
+    "openai_gpt-oss-20b-gguf-mxfp4-experimental": "openai_gpt-oss-20b-GGUF-MXFP4-Experimental-NPU2",
 }
 
 

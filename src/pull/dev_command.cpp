@@ -76,9 +76,26 @@ std::string python_exe(const fs::path& repo) {
 #endif
 }
 
+bool looks_like_repo(const fs::path& p) {
+    std::error_code ec;
+    return fs::is_regular_file(p / "utilities" / "build-new-spec.py", ec)
+        || fs::is_regular_file(p / "open_kernels" / "recipes" / "spec.py", ec);
+}
+
 fs::path find_repo_root() {
-    if (const char* e = std::getenv("OFLM_REPO_ROOT")) {
-        if (*e && fs::is_directory(e)) return fs::weakly_canonical(fs::path(e));
+    // OFLM_REPO_ROOT is what `oflm dev` reads; OFLM_ROOT is what env.sh
+    // exports. Accept either name, but only when the directory actually looks
+    // like a source tree: a typo'd override (`OFLM_REPO_ROOT=/` for `./`)
+    // used to be trusted blindly and every script/toolchain lookup then
+    // reported "not found" under the wrong root.
+    for (const char* name : {"OFLM_REPO_ROOT", "OFLM_ROOT"}) {
+        const char* e = std::getenv(name);
+        if (!e || !*e) continue;
+        const fs::path cand(e);
+        if (fs::is_directory(cand) && looks_like_repo(cand))
+            return fs::weakly_canonical(cand);
+        std::cerr << "[oflm dev] " << name << "=" << e
+                  << " is not an OpenFlowLM source tree; ignoring it.\n";
     }
     std::vector<fs::path> starts;
     std::error_code ec;
@@ -87,9 +104,7 @@ fs::path find_repo_root() {
     if (!exe_dir.empty()) starts.push_back(exe_dir);
     for (auto p : starts) {
         for (int i = 0; i < 8 && !p.empty(); ++i) {
-            if (fs::is_regular_file(p / "utilities" / "build-new-spec.py", ec))
-                return fs::weakly_canonical(p, ec);
-            if (fs::is_regular_file(p / "open_kernels" / "recipes" / "spec.py", ec))
+            if (looks_like_repo(p))
                 return fs::weakly_canonical(p, ec);
             auto parent = p.parent_path();
             if (parent == p) break;
@@ -138,6 +153,21 @@ ToolchainStatus detect_toolchain(const fs::path& repo) {
     s.mlir_aie = fs::exists(mlir);
     s.peano_dir = peano.string();
     s.mlir_aie_dir = mlir.string();
+    // env.sh exports the toolchain locations directly; honour them so a
+    // correctly-sourced shell reports "ok" even when the venv does not live
+    // under this repo root (installed `oflm` run from a source tree, say).
+    if (!s.mlir_aie) {
+        if (const char* e = std::getenv("MLIR_AIE_INSTALL_DIR"); e && *e && fs::is_directory(e)) {
+            s.mlir_aie = true;
+            s.mlir_aie_dir = e;
+        }
+    }
+    if (!s.peano) {
+        if (const char* e = std::getenv("PEANO_INSTALL_DIR"); e && *e && fs::is_directory(e)) {
+            s.peano = true;
+            s.peano_dir = e;
+        }
+    }
 #ifdef __linux__
     s.npu_dev = fs::exists("/dev/accel/accel0") || fs::exists("/dev/xdna0");
 #else

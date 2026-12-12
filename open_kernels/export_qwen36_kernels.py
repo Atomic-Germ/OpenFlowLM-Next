@@ -637,6 +637,19 @@ def main() -> int:
         except Exception:
             pass
     tj.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    # Sidecars fetched at spec-build time (build-new-spec) ship with the set so
+    # installs can heal offline from the geometry-matched kernel set.
+    if a.spec:
+        _sc_src = Path(a.spec).parent / f"{Path(a.spec).name.removesuffix('.json')}.sidecars"
+        if _sc_src.is_dir():
+            _sc_dst = out_root / "sidecars"
+            _sc_dst.mkdir(exist_ok=True)
+            _n = 0
+            for _f in _sc_src.iterdir():
+                if _f.is_file():
+                    shutil.copyfile(_f, _sc_dst / _f.name)
+                    _n += 1
+            print(f"sidecars: {_n} file(s) -> {_sc_dst}")
     print(f"-> {out_root}  (manifest.json + toolchain.json: mlir-aie {info['mlir_aie_version']}, "
           f"Peano {info['peano_version']})")
 

@@ -557,6 +557,14 @@ def hf_config_check(spec: ModelSpec) -> dict:
 
 
 GEN_KERNELS = "designs/gptoss/gen_kernels.py"
+# The whole-layer numeric gate build-new-spec runs when the dense attention
+# probe cannot gate this family (RB=8 gx worker + sinks): one layer through
+# gx_att + host route + gx_moe against the fp32 GGUF reference.
+WHOLE_LAYER_CHECK = "designs/gptoss/check_layer.py"
+# What the bounded gate fetch pulls from a repo when no local file is at hand:
+# layer 0 whole (the check runs one layer) plus the embedding rows of the
+# gate's prompt ids (build-new-spec's GATE_IDS). Any same-shape GGUF serves.
+WHOLE_LAYER_TENSORS = {"prefixes": ["blk.0."], "row_tensors": ["token_embd.weight"]}
 KERNEL_SOURCES = [
     "designs/gptoss/*.py", "designs/gptoss/*.h", "designs/gemv_q4/gemv_q8.h", "designs/gemv_q4/gemv_mx4.h", "designs/gemv_q4/mx4_codes.h",
     "designs/gemv_q4/gemv_q4.h", "designs/gemv_q4/gemv_tab.h",

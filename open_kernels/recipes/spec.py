@@ -443,12 +443,57 @@ class ModelSpec:
         return HF_FAMILIES[mt](cfg, real_vocab)
 
     @classmethod
-    def from_gguf_metadata(cls, md: Mapping[str, Any]) -> "ModelSpec":
-        """From a GGUF's key/value metadata (llama.cpp's key names)."""
+    def from_gguf_metadata(cls, md: Mapping[str, Any], tensors=None) -> "ModelSpec":
+        """From a GGUF's key/value metadata (llama.cpp's key names).
+
+        `tensors` (the inventory's (name, type, dims) triples) lets the SHAPES
+        overrule the header where they disagree: headers lie (converters write
+        template defaults), tensor extents do not. Shape-derivable fields --
+        hidden, vocab, heads, kv heads, FFN widths -- are corrected from the
+        actual tensor dims when they contradict the metadata; fields shapes
+        cannot tell (rope law, eps) stay metadata-derived."""
         arch = md.get("general.architecture")
         if arch not in GGUF_FAMILIES:
             raise SpecError(f"general.architecture {arch!r} has no recipe (known: {sorted(GGUF_FAMILIES)})")
-        return GGUF_FAMILIES[arch](md)
+        # Defaults llama.cpp itself applies when a converter omits the key --
+        # the runtime law for that file, so derivation must not be stricter
+        # than the runtime it feeds (a missing rope.freq_base once made a
+        # whole bare-dir install fail derivation while llama.cpp ran the file
+        # happily at the 10000 default).
+        md = dict(md)
+        if f"{arch}.rope.freq_base" not in md:
+            md[f"{arch}.rope.freq_base"] = 10000.0
+        if f"{arch}.attention.head_count_kv" not in md and f"{arch}.attention.head_count" in md:
+            md[f"{arch}.attention.head_count_kv"] = md[f"{arch}.attention.head_count"]
+        spec = GGUF_FAMILIES[arch](md)
+        if tensors:
+            dims = {n: list(d) for n, _t, d in tensors if len(d) >= 2}
+            adj: dict[str, Any] = {}
+            te = dims.get("token_embd.weight")
+            if te:
+                if te[0] != spec.hidden:
+                    adj["hidden"] = int(te[0])
+                if te[1] != spec.vocab:
+                    adj["vocab"] = int(te[1])
+                    adj["real_vocab"] = min(spec.real_vocab, int(te[1]))
+            hd = spec.head_dim
+            if hd:
+                q = dims.get("blk.0.attn_q.weight")
+                if q and q[1] % hd == 0 and q[1] // hd != spec.num_heads:
+                    adj["num_heads"] = int(q[1] // hd)
+                k = dims.get("blk.0.attn_k.weight")
+                if k and k[1] % hd == 0 and k[1] // hd != spec.num_kv_heads:
+                    adj["num_kv_heads"] = int(k[1] // hd)
+            gate = dims.get("blk.0.ffn_gate.weight")
+            if gate and spec.intermediate and gate[1] != spec.intermediate:
+                adj["intermediate"] = int(gate[1])
+            gexp = dims.get("blk.0.ffn_gate_exps.weight")
+            if gexp and len(gexp) >= 3 and spec.moe_intermediate and gexp[1] != spec.moe_intermediate:
+                adj["moe_intermediate"] = int(gexp[1])
+            if adj:
+                from dataclasses import replace as _replace
+                spec = _replace(spec, **adj)
+        return spec
 
     @classmethod
     def from_gguf_candidate(cls, md: Mapping[str, Any], family: str,

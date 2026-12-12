@@ -28,6 +28,7 @@ from .gguf_pool import (  # noqa: F401
     pack_q8_pool_lmhead,
     q4_chunk_bytes,
     q8_chunk_bytes,
+    read_gguf,
 )
 
 # Q8_CH_F32 is defined in gguf_scale_width; re-export for convenience
