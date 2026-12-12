@@ -45,9 +45,12 @@ public:
         // scale, 2-bit codes {-1,0,+1,+2} * d. Prism's fork-only PQ2_0/PTQ1_0
         // (types 142/143) are NOT here -- they need the fork's decode law.
         Q1_0 = 41, Q2_0 = 42,
-        // MXFP4 (39): GPT-OSS's experts -- one e8m0 exponent byte + 16 nibble
-        // bytes per 32 values. The gx pack ops read it as raw nibbles (pools.cpp);
-        // embed_row does not dequantize it, as in the contributor fork.
+        // MXFP4 (39): GPT-OSS's experts first, but not only there -- one e8m0
+        // exponent byte + 16 nibble bytes per 32 values. The gx pack ops read it
+        // as raw nibbles (pools.cpp); dequant_row decodes it exactly like every
+        // other block quant, so any family's MXFP4 tensors requantize through
+        // the generic pool path (an MXFP4_MOE file of a dense model may not
+        // even contain any -- packing follows the file's actual types).
         MXFP4 = 39,
     };
 

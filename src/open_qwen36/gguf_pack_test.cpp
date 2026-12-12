@@ -538,6 +538,77 @@ int main() {
         if (bad0) return 1;
     }
 
+    // ---- MXFP4 outside GPT-OSS: the generic reader decodes it exactly and
+    // std_perm_gguf requantizes it like any other source quant (an MXFP4_MOE
+    // Qwen-MoE file's experts are the live case: they used to die at load with
+    // "convert the others with q4nx-build"). embed_row is bit-exact; the pool
+    // requant is bounded by half a q4_1 step per block.
+    {
+        static constexpr float kRef[16] = {0, 1, 2, 3, 4, 6, 8, 12,
+                                           0, -1, -2, -3, -4, -6, -8, -12};
+        const unsigned rows = 64, cols = 512, nb = cols / 32;
+        std::vector<uint8_t> mbytes(static_cast<size_t>(rows) * nb * 17, 0);
+        std::vector<float> mvals(static_cast<size_t>(rows) * cols);
+        for (unsigned r = 0; r < rows; ++r) {
+            for (unsigned b = 0; b < nb; ++b) {
+                uint8_t* p = mbytes.data() + (static_cast<size_t>(r) * nb + b) * 17;
+                // include the e8m0 subnormal-guard exponents 0 and 1 in the sweep
+                const uint8_t e = (r == 0 && b == 0) ? 0 : (r == 0 && b == 1) ? 1
+                                  : static_cast<uint8_t>(120 + rng() % 10);
+                p[0] = e;
+                const uint32_t bits = e < 2 ? (0x00200000u << e)
+                                            : (static_cast<uint32_t>(e - 1) << 23);
+                float d;
+                std::memcpy(&d, &bits, 4);
+                for (unsigned j = 0; j < 16; ++j) {
+                    const uint8_t lo = static_cast<uint8_t>(rng() % 16);
+                    const uint8_t hi = static_cast<uint8_t>(rng() % 16);
+                    p[1 + j] = static_cast<uint8_t>(lo | (hi << 4));
+                    mvals[static_cast<size_t>(r) * cols + b * 32 + j] = d * kRef[lo];
+                    mvals[static_cast<size_t>(r) * cols + b * 32 + 16 + j] = d * kRef[hi];
+                }
+            }
+        }
+        GgufFile gx(write_gguf_tensors(dir, "test-mxfp4.gguf",
+            {{"blk.0.attn_q.weight", {cols, rows}, 39, mbytes}}));
+
+        size_t bbad = 0;
+        std::vector<float> rowv(cols);
+        for (unsigned r = 0; r < rows; ++r) {
+            gx.embed_row("blk.0.attn_q.weight", r, cols, rowv.data());
+            for (unsigned k = 0; k < cols; ++k)
+                if (f32_bits(rowv[k]) != f32_bits(mvals[static_cast<size_t>(r) * cols + k]))
+                    ++bbad;
+        }
+        std::printf("%s embed_row MXFP4 (%zu values differ)\n", bbad ? "FAIL" : "ok", bbad);
+        if (bbad) return 1;
+
+        std::vector<uint8_t> px(static_cast<size_t>(op.nch) * 6144, 0);
+        pools::apply(op, gx, 0, px.data(), px.size(), 6144);
+        size_t pbad = 0;
+        for (size_t c = 0; c < op.nch; ++c) {
+            const uint8_t* d = px.data() + c * 6144;
+            const size_t per_band = 4;
+            const size_t rows0 = 64 * (c / per_band) + 32 * (c % 2);
+            const size_t cols0 = 256 * ((c % per_band) / 2);
+            for (size_t r = 0; r < 32; ++r)
+                for (size_t k = 0; k < 256; ++k) {
+                    const size_t kb = k / 32;
+                    const float df = *reinterpret_cast<const float*>(d + 4 * (kb * 32 + r));
+                    const float mf = *reinterpret_cast<const float*>(d + 1024 + 4 * (kb * 32 + r));
+                    const size_t p = (r / 16) * 4096 + k * 16 + (r % 16);
+                    const uint8_t byte = d[2048 + (p >> 1)];
+                    const uint8_t nib = (p & 1) ? byte >> 4 : byte & 0xF;
+                    const float got = nib * df + mf;
+                    const float want = mvals[(rows0 + r) * cols + cols0 + k];
+                    if (std::fabs(got - want) > 0.51f * df + 1e-6f) ++pbad;
+                }
+        }
+        std::printf("%s std_perm_gguf MXFP4 requant (%zu values over half-step)\n",
+                    pbad ? "FAIL" : "ok", pbad);
+        if (pbad) return 1;
+    }
+
     // ---- expert_stripes_gguf / expert_down_gguf: 3-D [in, n, experts] sources
     {
         const unsigned hid = 512, ff = 256, E = 3;

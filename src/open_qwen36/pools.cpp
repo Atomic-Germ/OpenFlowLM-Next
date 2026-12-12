@@ -261,11 +261,13 @@ void gguf_chunk(const GgufFile& g, const std::string& name, const GgufFile::Tens
                     t.type == GgufFile::Type::Q5_0 || t.type == GgufFile::Type::Q5_1 ||
                     t.type == GgufFile::Type::Q8_0 || t.type == GgufFile::Type::Q4_K ||
                     t.type == GgufFile::Type::Q5_K || t.type == GgufFile::Type::Q6_K ||
-                    t.type == GgufFile::Type::IQ4_NL || t.type == GgufFile::Type::IQ4_XS;
+                    t.type == GgufFile::Type::IQ4_NL || t.type == GgufFile::Type::IQ4_XS ||
+                    t.type == GgufFile::Type::MXFP4 ||
+                    t.type == GgufFile::Type::F32 || t.type == GgufFile::Type::F16 ||
+                    t.type == GgufFile::Type::BF16;
     if (!kq && t.type != GgufFile::Type::Q4_0 && t.type != GgufFile::Type::Q4_1)
         fail(name + " is " + GgufFile::type_name(t.type) + "; std_perm_gguf packs Q4_0/Q4_1 and "
-             "requantizes Q2_0/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS "
-             "(convert the others with q4nx-build)");
+             "requantizes Q2_0/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS/MXFP4/F32/F16/BF16");
     if (ch != Q4_CHUNK && ch != GGUF_CHUNK)
         fail(name + ": pool chunk " + std::to_string(ch) +
              " is neither the q4_1 law nor the GGUF-direct twin's f32 one");
@@ -1138,11 +1140,13 @@ void apply(const PackOp& op, const WeightFile& m, int layer, uint8_t* dst, size_
                         t.type == GgufFile::Type::Q5_0 || t.type == GgufFile::Type::Q5_1 ||
                         t.type == GgufFile::Type::Q8_0 || t.type == GgufFile::Type::Q4_K ||
                         t.type == GgufFile::Type::Q5_K || t.type == GgufFile::Type::Q6_K ||
-                        t.type == GgufFile::Type::IQ4_NL || t.type == GgufFile::Type::IQ4_XS;
+                        t.type == GgufFile::Type::IQ4_NL || t.type == GgufFile::Type::IQ4_XS ||
+                        t.type == GgufFile::Type::MXFP4 ||
+                        t.type == GgufFile::Type::F32 || t.type == GgufFile::Type::F16 ||
+                        t.type == GgufFile::Type::BF16;
         if (!kq && t.type != GgufFile::Type::Q4_0 && t.type != GgufFile::Type::Q4_1)
             fail(name + " is " + GgufFile::type_name(t.type) + "; std_perm_gguf packs Q4_0/Q4_1 and "
-                 "requantizes Q2_0/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS "
-                 "(convert the others with q4nx-build)");
+                 "requantizes Q2_0/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS/MXFP4/F32/F16/BF16");
         // Which chunk law the POOL wants (m.chunk_bytes): the GGUF-direct twin
         // widens the block scales exactly to f32 (planes of 1024 B, codes at
         // 2048), and the q4_1 twin this file also serves for the f32-numerics
@@ -1428,9 +1432,12 @@ void apply(const PackOp& op, const WeightFile& m, int layer, uint8_t* dst, size_
         const std::string name = with_layer(op.tensor, layer);
         const GgufFile& g = dynamic_cast<const GgufFile&>(m);
         const GgufFile::TensorInfo& t = g.tensor(name);
-        if (t.type != GgufFile::Type::Q4_0 && t.type != GgufFile::Type::Q4_1)
+        if (t.type != GgufFile::Type::Q4_0 && t.type != GgufFile::Type::Q4_1 &&
+            t.type != GgufFile::Type::MXFP4 && t.type != GgufFile::Type::F32 &&
+            t.type != GgufFile::Type::F16 && t.type != GgufFile::Type::BF16)
             fail(name + " is " + GgufFile::type_name(t.type) +
-                 "; fl_q4 packs Q4_0 / Q4_1 with their codes kept");
+                 "; fl_q4 packs Q4_0/Q4_1 with their codes kept and requantizes "
+                 "MXFP4/F32/F16/BF16 (the gguf_chunk law)");
         if (op.rows % 64 || op.in_dim % 256 || op.chunk0 % 32)
             fail("fl_q4 " + name + ": " + std::to_string(op.rows) + " rows / " +
                  std::to_string(op.in_dim) + " columns at column " + std::to_string(op.chunk0) +

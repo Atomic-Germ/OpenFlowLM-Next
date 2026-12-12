@@ -157,7 +157,13 @@ GGUF_QUANT_PREFERENCE = ["MXFP4", "Q4_1", "Q4_0", "Q6_K", "Q8_0", "Q5_K", "Q4_K"
 # MXFP4 sits just above Q4_1: it is GPT-OSS's native expert format, and the
 # alternative -- an i1 Q4_1 file whose experts requantize to MXFP4 levels at
 # load -- loses enough precision to break coherence (measured: the Q4_1 file
-# rambles, the MXFP4 file answers). When a repo offers MXFP4, take it.
+# rambles, the MXFP4 file answers). When a repo offers MXFP4, take it. This is
+# general, not GPT-OSS's alone: any family's MXFP4 tensors (an MXFP4_MOE
+# Qwen-MoE file's experts, say) dequantize exactly and requantize through the
+# same pool path as a Q8_0/K-quant source, so the preference holds wherever
+# the file really carries the type. (The name may lie: MXFP4_MOE on a dense
+# model converts nothing and ships Q8_0 -- packing follows the file's actual
+# types, and the install log says so.)
 # The SAME choice for an NpuEmbeddings GGUF (bert / nomic-bert). Those packers
 # dequantize every tensor to F32 and pack the checkpoint, so there is no q4_1
 # pool to preserve and the source's precision is all that matters. Measured
@@ -3930,7 +3936,8 @@ GGML_TYPE_NAMES = {
     # packing uses type 42; PQ2_0/PTQ1_0 (Prism fork-only) use 142/143 and
     # are deliberately NOT listed -- they have no upstream decode law.
     41: "Q1_0", 42: "Q2_0",
-    # MXFP4 (39): GPT-OSS's experts, ingested by the gx pack ops (pools.cpp).
+    # MXFP4 (39): GPT-OSS's experts first (the gx pack ops read the nibbles raw),
+    # but every family's tensors ride the generic requant path too (pools.cpp).
     39: "MXFP4",
 }
 # Tensor types the NPU packers ingest (pools.cpp std_perm_gguf for the

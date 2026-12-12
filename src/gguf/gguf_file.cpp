@@ -995,11 +995,36 @@ void GgufFile::dequant_row(const TensorInfo& t, size_t row, size_t dim, float* o
             }
             break;
         }
+        case Type::MXFP4: {
+            // MXFP4 (ggml type 39): 4-bit FLOAT. One e8m0 exponent byte + 16 nibble
+            // bytes per 32 values; the low nibble of byte j is value j, the high
+            // nibble value j+16 (the Q4_0/Q4_1 raster). value = KVALUES[nibble] *
+            // 2^(e-128), KVALUES being twice the e2m1 level (llama.cpp's convention,
+            // the same law pools.cpp's gx tiles and model/mxfp4.py use), with
+            // ggml's subnormal guard for e < 2. The gx pack ops read the nibbles
+            // raw; every other reader gets the exact f32 row here and requantizes
+            // it like any other source quant.
+            static constexpr float kMxfp4Values[16] = {0, 1, 2, 3, 4, 6, 8, 12,
+                                                       0, -1, -2, -3, -4, -6, -8, -12};
+            const uint8_t* p = base + row * (dim / 32) * 17;
+            for (size_t b = 0; b < dim / 32; ++b, p += 17) {
+                const uint8_t e = p[0];
+                const uint32_t bits = e < 2 ? (0x00200000u << e)
+                                            : (static_cast<uint32_t>(e - 1) << 23);
+                float d;
+                std::memcpy(&d, &bits, 4);
+                for (size_t j = 0; j < 16; ++j) {
+                    out[b * 32 + j] = d * kMxfp4Values[p[1 + j] & 0xF];
+                    out[b * 32 + 16 + j] = d * kMxfp4Values[p[1 + j] >> 4];
+                }
+            }
+            break;
+        }
         default:
             fail(std::string("the embedding is ") + type_name(t.type) +
                  "; this reader dequantizes F32/F16/BF16/Q2_0/Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/"
-                 "Q6_K/IQ4_NL/IQ4_XS rows "
-                 "(convert the model with q4nx-build, or quantize the embedding to a supported type)");
+                 "Q6_K/IQ4_NL/IQ4_XS/MXFP4 rows "
+                 "(quantize the embedding to a supported type)");
     }
 }
 

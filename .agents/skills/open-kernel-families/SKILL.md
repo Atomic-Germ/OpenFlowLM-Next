@@ -298,6 +298,18 @@ Load-time requant: a Q4_1/Q4_0 GGUF of this geometry (i1 files) installs and loa
 snap is lossy enough to mush the experts' output. The native MXFP4 file is the
 quality path; the requant tax is paid at load, more for files farther from native.
 
+MXFP4 is general, not GPT-OSS's alone: `GgufFile::dequant_row` decodes type 39
+exactly (e8m0 + nibbles, the gx law) and the generic pack ops (`std_perm_gguf`,
+`gguf_chunk`, `fl_q4`) requantize MXFP4 — and F32/F16/BF16 tensors — through
+the same per-tensor path as Q8_0/K-quants, so an MXFP4_MOE file of any MoE
+family (Qwen3.5-MoE experts MXFP4, shared experts BF16) installs and loads.
+Watch the label, not the name: llama.cpp's MXFP4_MOE rule only targets routed
+experts, so the same quantize on a dense model ships plain Q8_0 — the installer
+already logs "packing by the file's actual types" for that case. Native MXFP4
+on-core tiles (`gemv_mx4.h`) exist only on the gx route; everywhere else the
+values take one requant step into the q4_1 pool, and load time grows with the
+distance from native.
+
 ### Qwen3.5-VL
 
 The text arch is `qwen35`; the vision tower is Qwen3-VL's
