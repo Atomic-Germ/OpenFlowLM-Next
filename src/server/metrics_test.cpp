@@ -6,6 +6,7 @@
 
 #include "server/metrics.hpp"
 #include "server/model_residency.hpp"
+#include "server/generation_duration.hpp"
 
 static int failures = 0;
 static int checks = 0;
@@ -135,6 +136,27 @@ static void test_response_accounting_once() {
     const auto snap = col.snapshot({});
     ok(snap.http_requests_total == 1 && snap.http_errors_total == 1,
        "response and later exception count as one error request");
+}
+
+static void test_generation_duration() {
+    using namespace std::chrono;
+    const oflm::server::GenerationClock::time_point start{};
+    const auto first = oflm::server::generation_duration_ns(start, start + milliseconds(1250));
+    const auto second = oflm::server::generation_duration_ns(start, start + milliseconds(750));
+    ok(first == 1'250'000'000 && second == 750'000'000, "elapsed time is measured in integer nanoseconds");
+    ok(oflm::server::generation_duration_ns(start, start - nanoseconds(1)) == 0,
+       "a reversed interval cannot wrap to an enormous duration");
+    oflm::metrics::Collector col;
+    col.record_generation("timed", 1, 1, 1, 1, 0, first);
+    col.record_generation("timed", 1, 1, 1, 1, 0, second);
+    const auto snap = col.snapshot({});
+    ok(snap.by_model.at("timed").total_duration_ns == 2'000'000'000, "collector accumulates nanoseconds");
+    ok(snap.by_model.at("timed").generation_requests == 2, "two completed generations are counted once each");
+    contains(oflm::metrics::render_prometheus(snap),
+             "oflm_total_duration_seconds_total{model=\"timed\"} 2.000000", "Prometheus exports seconds");
+    const auto json = oflm::metrics::render_json_summary(snap);
+    ok(json["oflm"]["models"]["timed"]["total_duration_seconds_total"] == 2.0,
+       "JSON exports the same seconds");
 }
 
 static void test_chat_residency() {
@@ -298,6 +320,7 @@ int main() {
     test_json_summary();
     test_stream_outcome_accounting();
     test_response_accounting_once();
+    test_generation_duration();
     test_chat_residency();
     test_stream_frame_error_detection();
     test_model_sentinel();

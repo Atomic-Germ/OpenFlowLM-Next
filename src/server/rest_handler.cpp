@@ -24,6 +24,7 @@
 #include <filesystem>
 #include "server.hpp"
 #include "model_residency.hpp"
+#include "generation_duration.hpp"
 #include "base64.hpp"
 #include "open_diffusion/engine.hpp"
 #include "open_diffusion/prompt.hpp"
@@ -934,7 +935,7 @@ void RestHandler::handle_generate(const json& request,
         
         if (stream) {
             // Streaming response using streaming_ostream
-            auto total_start_time = time_utils::now();
+            auto total_start_time = oflm::server::GenerationClock::now();
             streaming_ostream ostream(model, ndjson_stream_callback, false);
             uniformed_input.prompt = prompt;
             try {
@@ -972,10 +973,10 @@ void RestHandler::handle_generate(const json& request,
                 this->auto_chat_engine->clear_context();
                 return;
             }
-            auto total_end_time = time_utils::now();
+            auto total_end_time = oflm::server::GenerationClock::now();
             auto history = this->auto_chat_engine->get_history();
             // std::cout << "history: " << history.first << std::endl;
-            meta_info.total_duration = (uint64_t)time_utils::duration_ns(total_start_time, total_end_time).first;
+            meta_info.total_duration = oflm::server::generation_duration_ns(total_start_time, total_end_time);
             if (meta_info.stop_reason == CANCEL_DETECTED) {
                 header_print("❌ ", "Request cancelled; clearing its context");
                 this->auto_chat_engine->clear_context();
@@ -991,6 +992,7 @@ void RestHandler::handle_generate(const json& request,
             wstream_buf obuf(ss);
             std::ostream ostream(&obuf);
             uniformed_input.prompt = prompt;
+            auto total_start_time = oflm::server::GenerationClock::now();
             try {
                 bool success = auto_chat_engine->insert(meta_info, uniformed_input, is_cancelled);
                 if (!success && (meta_info.stop_reason == CANCEL_DETECTED || is_cancelled())) {
@@ -1023,6 +1025,8 @@ void RestHandler::handle_generate(const json& request,
                 this->auto_chat_engine->clear_context();
                 return;
             }
+            meta_info.total_duration = oflm::server::generation_duration_ns(
+                total_start_time, oflm::server::GenerationClock::now());
             std::string response_text = ss.str();
             auto history = this->auto_chat_engine->get_history();
             json response = {
@@ -1104,7 +1108,7 @@ void RestHandler::handle_chat(const json& request,
         header_print("OFLM", "Start generating...");
         if (stream) {
             // Streaming response using streaming_ostream
-            auto total_start_time = time_utils::now();
+            auto total_start_time = oflm::server::GenerationClock::now();
             streaming_ostream ostream(model, ndjson_stream_callback, true);  // true for chat format
             uniformed_input.messages = messages;
             try {
@@ -1148,8 +1152,8 @@ void RestHandler::handle_chat(const json& request,
             if (meta_info.stop_reason == CANCEL_DETECTED) {
                 header_print("❌ ", "Generation Cancelled!");
             }
-            auto total_end_time = time_utils::now();
-            meta_info.total_duration = (uint64_t)time_utils::duration_ns(total_start_time, total_end_time).first;
+            auto total_end_time = oflm::server::GenerationClock::now();
+            meta_info.total_duration = oflm::server::generation_duration_ns(total_start_time, total_end_time);
             oflm::metrics::Collector::instance().record_generation(
                 model, meta_info.prompt_tokens, meta_info.generated_tokens,
                 meta_info.prefill_duration, meta_info.decoding_duration,
@@ -1162,7 +1166,7 @@ void RestHandler::handle_chat(const json& request,
         } else {
             // Non-streaming response
             uniformed_input.messages = messages;
-            auto total_start_time = time_utils::now();
+            auto total_start_time = oflm::server::GenerationClock::now();
             nullstream nstream;
             //std::string response_text = auto_chat_engine->generate_with_prompt(meta_info, uniformed_input, length_limit, std::cout);
             std::string response_text;
@@ -1179,8 +1183,8 @@ void RestHandler::handle_chat(const json& request,
                 header_print("❌ ", "Request cancelled");
             }
             //std::string response_text = chat_engine->generate_with_prompt(meta_info, prompts, length_limit, std::cout, payload);
-            auto total_end_time = time_utils::now();
-            meta_info.total_duration = (uint64_t)time_utils::duration_ns(total_start_time, total_end_time).first;
+            auto total_end_time = oflm::server::GenerationClock::now();
+            meta_info.total_duration = oflm::server::generation_duration_ns(total_start_time, total_end_time);
             oflm::metrics::Collector::instance().record_generation(
                 model, meta_info.prompt_tokens, meta_info.generated_tokens,
                 meta_info.prefill_duration, meta_info.decoding_duration,
@@ -1803,6 +1807,7 @@ void RestHandler::handle_openai_chat_completion(const json& request,
         uniformed_input.tools = tools;
         meta_info.load_duration = (uint64_t)time_utils::duration_ns(load_start_time, load_end_time).first;
         meta_info.max_prefill_len = this->prefill_chunk_len;
+        auto total_start_time = oflm::server::GenerationClock::now();
         if (stream){
             cancellation_token->reset();
             auto_chat_engine->reset_parser();
@@ -1851,6 +1856,8 @@ void RestHandler::handle_openai_chat_completion(const json& request,
                 this->prompt_cache.reset();
                 return;
             }
+            meta_info.total_duration = oflm::server::generation_duration_ns(
+                total_start_time, oflm::server::GenerationClock::now());
             if (meta_info.stop_reason == CANCEL_DETECTED) {
                 header_print("❌ ", "Generation Cancelled!");
                 this->prompt_cache.reset();
@@ -1905,6 +1912,8 @@ void RestHandler::handle_openai_chat_completion(const json& request,
                 this->prompt_cache.reset();
                 return;
             }
+            meta_info.total_duration = oflm::server::generation_duration_ns(
+                total_start_time, oflm::server::GenerationClock::now());
             // check response_text
             // meta_info.stop_reason is MAX_LENGTH_REACHED when generation stopped at
             // max_tokens. It was computed and then dropped, so every truncated answer
@@ -2095,6 +2104,7 @@ void RestHandler::handle_openai_completion(const json& request,
         lm_uniform_input_t uniformed_input;
         header_print("OFLM", "Start generating...");
 
+        auto total_start_time = oflm::server::GenerationClock::now();
         if (stream) {
             streaming_ostream_openai ostream(model, openai_stream_callback);  // streaming in completion format
             uniformed_input.prompt = prompt;
@@ -2133,6 +2143,8 @@ void RestHandler::handle_openai_completion(const json& request,
                 this->auto_chat_engine->clear_context();
                 return;
             }
+            meta_info.total_duration = oflm::server::generation_duration_ns(
+                total_start_time, oflm::server::GenerationClock::now());
             if (meta_info.stop_reason == CANCEL_DETECTED) {
                 header_print("❌ ", "Generation Cancelled!");
             }
@@ -2181,6 +2193,8 @@ void RestHandler::handle_openai_completion(const json& request,
                 this->auto_chat_engine->clear_context();
                 return;
             }
+            meta_info.total_duration = oflm::server::generation_duration_ns(
+                total_start_time, oflm::server::GenerationClock::now());
             std::string response_text = ss.str();
             auto history = this->auto_chat_engine->get_history();
 
