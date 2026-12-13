@@ -270,6 +270,9 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
     f_add3 = ef("ln_add3", LN / "ln_add3.cc", [u8_ln] * 4, LN_FLAGS) if G.DOWN_SPLIT else None
     f_add2 = ef("ln_add2", LN / "ln_add2.cc", [u8_ln] * 3, LN_FLAGS) if G.NORM_SPLIT else None
     f_nr32 = ef("ln_nr32", LN / "ln_nr32.cc", [u8_ln] * 4 + [i32], LN_FLAGS) if G.SANDWICH else None
+    # Split down + sandwich: the post-FFN norm sees the two pieces' SUM (ln_nr32x).
+    f_nr32x = (ef("ln_nr32x", LN / "ln_nr32x.cc", [u8_ln] * 6 + [i32], LN_FLAGS)
+               if G.SANDWICH and G.DOWN_SPLIT else None)
     pz = [u8_a] if NPTAB > 1 else []                        # the record's second element
     f_meta = ef("attn_meta", ATTN / "attn_meta.cc", [u8_a, u8_a] + pz + [bhd, bhd, fcs, pb_ty], ATTN_FLAGS)
     bz = [u8_ab] if QKVB else []                            # the bias element, when the family has one
@@ -581,6 +584,62 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
         if stop >= 99:                         # group 3 only in the full layer
             add3_norm()                        # 3. xres = res + out2 + out2b
 
+    def ln_body3_sandwich(ain, aout, f_nr, f_lny, f_lnx, f_add3, f_nr32, f_nr32x):
+        """ln_body3 for a sandwich-norm family (Gemma 4's global layers: the down
+        split and the sandwich norms arrive together, driven by the act budget).
+
+        Group 2 is the sandwich sequence layer_ln_tail runs -- t = post_attn_norm(out)
+        (ln_nr32, halves to DDR), then res = x + t and xm = pre_ffn_norm(res) --
+        because that is what the shim's tg_t/taskgroup sequence feeds and drains
+        (see _sequence's G.SANDWICH branch). ln_body3's plain add_norm here fed
+        the ln core a 5-element acquire against tg_t's 3-element fill and
+        2-element drain: deadlock, ERT state 8 on the first split layer.
+        """
+        e = ain.acquire(3)
+        o = aout.acquire(1)
+        f_nr(e[0], e[1], e[2], o)
+        aout.release(1)
+        ain.release(3)
+
+        def post_norm():
+            # [o0 o1 w] -> [t0] [t1] (fp32 halves), as in layer_ln_tail
+            e = ain.acquire(3)
+            for i in range(2):
+                o = aout.acquire(1)
+                f_nr32(e[0], e[1], e[2], o, i)
+                aout.release(1)
+            ain.release(3)
+
+        def add_norm(with_xn):
+            # [x0 x1 w t0 t1] -> [y0] [y1] [xn]
+            e = ain.acquire(5)
+            for i in range(2):
+                o = aout.acquire(1)
+                f_lny(e[0], e[1], e[3], e[4], o, i)
+                aout.release(1)
+            if with_xn:
+                o = aout.acquire(1)
+                f_lnx(e[0], e[1], e[3], e[4], e[2], o)
+                aout.release(1)
+            ain.release(5)
+
+        if stop >= 3:                          # group 2 runs from the o projection on
+            post_norm()                        # 2a. t = post_attn_norm(out)
+            add_norm(True)                     # 2b. res = x + t; xm = pre_ffn_norm(res)
+        def post_norm2():
+            # [a0 a1 b0 b1 w] -> [t2_0] [t2_1]: the down GEMV ran in two K pieces, so
+            # the post-FFN norm sees their sum (ln_nr32x), never piece 1 alone.
+            e = ain.acquire(5)
+            for i in range(2):
+                o = aout.acquire(1)
+                f_nr32x(e[0], e[1], e[2], e[3], e[4], o, i)
+                aout.release(1)
+            ain.release(5)
+
+        if stop >= 99:                         # group 3 only in the full layer
+            post_norm2()                       # 3a. t2 = post_ffn_norm(out2 + out2b)
+            add_norm(False)                    # 3b. xres = res + t2
+
     def _attn(ain, aout, ogout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb,
               f_meta, f_q, f_k, f_v, f_init, f_step, f_stepn, f_fin, f_stepb, h0, bias_in=None, kw=None):
         # [qn | kn] then the position record, which is NPTAB elements wide: every family
@@ -748,6 +807,10 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
         else:
             workers = [Worker(LS.ln_split_body, fn_args=[of_lni.cons(), of_lno.prod(), f_nr, f_add2],
                               tile=Tile(0, 3), stack_size=0x1800)]
+    elif G.DOWN_SPLIT and G.SANDWICH:
+        workers = [Worker(ln_body3_sandwich,
+                          fn_args=[of_lni.cons(), of_lno.prod(), f_nr, f_lny, f_lnx, f_add3, f_nr32, f_nr32x],
+                          tile=Tile(0, 3), stack_size=0x1800)]
     elif G.DOWN_SPLIT:
         workers = [Worker(ln_body3, fn_args=[of_lni.cons(), of_lno.prod(), f_nr, f_lny, f_lnx, f_add3],
                           tile=Tile(0, 3), stack_size=0x1800)]
@@ -979,6 +1042,9 @@ def dx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, st
             py.finish()                                           # out2 is in DDR
             tg_t2 = TaskGroup()
             lni.fill(a_act, tap=bt(L.AD_BYTES, L.AD_OUT2, HID * 4), wait=True, group=tg_t2)
+            if G.DOWN_SPLIT:
+                # the second down piece feeds the same post norm (ln_nr32x sums them)
+                lni.fill(a_act, tap=bt(L.AD_BYTES, L.AD_OUT2B, HID * 4), wait=True, group=tg_t2)
             lni.fill(a_consts, tap=bt(L.CD_BYTES, L.CD_POSTFFN, ELN), wait=True, group=tg_t2)
             lno.drain(a_act, tap=bt(L.AD_BYTES, L.AD_T2, HID * 4), wait=True, group=tg_t2)
             tg_t2.finish()                                        # t2 is in DDR
@@ -1060,7 +1126,7 @@ DESIGN = dx
 _src = b"".join(sorted(f.read_bytes() for f in HERE.glob("*.cc")) + sorted(f.read_bytes() for f in HERE.glob("*.py"))
                 + sorted(f.read_bytes() for f in ATTN.glob("*.cc")) + sorted(f.read_bytes() for f in ATTN.glob("*.h"))
                 + sorted(f.read_bytes() for f in (HERE.parent.parent / "recipes").glob("*.py"))
-                + [(LN / "ln.h").read_bytes(), (LN / "ln_y.cc").read_bytes(), (LN / "ln_xn.cc").read_bytes(), (LN / "ln_nr32.cc").read_bytes(), (LINL / "ln_nr.cc").read_bytes(), (GEMV / "gemv_q4.h").read_bytes(),
+                + [(LN / "ln.h").read_bytes(), (LN / "ln_y.cc").read_bytes(), (LN / "ln_xn.cc").read_bytes(), (LN / "ln_nr32.cc").read_bytes(), (LN / "ln_nr32x.cc").read_bytes(), (LINL / "ln_nr.cc").read_bytes(), (GEMV / "gemv_q4.h").read_bytes(),
                    (GEMV / "gemv_tab.h").read_bytes(),
                    (HERE.parent.parent / "include" / "vecmath.h").read_bytes(), (HERE.parent.parent / "include" / "scalar_fp.h").read_bytes(), SPEC.spec_hash().encode()])
 SPECIALIZE = {"stop": STOP, "srchash": int(hashlib.sha1(_src).hexdigest()[:8], 16)}

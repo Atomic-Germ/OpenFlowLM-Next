@@ -283,15 +283,25 @@ void Gemma4_12B::preprocess_image(
 {
 
     //std::cout << "hit preprocess_image, image size: " << image.width << "x" << image.height << ", pixel count: " << (image.width * image.height) << std::endl;
-    gemma4_12b_npu *lm_engine_gemma4e_ptr = reinterpret_cast<gemma4_12b_npu *>(this->lm_engine.get());
-    int max_patches = this->image_softtoken_budget * lm_engine_gemma4e_ptr->GEMMA4_12B_vision_pooling_kernel_size * lm_engine_gemma4e_ptr->GEMMA4_12B_vision_pooling_kernel_size;
- 
+    // Front-end constants: the closed engine's when it is running; on the open
+    // engine (a reinterpret_cast there would be UB) the same values the closed
+    // engine's loader defaults to and the GGUF install's config states
+    // (patch 16, pooling 3, rescale 1/255, mean 0, std 1 -- the mmproj's own
+    // clip.vision.image_mean/std agree).
+    auto *closed_engine = dynamic_cast<gemma4_12b_npu *>(this->lm_engine.get());
+    const int vision_patch_size = closed_engine ? (int)closed_engine->GEMMA4_12B_vision_patch_size : 16;
+    const int vision_pooling = closed_engine ? (int)closed_engine->GEMMA4_12B_vision_pooling_kernel_size : 3;
+    const float vision_rescale = closed_engine ? closed_engine->GEMMA4_12B_vision_rescale_factor : 1.0f / 255.0f;
+    const float vision_mean = closed_engine ? closed_engine->GEMMA4_12B_vision_image_mean : 0.0f;
+    const float vision_std = closed_engine ? closed_engine->GEMMA4_12B_vision_image_std : 1.0f;
+    int max_patches = this->image_softtoken_budget * vision_pooling * vision_pooling;
+
     // first, do_resize
     std::vector<uint8_t> resized_image_data = aspect_ratio_preserving_resize(
         image,
-        lm_engine_gemma4e_ptr->GEMMA4_12B_vision_patch_size,
+        vision_patch_size,
         max_patches,
-        lm_engine_gemma4e_ptr->GEMMA4_12B_vision_pooling_kernel_size
+        vision_pooling
     );
 
     // step 2, rescale and normaliuze
@@ -304,14 +314,14 @@ void Gemma4_12B::preprocess_image(
         resized_image_data.data(),
         rescaled_and_normalized_bufer.data(),
         image.width_resized, image.height_resized, 3,
-        true, lm_engine_gemma4e_ptr->GEMMA4_12B_vision_rescale_factor,
-        false, lm_engine_gemma4e_ptr->GEMMA4_12B_vision_image_mean, lm_engine_gemma4e_ptr->GEMMA4_12B_vision_image_std
+        true, vision_rescale,
+        false, vision_mean, vision_std
     );
-   
-    auto patch_height = image.height_resized / lm_engine_gemma4e_ptr->GEMMA4_12B_vision_patch_size;
-    auto patch_width = image.width_resized / lm_engine_gemma4e_ptr->GEMMA4_12B_vision_patch_size;
+
+    auto patch_height = image.height_resized / vision_patch_size;
+    auto patch_width = image.width_resized / vision_patch_size;
     int num_patches = patch_height * patch_width;
-    int patch_size = lm_engine_gemma4e_ptr->GEMMA4_12B_vision_patch_size;
+    int patch_size = vision_patch_size;
     int num_channels = 3;
   
 
@@ -377,7 +387,7 @@ void Gemma4_12B::preprocess_image(
             teacher_position[patch_idx * 2 + 1] = ph; // y
         }
     }
-    int num_model_patches = num_patches / (lm_engine_gemma4e_ptr->GEMMA4_12B_vision_pooling_kernel_size*lm_engine_gemma4e_ptr->GEMMA4_12B_vision_pooling_kernel_size);
+    int num_model_patches = num_patches / (vision_pooling*vision_pooling);
     
 // {
 //     buffer<int64_t> teacher_positions_ref;

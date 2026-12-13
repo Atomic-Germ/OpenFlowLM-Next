@@ -1727,6 +1727,13 @@ def test_the_dit_quant_preference_is_quality_first():
     assert oflm_add._pick_dit_gguf(names) == "flux-2-klein-4b-Q8_0.gguf"
     assert oflm_add._pick_dit_gguf(["x-BF16.gguf"]) == "x-BF16.gguf"
     assert oflm_add._pick_dit_gguf(["x-Q4_0.gguf"]) == "x-Q4_0.gguf"
+    # An explicit :QUANT selects that DiT file instead of skipping the
+    # diffusion route (which sent Flux repos down the text path to a
+    # "no recipe for flux" refusal).
+    names += ["flux-2-klein-4b-Q4_1.gguf"]
+    assert oflm_add._pick_dit_gguf(names, "Q4_1") == "flux-2-klein-4b-Q4_1.gguf"
+    assert oflm_add._pick_dit_gguf(names, "q4_1") == "flux-2-klein-4b-Q4_1.gguf"
+    assert oflm_add._pick_dit_gguf(names, "Q9_K") is None
 
 
 # ---- identity from the model, never from its name -------------------------------

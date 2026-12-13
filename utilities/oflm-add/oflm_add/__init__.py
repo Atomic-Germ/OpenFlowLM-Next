@@ -940,6 +940,8 @@ FAMILY_ALIASES = [
     ("nanbeige4.2-3b-base", "llama3"),
     ("nanbeige4.2-3b", "llama3"),
     ("nanbeige4.2", "llama3"),
+    ("qwen4-35b-a3b", "qwen3.6-moe"),
+    ("qwen4-35b", "qwen3.6-moe"),
 ]
 
 # GGUF general.architecture -> runtime details.family, consulted when the repo
@@ -974,7 +976,8 @@ GGUF_ARCH_FAMILIES = {
     # The E2B / E4B also call themselves gemma4; nothing serves them yet, and
     # kernel linking fails closed rather than bind the wrong set.
     "gemma4": "gemma4",
-    "nanbeige": "llama3",  # oflm dev register-alias
+    "nanbeige": "llama3",  # oflm dev register-alias,
+    "qwen4exp": "qwen3.6-moe",  # oflm dev register-alias
 }
 
 # HuggingFace config.json model_type -> runtime details.family, same role as
@@ -1010,7 +1013,10 @@ CONFIG_MODEL_FAMILIES = {
     # gemma4_unified_text) is served -- the E2B / E4B (plain gemma4 / gemma4_text)
     # need per-layer embeddings and KV sharing and stay unmapped.
     "gemma4_unified": "gemma4",
-    "gemma4_unified_text": "gemma4"}
+    "gemma4_unified_text": "gemma4",
+    "qwen4_moe": "qwen3.6-moe",  # oflm dev register-alias,
+    "qwen4_moe_text": "qwen3.6-moe",  # oflm dev register-alias
+}
 
 
 def log(msg):
@@ -1903,6 +1909,8 @@ VISION_TOWERS = {
     "qwen2vl_merger": "the Qwen2-VL tower",
     "gemma3": "the Gemma 3 tower",
     "gemma4": "the Gemma 4 tower",
+    "gemma4uv": "the Gemma 4 unified vision embedder (patch embed + projection, no blocks)",
+    "gemma4v": "the Gemma 4 vision tower",
 }
 
 
@@ -1960,11 +1968,18 @@ def install_projector(target, repo, modelscope=False, quiet=False, force=False, 
     # Qwen3-VL's (llama.cpp writes `qwen3vl_merger` for it). Without this, an install that
     # lists two text bases and a `qwen3vl_merger` projector reads like it picked the wrong
     # base model.
-    ptype = str(kv.get("clip.projector_type") or "")
+    # Gemma 4's unified mmproj names its types nested (clip.vision.projector_type /
+    # clip.audio.projector_type) and has no blocks at all -- the tower is a patch
+    # embedder, so "0-block" is honest but the type must not read as ''.
+    ptype = str(kv.get("clip.vision.projector_type") or kv.get("clip.projector_type") or "")
     design = VISION_TOWERS.get(ptype)
     log(f"[INFO]   {pick} is a '{ptype}' projector for a "
         f"{kv.get('clip.vision.embedding_length')}-wide, {kv.get('clip.vision.block_count')}-block tower"
         + (f" ({design}; the base model(s) above are the TEXT checkpoints)" if design else ""))
+    if kv.get("clip.has_audio_encoder"):
+        atype = str(kv.get("clip.audio.projector_type") or "")
+        log(f"[INFO]   audio tower present: '{atype}' ({kv.get('clip.audio.embedding_length')}-wide "
+            f"mel features -> {kv.get('clip.audio.projection_dim')})")
     return "mmproj.gguf"
 
 
@@ -4592,7 +4607,14 @@ def is_diffusion_dit(kv, tensors):
 DIT_QUANTS = ["Q8_0", "BF16", "F16", "Q5_1", "Q5_0", "Q4_1", "Q4_0"]
 
 
-def _pick_dit_gguf(names):
+def _pick_dit_gguf(names, want=None):
+    """The DiT file to peek at / convert. An explicit `:QUANT` request selects
+    the matching file -- it must not skip the diffusion route, or a Flux repo
+    given as `repo:Q4_1` falls into the text path, where arch `flux` has no
+    recipe and the install refuses with a geometry it never had."""
+    if want:
+        cand = sorted(n for n in names if want.lower() in n.lower())
+        return cand[0] if cand else None
     for q in DIT_QUANTS:
         cand = sorted(n for n in names if q.lower() in n.lower())
         if cand:
@@ -5247,8 +5269,8 @@ def main():
     # -- one small range read -- and take the diffusion path when it says `flux`.
     # Auxiliary GGUFs are not model weights: a `dspark-...Q8_0` draft head would rank
     # above the model's Q4 weights and name the speculative architecture instead.
-    dit_name = _pick_dit_gguf(model_gguf_names(gguf_names)) if gguf_names else None
-    if dit_name and not gguf_want:
+    dit_name = _pick_dit_gguf(model_gguf_names(gguf_names), gguf_want) if gguf_names else None
+    if dit_name:
         try:
             if local_dir:
                 _inv = read_gguf_inventory(str(local_dir / dit_name), limit_mb=2)

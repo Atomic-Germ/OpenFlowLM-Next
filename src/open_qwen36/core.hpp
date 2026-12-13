@@ -192,6 +192,9 @@ public:
     /// for every other VLM.
     void step_embed(const float* x, bool want_logits, const int64_t mpos[3],
                     const float* deepstack = nullptr, int n_deepstack = 0);
+    /// The same embedding-row step without M-RoPE (Gemma 4's vision tokens enter at
+    /// plain scalar positions): step_impl with no mpos record and no deepstack.
+    void step_embed_plain(const float* x, bool want_logits);
     const std::vector<float>& logits() const { return logits_host_; }
 
     /// M-RoPE (Qwen3-VL, config.json rope_parameters.mrope_section): once a request has
@@ -209,6 +212,8 @@ public:
     bool mrope_active() const { return mrope_on_; }
     /// config.json's image_token_id (-1 when the model has none).
     int image_token_id() const { return image_token_id_; }
+    /// config.json's audio_token_id (-1 when the model has none).
+    int audio_token_id() const { return audio_token_id_; }
     /// Time every kernel the layer's block route names under conditions the route puts them
     /// in, to say where a dispatch's time goes. Writes its table to stderr; needs
     /// load_weights(), and the buffers' contents do not affect the timing.
@@ -511,6 +516,7 @@ private:
     std::vector<int> mrope_section_;          ///< empty: no M-RoPE (every model but the VLMs)
     bool mrope_interleaved_ = false;
     int image_token_id_ = -1;
+    int audio_token_id_ = -1;
     bool mrope_on_ = false;
     int64_t mrope_pos_ = 0;
     size_t ptab_dirty_ = 0;                    ///< rows [0, dirty) hold per-request records; reset() restores them

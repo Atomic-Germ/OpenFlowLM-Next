@@ -26,13 +26,14 @@
 
 namespace open_qwen36::vision {
 
-enum class VitFamily { Qwen3VL, Qwen25VL };
+enum class VitFamily { Qwen3VL, Qwen25VL, Gemma4UV };
 
 struct VitConfig {
     VitFamily family = VitFamily::Qwen3VL;
     int depth = 27, hidden = 1152, heads = 16, head_dim = 72, inter = 4304, out = 2048;
     int patch = 16, temporal = 2, merge = 2, npos = 2304, channels = 3;
     float eps = 1e-6f;
+    float audio_eps = 1e-6f;          // Gemma4UV audio tower's RMSNorm eps (clip.audio.*)
     int window = 0;             // window edge in pixels, Qwen2.5-VL only
     std::vector<int> fullatt;   // blocks that attend over the whole image, Qwen2.5-VL only
     /// Qwen3-VL only: the blocks whose hidden state feeds an extra merger, whose output is
@@ -114,6 +115,14 @@ struct VitWeights {
     std::vector<float> merger_ln_w, merger_ln_b;
     Linear merger_fc1, merger_fc2;      // [4 hidden, 4 hidden], [out, 4 hidden]
     std::vector<Merger> deepstack;      // one per cfg.deepstack index, Qwen3-VL only
+    // Gemma4UV only (no blocks, no merger): the unified embedder's three LayerNorms,
+    // its two learned position tables (x and y, [npos, hidden] each) and the input
+    // projection to the LM width. audio_proj is the audio twin's projection ([out,
+    // 640] mel features), loaded when the mmproj carries one.
+    std::vector<float> pn1_w, pn1_b, pn2_w, pn2_b, pn3_w, pn3_b;
+    std::vector<float> pos_x, pos_y;
+    Linear mm_proj;
+    Linear audio_proj;
 };
 
 /// The tower's weight file in a model directory, as a NAME relative to it.
@@ -134,6 +143,21 @@ VitWeights load_vit(const std::string& vision_q4nx_path, const VitConfig& cfg);
 /// [grid_h * grid_w / merge^2, out] row-major, in that same order - the windowed tower's
 /// permutation is undone before it returns.
 std::vector<float> vit_forward(const VitConfig& cfg, const VitWeights& w, const float* pixels, int grid_h, int grid_w);
+
+/// Gemma4UV: the unified vision embedder (llama.cpp's gemma4uv graph) -- there is no
+/// transformer tower. Per 48x48 patch: LayerNorm over the flattened patch, the patch
+/// embed linear, LayerNorm, + the learned (x, y) position rows, LayerNorm, a weightless
+/// RMSNorm, then the input projection to the LM hidden width. `pixels` is f32
+/// [count, patch_dim] in the app's merged-patch layout (modeling_gemma4_12b_image),
+/// `positions` the [count][2] (x, y) patch-grid coordinates from the same payload.
+/// Returns [count, out].
+std::vector<float> gemma4uv_forward(const VitConfig& cfg, const VitWeights& w, const float* pixels,
+                                    const int* positions, int count);
+
+/// Gemma4UA: the audio twin -- per 640-wide frame row, a weightless RMSNorm then the
+/// input projection to the LM width (llama.cpp's gemma4ua graph). `frames` is f32
+/// [count, audio_proj.in]. Returns [count, out].
+std::vector<float> gemma4ua_forward(const VitConfig& cfg, const VitWeights& w, const float* frames, int count);
 
 /// The same forward, also returning the deepstack features when cfg.deepstack is set.
 /// `deepstack_out` receives one [grid_h * grid_w / merge^2, out] block per index, in the

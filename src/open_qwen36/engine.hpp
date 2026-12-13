@@ -123,6 +123,10 @@ private:
     /// than mistaking for success.
     bool save_pre_prompt_state();
     template <class Payload> buffer<bf16> prefill_images(std::vector<int>& ids, const Payload& p);
+    /// Gemma 4's payload is its own shape (raw merged patches + position pairs, no
+    /// M-RoPE): see prefill_images_gemma4 in engine.cpp. `payload` is the app's
+    /// gemma4_12b_multi_modal_payload_t, cast there.
+    buffer<bf16> prefill_images_gemma4(std::vector<int>& ids, const void* payload);
 
     buffer<bf16> logits_view();
     /// A kernel that timed out or aborted leaves the hardware context dead:

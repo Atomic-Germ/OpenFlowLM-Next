@@ -26,6 +26,7 @@ per-family reference it builds on.
 | qwen36moe | `recipes/qwen36moe.py` | `designs/layer_x/{lx,ax,ux}.py`, `ln`, `lm_head_q8` | `qwen36-35b-a3b` | MoE, two dispatches per layer |
 | lfm2 | `recipes/lfm2.py` | `designs/short_conv` + dense's attention block | `lfm2-*` | 10 short-conv : 6 full-attention |
 | gptoss | `recipes/gptoss.py` | `designs/gptoss/gx.py`, `gemv_mx4.h` | `gpt-oss-20b-gguf` | dense GQA + routed clamped-SwiGLU MoE, MXFP4 experts, decode only |
+| gemma4 | `recipes/gemma4.py` | `designs/dense/dx.py` (`G4_KIND=local\|global`) | `gemma-4-12b-it-qat-q4_0-gguf` | 5 sliding : 1 global dense layers; unified vision/audio embedder, no tower blocks |
 
 `recipes/families.py` is the registry: `FAMILIES` lists what has a recipe, and
 `NOT_IMPLEMENTED` names the architectures that deliberately do not (with the
@@ -309,6 +310,34 @@ already logs "packing by the file's actual types" for that case. Native MXFP4
 on-core tiles (`gemv_mx4.h`) exist only on the gx route; everywhere else the
 values take one requant step into the q4_1 pool, and load time grows with the
 distance from native.
+
+### Gemma 4: two layer types, a split-down sandwich trap, unified towers
+
+5 sliding (`dense_local`, HD256, KVH8, theta 1e4, window 1024) : 1 global (`dense`,
+HD512, KVH1 duplicated to 2, proportional RoPE: 64 pairs at theta 1e6 over the head
+dim, partner at +256, scale 1.0, weightless V norm, V = K). `layer_output_scale` is
+folded at pack time (`div_running`): the residual is carried divided by the running
+product (~1e-14 by layer 47) — direction-exact under RMSNorm, not llama.cpp's numbers.
+
+The global geometry is the only dense one that trips `DOWN_SPLIT` (the x-fifo depth
+from QW=8192 squeezes the FFN table), which selects `ln_body3` — and that combo with
+sandwich norms was broken twice over, in the shim AND the worker: the sandwich
+`tg_t`/`tg_t2` sequences feed post-norms that `ln_body3` (plain sequence) never
+produced (deadlock, ERT state 8 on the first global layer), and tg_t2 fed only down
+piece 1 (`AD_OUT2`), dropping piece 2. Fixed as `ln_body3_sandwich` (group 2 =
+post_norm + add_norm(True), group 3 = post_norm2 + add_norm(False)) plus
+`ln/ln_nr32x.cc` (norm of the two pieces' sum). Bisect tool: `DX_STOP` phases
+(1 qkv / 2 o / 3 up-gate) with the harness on zero buffers isolates the phase;
+`OFLM_OPEN_LAYER_NAN=1 OFLM_OPEN_LAYER_DUMP=<pfx>` + an fp32 GGUF reference gives
+per-layer cosine (local layers were exact; divergence started at layer 5).
+
+Vision is `gemma4uv`: NO transformer blocks — 48x48 patches (16px base pooled 3x3 by
+the app) through LN → linear → LN → +(x,y) learned positions → LN → weightless
+RMSNorm → `mm.input_projection`. Audio is `gemma4ua`: raw 640-sample frames through
+RMSNorm → `mm.a.input_projection`. The app payload's merged patches are interleaved
+(y, x, c) while the GGUF patch embed follows ggml im2col order (c, y, x) —
+`gemma4uv_forward` permutes. The mmproj names its types nested
+(`clip.vision.projector_type`), which the installer and `VitConfig::from_gguf` read.
 
 ### Qwen3.5-VL
 

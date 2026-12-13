@@ -64,6 +64,6 @@
   "extra": {
     "architecture": "gpt-oss",
     "source": "gguf",
-    "model": "gpt-oss-20b-NPU2"
+    "model": "gpt-oss-20b-GGUF-NPU2"
   }
 }

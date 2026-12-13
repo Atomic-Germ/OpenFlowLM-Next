@@ -1,0 +1,72 @@
+{
+  "family": "llama3",
+  "hidden": 768,
+  "num_layers": 6,
+  "layer_types": [
+    "dense",
+    "dense",
+    "dense",
+    "dense",
+    "dense",
+    "dense"
+  ],
+  "vocab": 50257,
+  "real_vocab": 50257,
+  "num_heads": 12,
+  "num_kv_heads": 12,
+  "head_dim": 64,
+  "rotary_dim": 64,
+  "rope_theta": 1000000.0,
+  "rope_scaling": null,
+  "rope_local_theta": 0.0,
+  "sliding_window": 0,
+  "qk_norm": false,
+  "attn_gate": false,
+  "lin_key_heads": 0,
+  "lin_value_heads": 0,
+  "lin_key_dim": 0,
+  "lin_value_dim": 0,
+  "conv_kernel": 0,
+  "intermediate": 3072,
+  "activation": "silu",
+  "sandwich_norms": false,
+  "num_experts": 0,
+  "experts_per_tok": 0,
+  "moe_intermediate": 0,
+  "shared_expert_intermediate": 0,
+  "norm_eps": 1e-06,
+  "quant": "q4_1",
+  "extra": {
+    "architecture": "gpt2",
+    "source": "gguf",
+    "nearest_recipe": "llama3",
+    "rotated_basis": "",
+    "gguf": {
+      "general.architecture": "gpt2",
+      "general.type": "model",
+      "general.name": "Distilgpt2",
+      "general.size_label": "121M",
+      "general.license": "apache-2.0",
+      "general.dataset.count": 1,
+      "general.dataset.0.name": "Openwebtext",
+      "general.tags": [
+        "exbert"
+      ],
+      "general.languages": [
+        "en"
+      ],
+      "gpt2.block_count": 6,
+      "gpt2.context_length": 1024,
+      "gpt2.embedding_length": 768,
+      "gpt2.feed_forward_length": 3072,
+      "gpt2.attention.head_count": 12,
+      "gpt2.attention.layer_norm_epsilon": 9.999999747378752e-06,
+      "general.quantization_version": 2,
+      "general.file_type": 18,
+      "general.url": "https://huggingface.co/mradermacher/distilgpt2-GGUF",
+      "general.source.url": "https://huggingface.co/distilbert/distilgpt2"
+    },
+    "derived_gguf": {},
+    "model": "distilgpt2-NPU2"
+  }
+}

@@ -296,7 +296,7 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                   "then 4096 (the 9B) and 1024 (the 0.8B) with the rest of that family, 5120 with "
                   "the 27B"),
     Template("lm_head_q4", "designs/lm_head_q4/lm_head_q4.py",
-             {"K": values(1024, 2048, 2560, 3072, 3840, 4096, 5120, 768, 1536, 5376), "vocab": multiple_of(64)},  # qwen3-14b (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # amd-llama-350m-upgraded-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # lfm2-700m-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # gemma-3-27b-it-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)
+             {"K": values(1024, 2048, 2560, 3072, 3840, 4096, 5120, 768, 1536, 5376, 6144, 7168), "vocab": multiple_of(64)},  # qwen3-14b (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # amd-llama-350m-upgraded-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # lfm2-700m-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # gemma-3-27b-it-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # codestral-22b-v0.1-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # yi-1.5-34b-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)
              note="the q4 head is the gemv_q4 kernel with lm_head_q8's uneven band split; validated per K"),
 ]}
 

@@ -796,10 +796,50 @@ VitConfig VitConfig::from_gguf(const std::string& mmproj_path) {
     if (!g.kv_has("clip.has_vision_encoder") || g.kv_u64("clip.has_vision_encoder") == 0)
         throw std::runtime_error("vit: " + mmproj_path +
                                  " carries no vision encoder (clip.has_vision_encoder is false)");
-    const std::string proj = g.kv_has("clip.projector_type") ? g.kv_str("clip.projector_type") : std::string();
+    // Gemma 4's unified projector names its type under clip.vision.* (there is no
+    // top-level clip.projector_type in its mmproj); the Qwen mergers use the top level.
+    const std::string proj = g.kv_has("clip.vision.projector_type") ? g.kv_str("clip.vision.projector_type")
+                               : g.kv_has("clip.projector_type")     ? g.kv_str("clip.projector_type")
+                                                                     : std::string();
+    if (proj == "gemma4uv") {
+        // The unified embedder: no blocks at all (depth 0 in the file too), one
+        // 48x48 patch projected straight to the LM width. The effective patch side
+        // comes from the patch embed's in-features (3 * side^2), as llama.cpp forms
+        // it (patch_size 16 * pooling 3), cross-checked against the position table.
+        auto need = [&](const char* k) {
+            if (!g.kv_has(k)) throw std::runtime_error("vit: " + mmproj_path + " has no " + k);
+            return g.kv_u64(k);
+        };
+        VitConfig c;
+        c.family = VitFamily::Gemma4UV;
+        c.depth = 0;
+        c.hidden = static_cast<int>(need("clip.vision.embedding_length"));
+        c.out = static_cast<int>(need("clip.vision.projection_dim"));
+        c.eps = g.kv_has("clip.vision.attention.layer_norm_epsilon")
+                    ? static_cast<float>(g.kv_f64("clip.vision.attention.layer_norm_epsilon"))
+                    : 1e-6f;
+        c.audio_eps = g.kv_has("clip.audio.attention.layer_norm_epsilon")
+                          ? static_cast<float>(g.kv_f64("clip.audio.attention.layer_norm_epsilon"))
+                          : c.eps;
+        const GgufFile::TensorInfo& pe = g.tensor("v.patch_embd.weight");
+        if (pe.dims.size() != 2 || static_cast<int>(pe.dims[1]) != c.hidden || pe.dims[0] % 3 != 0)
+            throw std::runtime_error("vit: " + mmproj_path + ": v.patch_embd.weight is not [3*side*side, hidden]");
+        const int side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(pe.dims[0] / 3))));
+        if (side * side * 3 != static_cast<int>(pe.dims[0]))
+            throw std::runtime_error("vit: " + mmproj_path + ": patch embed in-features are not 3*side*side");
+        c.patch = side;
+        c.channels = 3;
+        c.temporal = 1;
+        c.merge = 1;
+        const GgufFile::TensorInfo& pos = g.tensor("v.position_embd.weight");
+        if (pos.dims.size() != 3 || static_cast<int>(pos.dims[0]) != c.hidden || pos.dims[2] != 2)
+            throw std::runtime_error("vit: " + mmproj_path + ": v.position_embd.weight is not [hidden, npos, 2]");
+        c.npos = static_cast<int>(pos.dims[1]);
+        return c;
+    }
     if (proj != "qwen3vl_merger" && proj != "qwen2.5vl_merger")
         throw std::runtime_error("vit: " + mmproj_path + " is a '" + proj +
-                                 "' projector; this reader runs 'qwen3vl_merger' and 'qwen2.5vl_merger'");
+                                 "' projector; this reader runs 'qwen3vl_merger', 'qwen2.5vl_merger' and 'gemma4uv'");
     if (proj == "qwen2.5vl_merger") return qwen25_from_gguf(g, mmproj_path);
 
     auto num = [&](const char* k) {
@@ -1089,6 +1129,61 @@ Linear gguf_linear(const GgufFile& g, const std::string& base, int out, int in) 
 /// Conv3d this tower expects.
 namespace {
 
+/// A biasless tower Linear from a GGUF [in, out] weight (Gemma 4's mm projections ship
+/// no bias; linear() reads L.b unconditionally, so it is zero-filled to `out`).
+Linear gguf_linear_nobias(const GgufFile& g, const std::string& base, int out, int in) {
+    Linear L;
+    L.out = out;
+    L.in = in;
+    const GgufFile::TensorInfo& t = g.tensor(base + ".weight");
+    if (t.dims.size() != 2 || static_cast<int>(t.dims[0]) != in || static_cast<int>(t.dims[1]) != out)
+        throw std::runtime_error("vit: " + base + ".weight is not [" + std::to_string(in) + ", " +
+                                 std::to_string(out) + "] (the GGUF stores [in, out])");
+    const std::vector<float> src = g.f32_all(base + ".weight");
+    L.w.resize(static_cast<size_t>(out) * in);
+    for (int o = 0; o < out; ++o)
+        for (int i = 0; i < in; ++i) L.w[static_cast<size_t>(o) * in + i] = f32_to_bf16(src[static_cast<size_t>(i) + static_cast<size_t>(in) * o]);
+    L.b.assign(static_cast<size_t>(out), 0.f);
+    return L;
+}
+
+/// Gemma 4's unified vision embedder from its mmproj: patch embed, three LayerNorms,
+/// the two learned position tables (x rows first in the stored tensor, then y), and
+/// the input projection. The audio twin's projection rides along when present.
+VitWeights load_vit_gguf_gemma4uv(const GgufFile& g, const VitConfig& cfg, const std::string& path) {
+    const int H = cfg.hidden, PD = cfg.patch_dim();
+    VitWeights w;
+    w.patch = gguf_linear(g, "v.patch_embd", H, PD);
+    auto norm = [&](const char* base, int d, std::vector<float>& wt, std::vector<float>& b) {
+        wt = g.f32_all(std::string(base) + ".weight");
+        b = g.f32_all(std::string(base) + ".bias");
+        if (static_cast<int>(wt.size()) != d || static_cast<int>(b.size()) != d)
+            throw std::runtime_error("vit: " + path + ": " + base + " is not [" + std::to_string(d) + "]");
+    };
+    norm("v.patch_norm.1", PD, w.pn1_w, w.pn1_b);
+    norm("v.patch_norm.2", H, w.pn2_w, w.pn2_b);
+    norm("v.patch_norm.3", H, w.pn3_w, w.pn3_b);
+    {
+        const GgufFile::TensorInfo& t = g.tensor("v.position_embd.weight");
+        if (t.dims.size() != 3 || static_cast<int>(t.dims[0]) != H || t.dims[2] != 2 ||
+            static_cast<int>(t.dims[1]) != cfg.npos)
+            throw std::runtime_error("vit: " + path + ": v.position_embd.weight is not [hidden, npos, 2]");
+        const std::vector<float> src = g.f32_all("v.position_embd.weight");
+        const size_t half = static_cast<size_t>(cfg.npos) * H;
+        if (src.size() != 2 * half) throw std::runtime_error("vit: " + path + ": position table has the wrong size");
+        w.pos_x.assign(src.begin(), src.begin() + half);
+        w.pos_y.assign(src.begin() + half, src.end());
+    }
+    w.mm_proj = gguf_linear_nobias(g, "mm.input_projection", cfg.out, H);
+    if (g.has("mm.a.input_projection.weight")) {
+        const GgufFile::TensorInfo& t = g.tensor("mm.a.input_projection.weight");
+        if (t.dims.size() != 2 || t.dims[0] == 0)
+            throw std::runtime_error("vit: " + path + ": mm.a.input_projection.weight is not a matrix");
+        w.audio_proj = gguf_linear_nobias(g, "mm.a.input_projection", cfg.out, static_cast<int>(t.dims[0]));
+    }
+    return w;
+}
+
 /// Qwen2.5-VL's tower from a projector: split q/k/v, RMSNorm (weight only), SwiGLU, and a
 /// merger whose norm runs over `hidden` before the 2x2 concat -- the same shape the
 /// container loader reads, with llama.cpp's names.
@@ -1156,8 +1251,9 @@ VitWeights load_vit_gguf_qwen25(const GgufFile& g, const VitConfig& cfg, const s
 VitWeights load_vit_gguf(const std::string& path, const VitConfig& cfg) {
     GgufFile g(path);
     if (cfg.family == VitFamily::Qwen25VL) return load_vit_gguf_qwen25(g, cfg, path);
+    if (cfg.family == VitFamily::Gemma4UV) return load_vit_gguf_gemma4uv(g, cfg, path);
     if (cfg.family != VitFamily::Qwen3VL)
-        throw std::runtime_error("vit: a GGUF projector is read for the Qwen3-VL and Qwen2.5-VL towers");
+        throw std::runtime_error("vit: a GGUF projector is read for the Qwen3-VL, Qwen2.5-VL and Gemma4UV towers");
     const int H = cfg.hidden, I = cfg.inter, M = cfg.merge * cfg.merge, P = cfg.patch, C = cfg.channels,
               T = cfg.temporal;
     VitWeights w;
@@ -1465,6 +1561,80 @@ std::vector<float> vit_forward_deepstack(const VitConfig& cfg, const VitWeights&
 
 std::vector<float> vit_forward(const VitConfig& cfg, const VitWeights& w, const float* pixels, int gh, int gw) {
     return vit_forward_deepstack(cfg, w, pixels, gh, gw, nullptr);
+}
+
+std::vector<float> gemma4uv_forward(const VitConfig& cfg, const VitWeights& w, const float* pixels,
+                                    const int* positions, int count) {
+    if (cfg.family != VitFamily::Gemma4UV)
+        throw std::runtime_error("vit: gemma4uv_forward on a non-Gemma4UV config");
+    const int H = cfg.hidden, PD = cfg.patch_dim();
+    constexpr float kLnEps = 1e-5f;   // the graph's hardcoded LayerNorm eps (pytorch default)
+    // The app payload's merged patches are interleaved (y, x, c); the GGUF patch
+    // embed's in-features follow llama.cpp's im2col order (c, y, x) -- ggml's
+    // im2col emits [IC][KH][KW]. Permute once, before the first norm (whose
+    // per-element weights are in the same order as the weight rows).
+    std::vector<float> perm(static_cast<size_t>(count) * PD);
+    const int S = cfg.patch, C = cfg.channels;
+#pragma omp parallel for schedule(static)
+    for (int i = 0; i < count; ++i) {
+        const float* src = pixels + static_cast<size_t>(i) * PD;
+        float* dst = perm.data() + static_cast<size_t>(i) * PD;
+        for (int c = 0; c < C; ++c)
+            for (int yy = 0; yy < S; ++yy)
+                for (int xx = 0; xx < S; ++xx)
+                    dst[(c * S + yy) * S + xx] = src[(yy * S + xx) * C + c];
+    }
+    std::vector<float> tmp(static_cast<size_t>(count) * PD), x(static_cast<size_t>(count) * H),
+        y(static_cast<size_t>(count) * cfg.out);
+    layer_norm(perm.data(), count, PD, w.pn1_w.data(), w.pn1_b.data(), kLnEps, tmp.data());
+    linear(tmp.data(), count, w.patch, x.data());
+    layer_norm(x.data(), count, H, w.pn2_w.data(), w.pn2_b.data(), kLnEps, x.data());
+    for (int i = 0; i < count; ++i) {
+        const int px = positions[2 * static_cast<size_t>(i)], py = positions[2 * static_cast<size_t>(i) + 1];
+        if (px < 0 || py < 0 || px >= cfg.npos || py >= cfg.npos)
+            throw std::runtime_error("vit: gemma4uv position (" + std::to_string(px) + ", " + std::to_string(py) +
+                                     ") outside the learned table (" + std::to_string(cfg.npos) + ")");
+    }
+#pragma omp parallel for schedule(static)
+    for (int i = 0; i < count; ++i) {
+        const int px = positions[2 * static_cast<size_t>(i)], py = positions[2 * static_cast<size_t>(i) + 1];
+        float* xr = x.data() + static_cast<size_t>(i) * H;
+        const float* ex = w.pos_x.data() + static_cast<size_t>(px) * H;
+        const float* ey = w.pos_y.data() + static_cast<size_t>(py) * H;
+        for (int k = 0; k < H; ++k) xr[k] += ex[k] + ey[k];
+    }
+    layer_norm(x.data(), count, H, w.pn3_w.data(), w.pn3_b.data(), kLnEps, x.data());
+    // embedding_pre_projection_norm: weightless RMSNorm at the vision eps.
+#pragma omp parallel for schedule(static)
+    for (int i = 0; i < count; ++i) {
+        float* xr = x.data() + static_cast<size_t>(i) * H;
+        double ms = 0;
+        for (int k = 0; k < H; ++k) ms += static_cast<double>(xr[k]) * xr[k];
+        const float inv = static_cast<float>(1.0 / std::sqrt(ms / H + cfg.eps));
+        for (int k = 0; k < H; ++k) xr[k] *= inv;
+    }
+    linear(x.data(), count, w.mm_proj, y.data());
+    return y;
+}
+
+std::vector<float> gemma4ua_forward(const VitConfig& cfg, const VitWeights& w, const float* frames, int count) {
+    if (cfg.family != VitFamily::Gemma4UV)
+        throw std::runtime_error("vit: gemma4ua_forward on a non-Gemma4UV config");
+    if (w.audio_proj.in == 0 || w.audio_proj.out != cfg.out)
+        throw std::runtime_error("vit: this projector carries no gemma4ua audio projection");
+    const int D = w.audio_proj.in;
+    std::vector<float> x(frames, frames + static_cast<size_t>(count) * D);
+#pragma omp parallel for schedule(static)
+    for (int i = 0; i < count; ++i) {
+        float* xr = x.data() + static_cast<size_t>(i) * D;
+        double ms = 0;
+        for (int k = 0; k < D; ++k) ms += static_cast<double>(xr[k]) * xr[k];
+        const float inv = static_cast<float>(1.0 / std::sqrt(ms / D + cfg.audio_eps));
+        for (int k = 0; k < D; ++k) xr[k] *= inv;
+    }
+    std::vector<float> y(static_cast<size_t>(count) * cfg.out);
+    linear(x.data(), count, w.audio_proj, y.data());
+    return y;
 }
 
 }  // namespace open_qwen36::vision

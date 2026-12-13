@@ -513,6 +513,7 @@ Core::Core(const CoreConfig& cfg, xrt::device* dev) : cfg_(cfg) {
     // The VLM bits: the image token the app expands per merged patch, and how the
     // rotary pairs split over (t, h, w). Absent on text-only models.
     image_token_id_ = j.value("image_token_id", -1);
+    audio_token_id_ = j.value("audio_token_id", -1);
     if (image_token_id_ < 0) {
         // Qwen3-VL-4B-Instruct-NPU2's config.json omits it where Qwen2.5-VL's carries it.
         // The tokenizer has it though, as an added token, so read it there rather than
@@ -2676,6 +2677,11 @@ void Core::unfold_embedding(float* out) const {
     if (!(w_->hadamard.present() && w_->hadamard.is_folded(GgufFile::gguf_name(w_->embed_tensor)))) return;
     const std::vector<int8_t>* sign = w_->hadamard.sign_for(w_->hidden);
     host::hadamard_unfold(out, w_->hidden, w_->hadamard.block_size, sign ? sign->data() : nullptr);
+}
+
+void Core::step_embed_plain(const float* x, bool want_logits) {
+    if (has_mrope()) throw std::runtime_error("open_qwen36: step_embed_plain on an M-RoPE model; use step_embed");
+    step_impl(-1, x, want_logits, nullptr, nullptr, 0);
 }
 
 void Core::step_embed(const float* x, bool want_logits, const int64_t mpos[3],

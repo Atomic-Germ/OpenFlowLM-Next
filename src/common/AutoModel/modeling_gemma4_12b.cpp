@@ -121,25 +121,9 @@ bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
     }
 
 
-    // The open engine runs the decoder only; every image/audio path below reads the closed
-    // engine's front-end constants through a cast that is null there.
-    if (dynamic_cast<gemma4_12b_npu*>(this->lm_engine.get()) == nullptr) {
-        // A key is not media: the server's own text replies carry "images": null, and a
-        // client sends them back with the conversation.
-        const auto carries = [](const nlohmann::json& message, const char* key) {
-            if (!message.contains(key)) return false;
-            const auto& v = message[key];
-            return !(v.is_null() || (v.is_array() && v.empty()));
-        };
-        bool media = !input.images.empty() || !input.audios.empty();
-        for (const auto& message : input.messages)
-            media = media || carries(message, "images") || carries(message, "audios");
-        if (media) {
-            header_print("ERROR", "Gemma 4 12B on the open kernels is text only: images and audio need the "
-                                  "closed engine (OFLM_GEMMA4_ENGINE=closed)");
-            return false;
-        }
-    }
+    // Images and audio both run on the open engine now (Gemma4UV/Gemma4UA towers in
+    // open_qwen36/vision); the front-end constants below resolve from the closed
+    // engine when it is running and from the same defaults its loader uses otherwise.
 
     gemma4_12b_image_payload_t image_payload;
     gemma4_12b_audio_payload_t audio_payload;
@@ -190,10 +174,16 @@ bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
         }
             // Process Audios
             if (message.contains("audios")) {
-                gemma4_12b_npu *gemma4e_engine = dynamic_cast<gemma4_12b_npu*>(this->lm_engine.get()); 
+                gemma4_12b_npu *gemma4e_engine = dynamic_cast<gemma4_12b_npu*>(this->lm_engine.get());
+                // Front-end constants: the closed engine's when it runs, else the same
+                // defaults its loader uses (16 kHz, 640 samples/token, 750 tokens, width 640).
+                const int au_sampling_rate = gemma4e_engine ? (int)gemma4e_engine->GEMMA4_12B_audio_sampling_rate : 16000;
+                const int au_samples_per_token = gemma4e_engine ? (int)gemma4e_engine->GEMMA4_12B_audio_samples_per_token : 640;
+                const int au_max_soft_tokens = gemma4e_engine ? (int)gemma4e_engine->GEMMA4_12B_audio_max_soft_tokens : 750;
+                const int au_embed_dim = gemma4e_engine ? (int)gemma4e_engine->GEMMA4_12B_audio_embed_dim : 640; 
                 for (auto& aud : message["audios"]) {
                     std::string audio_str = aud.get<std::string>();
-                    audio_data_t audio_data = this->load_audio_base64(audio_str, gemma4e_engine->GEMMA4_12B_audio_sampling_rate, MonoDownmixMode::RMS);
+                    audio_data_t audio_data = this->load_audio_base64(audio_str, au_sampling_rate, MonoDownmixMode::RMS);
                     if (audio_data.channels > 1) {
                         std::cerr << "only mono audio is supported." << std::endl;
                         exit(-1);
@@ -203,8 +193,8 @@ bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
                     std::vector<int> audio_chunk_frames;
                     extract_waveform_features_chunked(
                         audio_data,
-                        gemma4e_engine->GEMMA4_12B_audio_samples_per_token,
-                        gemma4e_engine->GEMMA4_12B_audio_max_soft_tokens,
+                        au_samples_per_token,
+                        au_max_soft_tokens,
                         audio_chunks,
                         audio_chunk_frames
                     );
@@ -223,7 +213,7 @@ bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
                             std::move(audio_chunks[c])
                         );
                         audio_payload.mel_spectrogram_frames_per_audio.push_back(processed_num_frames);
-                        audio_payload.mel_spectrogram_bins_per_audio.push_back(gemma4e_engine->GEMMA4_12B_audio_embed_dim);
+                        audio_payload.mel_spectrogram_bins_per_audio.push_back(au_embed_dim);
                         newContent.push_back({{"type", "audio"}, {"audio", aud}});
                     }
                 }
@@ -242,12 +232,18 @@ bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
     else { // a pure text, usually from the cli
         // nlohmann::ordered_json messages;
         if(input.audios.size() > 0){
-            gemma4_12b_npu *gemma4e_engine = dynamic_cast<gemma4_12b_npu*>(this->lm_engine.get());  
+            gemma4_12b_npu *gemma4e_engine = dynamic_cast<gemma4_12b_npu*>(this->lm_engine.get());
+                // Front-end constants: the closed engine's when it runs, else the same
+                // defaults its loader uses (16 kHz, 640 samples/token, 750 tokens, width 640).
+                const int au_sampling_rate = gemma4e_engine ? (int)gemma4e_engine->GEMMA4_12B_audio_sampling_rate : 16000;
+                const int au_samples_per_token = gemma4e_engine ? (int)gemma4e_engine->GEMMA4_12B_audio_samples_per_token : 640;
+                const int au_max_soft_tokens = gemma4e_engine ? (int)gemma4e_engine->GEMMA4_12B_audio_max_soft_tokens : 750;
+                const int au_embed_dim = gemma4e_engine ? (int)gemma4e_engine->GEMMA4_12B_audio_embed_dim : 640;  
 
             for (int i = 0; i < input.audios.size(); i++) {
                 std::string audio_str = input.audios[i];
              
-                audio_data_t audio_data = this->load_audio(audio_str, gemma4e_engine->GEMMA4_12B_audio_sampling_rate, MonoDownmixMode::RMS); 
+                audio_data_t audio_data = this->load_audio(audio_str, au_sampling_rate, MonoDownmixMode::RMS); 
                 
                 if (audio_data.channels > 1) {
                     std::cerr << "only mono audio is supported, but got " << audio_data.original_channels << " channels. Please convert it to mono first." << std::endl;
@@ -260,17 +256,17 @@ bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
                 std::vector<int> audio_chunk_frames;
                 extract_waveform_features_chunked(
                     audio_data,
-                    gemma4e_engine->GEMMA4_12B_audio_samples_per_token,
-                    gemma4e_engine->GEMMA4_12B_audio_max_soft_tokens,
+                    au_samples_per_token,
+                    au_max_soft_tokens,
                     audio_chunks,
                     audio_chunk_frames
                 );
 
                 if (audio_chunks.size() > 1) {
                     header_print("INFO", "Audio " << i << " is longer than "
-                        << (gemma4e_engine->GEMMA4_12B_audio_max_soft_tokens
-                            * gemma4e_engine->GEMMA4_12B_audio_samples_per_token
-                            / (double)gemma4e_engine->GEMMA4_12B_audio_sampling_rate)
+                        << (au_max_soft_tokens
+                            * au_samples_per_token
+                            / (double)au_sampling_rate)
                         << " s; split into " << audio_chunks.size() << " chunks");
                 }
 
@@ -286,7 +282,7 @@ bool Gemma4_12B::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, 
                         std::move(audio_chunks[c])
                     );
                     audio_payload.mel_spectrogram_frames_per_audio.push_back(processed_num_frames);
-                    audio_payload.mel_spectrogram_bins_per_audio.push_back(gemma4e_engine->GEMMA4_12B_audio_embed_dim);
+                    audio_payload.mel_spectrogram_bins_per_audio.push_back(au_embed_dim);
                 }
             }
         }

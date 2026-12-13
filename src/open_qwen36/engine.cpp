@@ -10,6 +10,7 @@
 #include "models/qwen3_6_moe/qwen3_6_moe_npu.hpp"   // qwen3_6_moe_image_payload_t
 #include "models/qwen3vl/qwen3vl_npu.hpp"           // qwen3vl_image_payload_t
 #include "models/qwen2vl/qwen2vl_npu.hpp"           // qwen2vl_image_payload_t
+#include "models/gemma4_12b/gemma4_12b_npu.hpp"     // gemma4_12b_multi_modal_payload_t
 #include "nlohmann/json.hpp"
 
 #include <algorithm>
@@ -553,6 +554,8 @@ buffer<bf16> Engine::prefill(std::vector<int>& ids, void* payload) {
     // turns each image into that many embedding rows; each row is stepped through the
     // model as a hidden vector at its (t, h, w) position, text tokens continue from the
     // same counter (Core::mrope_*), and later chunks / generated tokens inherit it.
+    // Gemma 4: no M-RoPE (scalar positions) and its own payload shape; handled whole.
+    if (core_->manifest().family == "gemma4") return prefill_images_gemma4(ids, payload);
     if (!core_->has_mrope() || core_->image_token_id() < 0)
         throw std::runtime_error("open_qwen36: config.json carries no image_token_id / mrope_section for this model; "
                                  "images need the closed engine -- set this family's engine switch "
@@ -654,6 +657,90 @@ buffer<bf16> Engine::prefill_images(std::vector<int>& ids, const Payload& p_) {
         if (img != p->images.size() || j != 0)
             std::fprintf(stderr, "open_qwen36: WARNING: %zu image(s) in the payload, %zu consumed by the prompt\n",
                          p->images.size(), img + (j ? 1 : 0));
+        return logits_view();
+    });
+}
+
+buffer<bf16> Engine::prefill_images_gemma4(std::vector<int>& ids, const void* payload) {
+    // Gemma 4's app payload: merged 48x48 patches (bf16 rows, zero-padded to the soft
+    // token budget) + (x, y) patch-grid pairs per soft token. The app has already
+    // expanded <boi> <image>*n <eoi> into ids; here each image_token_id slot steps
+    // the tower's embedding row at a plain scalar position (no M-RoPE on this family).
+    const auto* p = static_cast<const gemma4_12b_multi_modal_payload_t*>(payload);
+    ensure_vit();
+    if (vcfg_.family != vision::VitFamily::Gemma4UV)
+        throw std::runtime_error("open_qwen36: gemma4 kernel set but the projector is not gemma4uv");
+    const size_t hidden = core_->manifest().hidden, pd = static_cast<size_t>(vcfg_.patch_dim());
+    if (p->image_payload.pixel_values.size() != p->image_payload.num_images ||
+        p->image_payload.image_grid_pairs_per_image.size() != p->image_payload.num_images)
+        throw std::runtime_error("open_qwen36: gemma4 image payload row counts disagree");
+    std::vector<std::vector<float>> embs;
+    for (unsigned i = 0; i < p->image_payload.num_images; ++i) {
+        const unsigned n = p->image_payload.num_soft_tokens_per_image[i];
+        const std::vector<bf16>& px = p->image_payload.pixel_values[i];
+        const std::vector<int>& gp = p->image_payload.image_grid_pairs_per_image[i];
+        if (px.size() < static_cast<size_t>(n) * pd || gp.size() < static_cast<size_t>(n) * 2)
+            throw std::runtime_error("open_qwen36: gemma4 image payload holds fewer pixels/positions than its soft tokens");
+        std::vector<float> fpx(static_cast<size_t>(n) * pd);
+        for (size_t k = 0; k < fpx.size(); ++k) fpx[k] = static_cast<float>(px[k]);
+        auto t0 = std::chrono::steady_clock::now();
+        embs.push_back(vision::gemma4uv_forward(vcfg_, *vit_, fpx.data(), gp.data(), static_cast<int>(n)));
+        if (embs.back().size() != static_cast<size_t>(n) * hidden)
+            throw std::runtime_error("open_qwen36: the gemma4uv tower's width does not match the model's hidden size");
+        std::fprintf(stderr, "open_qwen36: gemma4 image %u soft tokens in %.2f s\n", n,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+    // Audio: per entry, the app's frame rows (bf16 [frames, bins]) through the
+    // gemma4ua projection; each frame is one soft token at audio_token_id.
+    std::vector<std::vector<float>> aembs;
+    for (unsigned i = 0; i < p->audio_payload.num_audios; ++i) {
+        const unsigned n = p->audio_payload.num_soft_tokens_per_audio[i];
+        const int bins = p->audio_payload.mel_spectrogram_bins_per_audio[i];
+        const std::vector<bf16>& fr = p->audio_payload.mel_spectrograms[i];
+        if (bins <= 0 || fr.size() < static_cast<size_t>(n) * bins)
+            throw std::runtime_error("open_qwen36: gemma4 audio payload holds fewer frames than its soft tokens");
+        std::vector<float> ffr(static_cast<size_t>(n) * bins);
+        for (size_t k = 0; k < ffr.size(); ++k) ffr[k] = static_cast<float>(fr[k]);
+        auto t0 = std::chrono::steady_clock::now();
+        aembs.push_back(vision::gemma4ua_forward(vcfg_, *vit_, ffr.data(), static_cast<int>(n)));
+        if (aembs.back().size() != static_cast<size_t>(n) * hidden)
+            throw std::runtime_error("open_qwen36: the gemma4ua tower's width does not match the model's hidden size");
+        std::fprintf(stderr, "open_qwen36: gemma4 audio %u soft tokens in %.2f s\n", n,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+    // Same clock-settle as the Qwen vision path (see prefill_images): the host tower
+    // pulls the package clock down through its power budget.
+    unsigned settle_ms = 2000;
+    if (const char* e = std::getenv("OFLM_OPEN_VISION_SETTLE_MS")) settle_ms = static_cast<unsigned>(std::strtoul(e, nullptr, 10));
+    if (settle_ms) std::this_thread::sleep_for(std::chrono::milliseconds(settle_ms));
+    return guarded([&] {
+        size_t img = 0, j = 0, aud = 0, aj = 0;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const bool last = i + 1 == ids.size();
+            if (ids[i] == core_->image_token_id()) {
+                if (img >= embs.size() || j >= p->image_payload.num_soft_tokens_per_image[img])
+                    throw std::runtime_error("open_qwen36: more gemma4 image tokens in the prompt than soft tokens delivered");
+                core_->step_embed_plain(embs[img].data() + j * hidden, last);
+                if (++j == p->image_payload.num_soft_tokens_per_image[img]) {
+                    ++img;
+                    j = 0;
+                }
+            } else if (core_->audio_token_id() >= 0 && ids[i] == core_->audio_token_id()) {
+                if (aud >= aembs.size() || aj >= p->audio_payload.num_soft_tokens_per_audio[aud])
+                    throw std::runtime_error("open_qwen36: more gemma4 audio tokens in the prompt than soft tokens delivered");
+                core_->step_embed_plain(aembs[aud].data() + aj * hidden, last);
+                if (++aj == p->audio_payload.num_soft_tokens_per_audio[aud]) {
+                    ++aud;
+                    aj = 0;
+                }
+            } else {
+                core_->step(ids[i], last);
+            }
+        }
+        if (img != embs.size() || j != 0 || aud != aembs.size() || aj != 0)
+            std::fprintf(stderr, "open_qwen36: WARNING: gemma4 media in the payload not fully consumed by the prompt "
+                                 "(images %zu/%zu, audios %zu/%zu)\n",
+                         img + (j ? 1 : 0), embs.size(), aud + (aj ? 1 : 0), aembs.size());
         return logits_view();
     });
 }
