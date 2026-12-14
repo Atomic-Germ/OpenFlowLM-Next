@@ -2073,6 +2073,301 @@ class ApiConformanceTask(BaseTestTask):
         return self.result
 
 
+class DecisionTask(BaseTestTask):
+    """
+    Decision-model fitness over plain chat completions, in the shape every
+    decision runtime agrees on: typed questions about a piece of text, answered
+    with a score or a label -- never with prose.
+
+    Two probe kinds, deliberately model-agnostic (no vendor's prompt format is
+    assumed; the suite defines the contract and the model is judged against
+    it):
+
+      * probability probes -- "how likely is this statement about the text",
+        answered with one number in [0, 1] (the `noul` shape);
+      * choice probes -- "which of these labels applies", answered with
+        exactly one label (the `choice` shape).
+
+    Checks:
+
+      D1 Probability Judgement  A clear case lands on the correct side of 0.5;
+                                strong (>0.7 / <0.3) is PASS, correct-but-weak
+                                is SOFT-FAIL, wrong side or unparseable FAIL.
+      D2 Choice Judgement       The one label the text clearly calls for.
+      D3 Complementarity        A statement and its unrelated counterpart
+                                score near 1 in sum: a model that calls both
+                                "billing" is not scoring, it is guessing yes.
+      D4 Format Discipline      Answers are the bare score/label, nothing else
+                                -- the property a caller parsing scores lives on.
+      D5 Determinism            The same probe at temperature 0 answers the
+                                same way twice.
+
+    Decision calls are greedy (temperature 0) whatever --temp asked for: a
+    score that changes between draws is not a score. Thinking is explicitly
+    disabled on every call (`reasoning_effort=none`, `think=False`): a
+    decision score is a system-one judgement, and a reasoning model left to
+    its default spends the whole token budget inside <think> blocks murmuring
+    yes/no at itself and never reaches an answer -- measured live, both Jev
+    GGUFs did exactly that at a 16-token cap. A model that cannot be used
+    this way at all (prose answers, no parseable score) fails D1/D2 -- that
+    is the finding, not a harness problem.
+    """
+
+    SUITE_NAME = "decision"
+
+    SYSTEM_PROMPT = ("You are a decision model. Answer the question about the "
+                     "given text using only the requested format, with no "
+                     "explanation.")
+
+    # (name, text, statement, statement_is_true)
+    PROBABILITY_PROBES = [
+        ("billing / true", "I was charged twice for one order.",
+         "This message is about billing.", True),
+        ("billing / false", "I was charged twice for one order.",
+         "This message is about shipping.", False),
+        ("unrelated / false", "My cat has been sleeping all afternoon.",
+         "This message is about billing.", False),
+        ("happy writer / true", "I love this product, it works wonderfully.",
+         "The writer is happy with the product.", True),
+    ]
+
+    # (name, text, question, options, expected)
+    CHOICE_PROBES = [
+        ("team routing", "I was charged twice for one order.",
+         "Which team should handle this message?",
+         ["billing", "shipping", "tech"], "billing"),
+        ("sentiment / positive", "This was a wonderful experience, I am delighted.",
+         "What is the sentiment of this text?",
+         ["positive", "negative", "neutral"], "positive"),
+        ("sentiment / negative", "This was a terrible experience, I am furious.",
+         "What is the sentiment of this text?",
+         ["positive", "negative", "neutral"], "negative"),
+    ]
+
+    COMPLEMENT_PAIR = ("billing / true", "billing / false")
+    DETERMINISM_PROBE = "team routing"
+    STRONG = 0.7
+    COMPLEMENT_OK = (0.6, 1.4)
+
+    def __init__(self, base_url, backend_os="linux", model_filter: list[str] | None = None):
+        super().__init__(base_url, backend_os, model_filter=model_filter)
+        self.models = [m for m in self.models if m not in NON_CHAT_MODELS]
+        self.csv_filename = self.get_csv_filename("decision")
+
+    # -------------------------------------------------------------- parsing
+
+    _THINK_BLOCK = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
+    _NUMBER = re.compile(r"\d+(?:\.\d+)?\s*%?")
+
+    @classmethod
+    def _without_think(cls, text: str) -> str:
+        return cls._THINK_BLOCK.sub("", text or "").strip()
+
+    @classmethod
+    def _parse_probability(cls, text: str) -> float | None:
+        """The first number in the answer, as a probability in [0, 1].
+
+        A trailing % is honoured (85% -> 0.85); a bare number above 1 is not a
+        probability under this contract and parses as nothing.
+        """
+        cleaned = cls._without_think(text)
+        match = cls._NUMBER.search(cleaned)
+        if not match:
+            return None
+        token = match.group(0).strip()
+        value = float(token.rstrip("%").strip())
+        if token.endswith("%"):
+            value /= 100.0
+        return value if 0.0 <= value <= 1.0 else None
+
+    @classmethod
+    def _parse_choice(cls, text: str, options: list[str]) -> str | None:
+        """The one option the answer names, or None if it names none or several."""
+        cleaned = cls._without_think(text)
+        lowered = {option.lower(): option for option in options}
+        for line in cleaned.splitlines():
+            hit = lowered.get(line.strip().strip(".,:;!?\"'").lower())
+            if hit:
+                return hit
+        found = {option for option in options
+                 if re.search(rf"\b{re.escape(option)}\b", cleaned, re.IGNORECASE)}
+        return found.pop() if len(found) == 1 else None
+
+    @classmethod
+    def _format_exact(cls, text: str, kind: str, options: list[str] | None = None) -> bool:
+        """True when the whole answer is just the score/label and nothing else."""
+        cleaned = cls._without_think(text)
+        if kind == "probability":
+            return re.fullmatch(r"\d+(?:\.\d+)?\s*%?", cleaned) is not None
+        return cleaned.lower() in {option.lower() for option in (options or [])}
+
+    # -------------------------------------------------------------- verdicts
+
+    @classmethod
+    def _judge_probability(cls, score: float | None, expected_true: bool):
+        if score is None:
+            return ("FAIL", "no probability in [0, 1] in the answer")
+        correct_side = score >= 0.5 if expected_true else score < 0.5
+        strong = score >= cls.STRONG if expected_true else score <= 1.0 - cls.STRONG
+        if strong:
+            return ("PASS", f"score {score:.2f} on the correct side, strongly")
+        if correct_side:
+            return ("SOFT-FAIL", f"score {score:.2f} is on the correct side but weak")
+        return ("FAIL", f"score {score:.2f} is on the wrong side")
+
+    @classmethod
+    def _judge_choice(cls, parsed: str | None, expected: str):
+        if parsed is None:
+            return ("FAIL", "no single option label in the answer")
+        if parsed == expected:
+            return ("PASS", f"chose '{parsed}'")
+        return ("FAIL", f"chose '{parsed}', expected '{expected}'")
+
+    @classmethod
+    def _judge_complementarity(cls, a: float | None, b: float | None):
+        if a is None or b is None:
+            return ("SKIP", "a score needed for the pair was unparseable")
+        total = a + b
+        if cls.COMPLEMENT_OK[0] <= total <= cls.COMPLEMENT_OK[1]:
+            return ("PASS", f"paired scores sum to {total:.2f}")
+        return ("SOFT-FAIL", f"paired scores sum to {total:.2f}, outside "
+                              f"{cls.COMPLEMENT_OK}: the model is not scoring "
+                              f"the statement, it is leaning one way")
+
+    # -------------------------------------------------------------- calling
+
+    def _decide(self, model_id, user_text, max_completion_tokens=16):
+        response = self.client.chat.completions.create(
+            model=model_id,
+            messages=[{"role": "system", "content": self.SYSTEM_PROMPT},
+                      {"role": "user", "content": user_text}],
+            stream=False,
+            max_completion_tokens=max_completion_tokens,
+            temperature=0.0,
+            # Both spellings: `think` is the field OFLM's own handlers read,
+            # `reasoning_effort` is the OpenAI-shaped one. A server that
+            # ignores both still gets a greedy call.
+            extra_body={"reasoning_effort": "none", "think": False},
+        )
+        return (response.choices[0].message.content or "") if response.choices else ""
+
+    def _probability_prompt(self, text, statement):
+        return (f"Text:\n{text}\n\nStatement: {statement}\n\n"
+                "How likely is the statement to be true of the text? "
+                "Reply with only a number between 0 and 1.")
+
+    def _choice_prompt(self, text, question, options):
+        return (f"Text:\n{text}\n\nQuestion: {question}\n"
+                f"Options: {', '.join(options)}\n"
+                "Reply with only the label of the correct option.")
+
+    def _row(self, writer, model_id, check, probe, user_text, output, parsed, verdict):
+        self.record(verdict, f"{model_id} / {check} / {probe}")
+        writer.writerow([model_id, check, probe, user_text, output,
+                         "N/A" if parsed is None else parsed,
+                         f"{verdict[0]}: {verdict[1]}"])
+        print(f"  {check} [{probe}]: {verdict[0]} ({verdict[1]})")
+
+    def run(self, max_completion_tokens=-1, temperature=0.3, reasoning=None):
+        # temperature/reasoning are accepted for signature symmetry with the
+        # other chat suites and deliberately not forwarded: see the docstring.
+        limit = 16 if max_completion_tokens <= 0 else max_completion_tokens
+        print("\n=== Starting Decision Tests ===")
+        if not self.models:
+            print("No chat model found. Start the server with a model loaded, e.g. `oflm serve <decision-model>`.")
+            self.record(("ERROR", "no chat model available to test against"), "decision suite")
+            return self.result
+
+        outputs: dict[str, str] = {}
+        with open(self.csv_filename, mode='w', newline='', encoding='utf-8') as csv_file:
+            writer = csv.writer(csv_file)
+            writer.writerow(["Model", "Check", "Probe", "Input", "Output", "Parsed", "Check Result"])
+            for model_id in self.models:
+                print(f"\n--- Decision testing: {model_id} ---")
+                scores: dict[str, float | None] = {}
+                choices: dict[str, str | None] = {}
+
+                for name, text, statement, expected_true in self.PROBABILITY_PROBES:
+                    prompt = self._probability_prompt(text, statement)
+                    try:
+                        output = self._decide(model_id, prompt, limit)
+                    except Exception as e:
+                        self.record(f"ERROR: {e}", f"{model_id} / D1 / {name}")
+                        writer.writerow([model_id, "D1 Probability Judgement", name, prompt,
+                                         f"ERROR: {e}", "N/A", f"ERROR: {e}"])
+                        continue
+                    outputs[name] = output
+                    scores[name] = self._parse_probability(output)
+                    self._row(writer, model_id, "D1 Probability Judgement", name, prompt,
+                              output, scores[name],
+                              self._judge_probability(scores[name], expected_true))
+                    time.sleep(1)
+
+                for name, text, question, options, expected in self.CHOICE_PROBES:
+                    prompt = self._choice_prompt(text, question, options)
+                    try:
+                        output = self._decide(model_id, prompt, limit)
+                    except Exception as e:
+                        self.record(f"ERROR: {e}", f"{model_id} / D2 / {name}")
+                        writer.writerow([model_id, "D2 Choice Judgement", name, prompt,
+                                         f"ERROR: {e}", "N/A", f"ERROR: {e}"])
+                        continue
+                    outputs[name] = output
+                    choices[name] = self._parse_choice(output, options)
+                    self._row(writer, model_id, "D2 Choice Judgement", name, prompt,
+                              output, choices[name],
+                              self._judge_choice(choices[name], expected))
+                    time.sleep(1)
+
+                verdict = self._judge_complementarity(
+                    scores.get(self.COMPLEMENT_PAIR[0]), scores.get(self.COMPLEMENT_PAIR[1]))
+                self._row(writer, model_id, "D3 Complementarity", " + ".join(self.COMPLEMENT_PAIR),
+                          "", "", verdict[1], verdict)
+
+                exact = 0
+                total = 0
+                for name, *_ in self.PROBABILITY_PROBES:
+                    if name in outputs:
+                        total += 1
+                        exact += self._format_exact(outputs[name], "probability")
+                for name, _t, _q, options, _e in self.CHOICE_PROBES:
+                    if name in outputs:
+                        total += 1
+                        exact += self._format_exact(outputs[name], "choice", options)
+                if total == 0:
+                    verdict = ("SKIP", "no answers to judge format on")
+                elif exact == total:
+                    verdict = ("PASS", f"all {total} answers were bare scores/labels")
+                elif exact > 0:
+                    verdict = ("SOFT-FAIL", f"{exact}/{total} answers were bare; "
+                                            f"the rest carried prose a parser must survive")
+                else:
+                    verdict = ("FAIL", f"no answer was a bare score/label ({total} answers)")
+                self._row(writer, model_id, "D4 Format Discipline", "all probes",
+                          "", "", verdict[1], verdict)
+
+                det_name, det_text, det_q, det_options, _exp = next(
+                    p for p in self.CHOICE_PROBES if p[0] == self.DETERMINISM_PROBE)
+                try:
+                    again = self._parse_choice(
+                        self._decide(model_id, self._choice_prompt(det_text, det_q, det_options), limit),
+                        det_options)
+                    if again is not None and again == choices.get(det_name):
+                        verdict = ("PASS", f"'{det_name}' chose '{again}' twice at temperature 0")
+                    elif again is None and choices.get(det_name) is None:
+                        verdict = ("SOFT-FAIL", f"'{det_name}' was unparseable twice at "
+                                                f"temperature 0 (see D2)")
+                    else:
+                        verdict = ("SOFT-FAIL", f"'{det_name}' answered {choices.get(det_name)!r} "
+                                                f"then {again!r} at temperature 0")
+                except Exception as e:
+                    verdict = ("ERROR", str(e))
+                self._row(writer, model_id, "D5 Determinism", det_name, "", "", verdict[1], verdict)
+                print(f"Finished decision testing for: {model_id}")
+        print(f"\nDecision tests complete. Saved to {self.csv_filename}")
+        return self.result
+
+
 class TranscriptionTask(BaseTestTask):
     """
     /v1/audio/transcriptions, which nothing tested until now.

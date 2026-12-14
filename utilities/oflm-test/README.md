@@ -12,6 +12,7 @@ oflm-test is designed to thoroughly test OpenFlowLM's API compatibility and mode
 - **Vision Tests**: Vision-Language Model (VLM) tests with multi-image support and automated response checking
 - **Tool Calling Tests**: Function/tool-calling across seven escalating complexity levels, in streaming and non-streaming modes
 - **Server Conformance Tests**: What the OpenAI-compatible API owes every client whatever the weights say — error status codes, model identity, `finish_reason`, per-request isolation and stream/non-stream parity
+- **Decision Tests**: Decision-model fitness over chat completions — probability and choice probes with parseable-score verdicts, complementarity, format discipline and determinism (greedy, thinking disabled)
 
 All test media is **bundled inside the package**, so no extra downloads or local paths are needed once installed.
 
@@ -77,6 +78,7 @@ oflm-test --audio                  # Audio tests only
 oflm-test --vision                 # Vision tests only
 oflm-test --tools                  # Tool-calling tests only
 oflm-test --api                    # Server conformance tests only
+oflm-test --decision --model jev-style:2b   # Decision-model tests only (excluded from --all)
 
 # Target a specific model (instead of all available models)
 oflm-test --llm --model gemma3:4b
@@ -386,6 +388,32 @@ make the server swap models on the NPU for no extra coverage.
 
 **Output:** `api_results_v{version}_{timestamp}.csv`
 
+### Decision Tests
+
+Tests decision-model fitness over plain chat completions, in the shape every decision runtime agrees on: typed questions about a piece of text, answered with a score or a label — never with prose. The contract is the suite's, not any vendor's prompt format, so any chat-shaped decision model can be judged by it.
+
+**What it tests:**
+- Probability probes: how likely a statement is about the text, answered with one number in [0, 1]
+- Choice probes: which of a fixed set of labels applies, answered with exactly one label
+- Complementarity: a statement and its unrelated counterpart should score near 1 in sum
+- Format discipline: answers are bare scores/labels, nothing else — the property a caller parsing scores lives on
+- Determinism: the same probe at temperature 0 answers the same way twice
+
+Decision calls are greedy with thinking explicitly disabled (`reasoning_effort=none`, `think=False`) whatever `--temp` asked for: a decision score is a system-one judgement, and a reasoning model left to its default spends the whole token budget inside `<think>` blocks and never reaches an answer. Excluded from `--all` (like embedding): point `--model` at a decision-capable model, e.g. `oflm-test --decision --model jev-style:2b`.
+
+**Automated Checks:**
+| Check | Verdict | Description |
+|-------|---------|-------------|
+| D1 Probability Judgement | PASS / SOFT-FAIL / FAIL | A clear case lands on the correct side of 0.5; strong (>0.7 / <0.3) is PASS, correct-but-weak is SOFT-FAIL, wrong side or no parseable probability is FAIL |
+| D2 Choice Judgement | PASS / FAIL | The one label the text clearly calls for; no single label in the answer is FAIL |
+| D3 Complementarity | PASS / SOFT-FAIL / SKIP | Paired scores sum to ~1 (0.6–1.4); outside is SOFT-FAIL, and SKIP when a score was unparseable |
+| D4 Format Discipline | PASS / SOFT-FAIL / FAIL | Every answer a bare score/label is PASS; a mix is SOFT-FAIL; none bare is FAIL |
+| D5 Determinism | PASS / SOFT-FAIL | The same choice probe answers identically twice at temperature 0 |
+
+Note that models whose scores live behind a dedicated readout (option-logprob scoring rather than generation) will fail D1/D2/D4 over chat completions — that verdict is the finding: it says the chat surface cannot be used to score with this model, whatever the underlying weights can do.
+
+**Output:** `decision_results_v{version}_{timestamp}.csv`
+
 ## Understanding Results
 
 Test results are saved as CSV files under timestamped directories:
@@ -460,6 +488,17 @@ results/{timestamp}/{backend_os}/{test_type}_results_v{oflm_version}.csv
 | HTTP Status | Status the server answered with, or "N/A" for probes made through the SDK |
 | Detail | The raw body or the observed metadata the verdict was read from |
 | Check Result | Verdict with detail, e.g. "PASS: refused with HTTP 400 model_not_found" |
+
+**Decision Results:**
+| Column | Description |
+|--------|-------------|
+| Model | Model ID/name the probes were sent to |
+| Check | D1–D5 check name |
+| Probe | Which case within the check, e.g. "billing / true", "team routing" |
+| Input | The rendered decision prompt (state + question + format instruction) |
+| Output | The model's raw answer text |
+| Parsed | The probability or label parsed from the answer, or "N/A" |
+| Check Result | Verdict with detail, e.g. "PASS: score 0.90 on the correct side, strongly" |
 
 ### Interpreting Results
 

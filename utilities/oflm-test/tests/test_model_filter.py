@@ -122,16 +122,16 @@ class TestEmbeddingModelFilter(unittest.TestCase):
 class TestSuiteExclusivity(unittest.TestCase):
     """The embedding suite must stay exclusive so a full model never loads."""
 
-    CHAT_SUITES = ("llm", "audio", "vision", "tools", "api")
+    CHAT_SUITES = ("llm", "audio", "vision", "tools", "api", "decision")
 
     def _args(self, **overrides):
         defaults = dict(llm=False, embedding=False, audio=False, vision=False, tools=False,
-                        api=False, all=False)
+                        api=False, decision=False, all=False)
         defaults.update(overrides)
         return SimpleNamespace(**defaults)
 
     def _only_embedding(self):
-        suites = {name: False for name in ("llm", "audio", "vision", "tools", "api")}
+        suites = {name: False for name in ("llm", "audio", "vision", "tools", "api", "decision")}
         suites["embedding"] = True
         return suites
 
@@ -164,14 +164,18 @@ class TestSuiteExclusivity(unittest.TestCase):
     def test_all_excludes_embedding(self):
         suites, note = resolve_suites(self._args(all=True))
         self.assertEqual(suites["embedding"], False)
+        # Decision is excluded from --all too: it needs a decision-capable
+        # model loaded, which a general server may not have.
+        self.assertEqual(suites["decision"], False)
         for name in self.CHAT_SUITES:
-            self.assertTrue(suites[name])
+            if name != "decision":
+                self.assertTrue(suites[name])
         self.assertIn("--all excludes the embedding suite", note)
 
     def test_api_alone_runs_only_api(self):
         suites, note = resolve_suites(self._args(api=True))
         self.assertTrue(suites["api"])
-        for name in ("llm", "embedding", "audio", "vision", "tools"):
+        for name in ("llm", "embedding", "audio", "vision", "tools", "decision"):
             self.assertFalse(suites[name])
         self.assertEqual(note, "")
 

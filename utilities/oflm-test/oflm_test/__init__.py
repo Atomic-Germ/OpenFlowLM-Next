@@ -4,11 +4,11 @@ from __future__ import annotations
 import argparse
 import sys
 from .tasks import (LLMTask, EmbeddingTask, AudioTask, VisionTask, ToolCallingTask,
-                    ApiConformanceTask, TranscriptionTask)
+                    ApiConformanceTask, TranscriptionTask, DecisionTask)
 
-SUITE_NAMES = ("llm", "embedding", "audio", "vision", "tools", "api")
+SUITE_NAMES = ("llm", "embedding", "audio", "vision", "tools", "api", "decision")
 # Suites that need a chat model loaded; embedding is the odd one out.
-CHAT_SUITES = ("llm", "audio", "vision", "tools", "api")
+CHAT_SUITES = ("llm", "audio", "vision", "tools", "api", "decision")
 
 
 def resolve_suites(args):
@@ -24,12 +24,13 @@ def resolve_suites(args):
     Returns ``(suites, note)`` where ``suites`` maps suite name -> bool and
     ``note`` is an (possibly empty) informational message for the user.
     """
-    explicit = {name: getattr(args, name) for name in SUITE_NAMES}
+    explicit = {name: getattr(args, name, False) for name in SUITE_NAMES}
     note = ""
     if args.all:
-        suites = {name: name != "embedding" for name in SUITE_NAMES}
-        note = ("Note: --all excludes the embedding suite; run `oflm-test --embedding` "
-                "separately so only an embed model needs to be loaded.")
+        suites = {name: name not in ("embedding", "decision") for name in SUITE_NAMES}
+        note = ("Note: --all excludes the embedding suite (run `oflm-test --embedding` "
+                "separately so only an embed model needs to be loaded) and the decision "
+                "suite (run `oflm-test --decision --model <tag>` against a decision model).")
     else:
         suites = dict(explicit)
 
@@ -38,7 +39,7 @@ def resolve_suites(args):
     if explicit["embedding"] and (args.all or any(explicit[name] for name in CHAT_SUITES)):
         suites = {name: name == "embedding" for name in SUITE_NAMES}
         note = ("--embedding is mutually exclusive with "
-                "--llm/--audio/--vision/--tools/--api; running only the embedding tests.")
+                "--llm/--audio/--vision/--tools/--api/--decision; running only the embedding tests.")
     return suites, note
 
 
@@ -87,6 +88,9 @@ def main():
     parser.add_argument('--api', action='store_true',
                         help="Run server conformance tests (error status, model identity, "
                              "finish_reason, request isolation, stream parity)")
+    parser.add_argument('--decision', action='store_true',
+                        help="Run decision-model tests (probability and choice probes over "
+                             "chat completions, complementarity, format discipline, determinism)")
     parser.add_argument('--all', action='store_true',
                         help="Run all suites except embedding (which stays exclusive)")
     parser.add_argument('--gen-lim', type=int, default=-1, help="Maximum number of tokens to generate")
@@ -173,6 +177,11 @@ def run_suites(args, baseurl, suites, model_filter, results):
 
     if suites["api"]:
         results.append(ApiConformanceTask(baseurl, args.backend_os, model_filter=model_filter).run())
+
+    if suites["decision"]:
+        results.append(DecisionTask(baseurl, args.backend_os, model_filter=model_filter)
+                       .run(max_completion_tokens=args.gen_lim, temperature=args.temp,
+                            reasoning=args.reasoning))
 
 
 if __name__ == "__main__":
