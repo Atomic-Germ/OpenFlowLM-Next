@@ -104,6 +104,11 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             ("embeddingmodel", po::value<std::string>(&parsed_args.embedding_model)->default_value(""),
              "Which embedding model to serve with --embed 1 "
              "(default: embed-gemma:300m)")
+            ("role", po::value<std::vector<std::string>>(&parsed_args.chat_roles),
+             "Name a resident chat role beside the primary model: "
+             "--role voice=<model_tag>, repeatable (for serve command; "
+             "requests naming the role in the model field use that role's "
+             "own engine)")
             ("imagegen", po::value<bool>(&parsed_args.image_resident)->default_value(0),
              "Load the image engine at startup and keep it beside the chat model "
              "(for serve command; default: an image request swaps them)")

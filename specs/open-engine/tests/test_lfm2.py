@@ -271,16 +271,16 @@ def test_no_shipped_models_hash_moved():
         "yi-9b-gguf.json": "sha256:83dbd783d8da36ede399042e88c30d28eaccaff340afc246c42b8d03541cb9a0",
         "qwen2.5-3b-instruct-gguf.json": "sha256:ce09aebaf05e96b88dfb1e2f3a31e9b6b374e6b47524454406a687c11afc7797",
         "nanbeige4-3b-thinking-2511-gguf.json": "sha256:999ee0c01dd7d85f15ea451b51592bbf9eaa4771690142a334df55a732f256d8",
-        "qwen3-coder-next-mxfp4_moe-gguf.json": "sha256:7d0934068ad16a04b14eeb1e0130e7a6cc5e0c9408a153b3150d2ed1a7b295a2",
         "qwen3.5-35b-a3b-mxfp4_moe-gguf.json": "sha256:068409dafed96a010f62670653eb87941a89498cf421a755e21797636cd21f7a",
         "qwen3.6-35b-a3b-mxfp4_moe-gguf.json": "sha256:068409dafed96a010f62670653eb87941a89498cf421a755e21797636cd21f7a",
         "lfm2-24b-a2b-mxfp4_moe-gguf.json": "sha256:8000ec63086e0ea581f2e19d46d89f02270a478a98313850fe945fdedfdcfc59",
         "openai_gpt-oss-120b-gguf-mxfp4-experimental.json": "sha256:6062d3e8d8a2997968b983d52d8500dc19370c9149416911e04922a77758f753",
         "gpt-oss-20b-mxfp4-gguf.json": "sha256:3ccaa1bf5c4795eb7a6a15b51339b4d00527bda2112d6caac81a4c01a7396aec",
-        "qwen3-next-80b-a3b-thinking-mxfp4_moe-gguf.json": "sha256:fe08864ece369e296e74bb6c80e1b381b46f287c90897df711703bd757eb5ae5",
         "lfm2-1.2b-gguf.json": "sha256:3b0be3f2642a5a661c33df1bb585c3212ae676ae24705bebbe103b782d97abd9",
         "lfm2-2.6b-gguf.json": "sha256:70994ef695febb99d8491dc59e5884cf2c22f8ea67f10b9cd266e2eaa65ef769",
         "qwen3-8b-base-gguf.json": "sha256:66e1a2e9311632eaaf3498f64ef3fe7bc519846915b5468c7cf870a046bd7a32",
+        "m7-7b-gguf.json": "sha256:b8967e06fc6b91d048c521084334791a34fabee8a1059e3b1d1404fb4fc61503",
+        "devstral-small-2507_gguf.json": "sha256:c2fae0ff76941571e38e4df44e9e508ea7044cf05e5bc14eec71c3606e84da6a",
     }
     specs = pathlib.Path(__file__).resolve().parents[3] / "open_kernels" / "recipes" / "specs"
     assert {p.name for p in specs.glob("*.json")} == set(frozen), "a new shipped spec wants a hash here"

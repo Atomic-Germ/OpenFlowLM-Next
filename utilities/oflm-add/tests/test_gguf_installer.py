@@ -1471,6 +1471,52 @@ def test_a_stub_config_is_rebuilt_from_the_gguf(tmp_path):
     assert cfg["model_type"] == "llama"
 
 
+def _repair_eos_case(tmp_path, cfg_in):
+    (tmp_path / "config.json").write_text(json.dumps(cfg_in))
+    (tmp_path / "model.gguf").write_bytes(b"GGUF")
+
+    class _Spec:
+        family = "qwen35"; hidden = 2048; num_layers = 24; intermediate = 6144
+        vocab = 248320; num_heads = 8; num_kv_heads = 2; head_dim = 256
+        rope_theta = 10000000.0; norm_eps = 1e-6
+
+    orig_spec = oflm_add.spec_from_gguf_source
+    orig_checkout = oflm_add.open_kernels_checkout
+    orig_inv = oflm_add.read_gguf_inventory
+    oflm_add.spec_from_gguf_source = lambda s: _Spec()
+    oflm_add.open_kernels_checkout = lambda: None
+    oflm_add.read_gguf_inventory = lambda p, limit_mb=96: (
+        {"general.architecture": "qwen35",
+         "tokenizer.ggml.eos_token_id": 248046,
+         "tokenizer.ggml.padding_token_id": 248044}, [])
+    try:
+        repaired = oflm_add.repair_config_from_gguf(tmp_path)
+    finally:
+        oflm_add.spec_from_gguf_source = orig_spec
+        oflm_add.open_kernels_checkout = orig_checkout
+        oflm_add.read_gguf_inventory = orig_inv
+    return repaired, json.loads((tmp_path / "config.json").read_text())
+
+
+def test_config_eos_naming_the_padding_token_is_corrected(tmp_path):
+    """Jev-Style's healed config carried eos 248044 (<|endoftext|>, its padding
+    id) where the GGUF declares 248046 (<|im_end|>): the file is authority."""
+    repaired, cfg = _repair_eos_case(
+        tmp_path, {"model_type": "qwen3_5", "eos_token_id": 248044, "pad_token_id": None})
+    assert cfg["eos_token_id"] == 248046
+    assert cfg["pad_token_id"] == 248044
+    assert "eos_token_id" in repaired
+
+
+def test_config_eos_list_already_naming_the_gguf_eos_is_kept(tmp_path):
+    """A config listing several generation stops keeps its list exactly: the
+    correction only fires where the GGUF eos is actually missing."""
+    repaired, cfg = _repair_eos_case(
+        tmp_path, {"model_type": "qwen3_5", "eos_token_id": [248046, 248047], "pad_token_id": 248044})
+    assert cfg["eos_token_id"] == [248046, 248047]
+    assert "eos_token_id" not in repaired
+
+
 def test_the_two_family_maps_keep_their_own_spellings():
     """GGUF arch names and HF model_type names are different vocabularies (k2-horizon vs
     k2_horizon, hunyuan-dense vs hunyuan_v1_dense). Mixing them into one map is how a

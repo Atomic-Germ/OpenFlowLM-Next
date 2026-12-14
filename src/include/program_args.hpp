@@ -8,6 +8,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 struct program_args_t {
     // common commands
@@ -21,6 +22,12 @@ struct program_args_t {
     // default, embed-gemma:300m, so an existing command line is
     // unchanged. See all_embedding_model.hpp for the registry.
     std::string embedding_model = "";
+    // Resident chat roles for serve: each "name=model_tag" loads one more
+    // chat engine beside the primary (the positional model), addressable by
+    // name in a request's model field -- e.g. --role voice=<tag> serves the
+    // second voice a companion client keeps beside its main model, without
+    // the two evicting each other on every switch.
+    std::vector<std::string> chat_roles = {};
     // Which Whisper model --asr loads. Empty means whisper-v3:turbo, the
     // only one the registry has always carried.
     std::string asr_model = "";

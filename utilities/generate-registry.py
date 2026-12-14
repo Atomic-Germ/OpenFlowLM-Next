@@ -27,7 +27,9 @@ NON_SETTING_FLAGS = {
     # --refresh is oflm-add's "recompute every file except the weights" flag;
     # like --force it is an installer action, not a tunable user setting.
     "--force", "--refresh", "--host", "--image", "--imagegen", "--imagemodel",
-    "--json", "--keep-all", "--max-batch", "--out", "--port",
+    # --role is serve launch topology (which chat engines are resident),
+    # like --embed/--imagemodel, not a tunable value.
+    "--json", "--keep-all", "--max-batch", "--out", "--port", "--role",
     "--prompt", "--prompt-name", "--q-len", "--quiet", "--seed",
     "--size", "--steps", "--socket", "--preemption", "--img-pre-resize",
 }

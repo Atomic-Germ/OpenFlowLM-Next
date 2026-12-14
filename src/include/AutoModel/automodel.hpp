@@ -392,6 +392,15 @@ public:
 	virtual chat_template_type_t get_chat_template_type() {
 		return chat_template_type_t::chat_ml;
 	}
+	/// \brief What this model's own chat template can render, measured by the
+	///        minja probe on the loaded template (see chat_template_test.cpp).
+	/// \note All-false when no shared template is loaded (a model whose
+	///       apply_chat_template() builds its prompt by hand): the caller must
+	///       treat that as "nothing in particular is supported", never as a
+	///       guess from the family name.
+	minja::chat_template_caps chat_template_capabilities() const {
+		return this->chat_tmpl ? this->chat_tmpl->original_caps() : minja::chat_template_caps{};
+	}
 	/// \brief Insert the tokens
 	/// \param tokens the tokens
 	/// \param is_system_prompt the is system prompt

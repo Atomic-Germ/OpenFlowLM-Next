@@ -2186,6 +2186,25 @@ def repair_config_from_gguf(target):
         built["vision_config"] = vc
         built["vision_model_weight"] = "mmproj.gguf"
         built.update(projector_special_ids(target))
+    # The GGUF header names the turn-end token the way the weights were
+    # actually converted (tokenizer.ggml.eos_token_id). A sidecar or base-repo
+    # config can disagree: Jev-Style's healed config carried
+    # eos_token_id=248044 (<|endoftext|>, its own padding id) where its GGUF
+    # declares 248046 (<|im_end|>). Correct config.json ONLY where it actually
+    # disagrees -- missing, or naming the padding token instead of the GGUF
+    # eos -- so a config that already lists the GGUF eos among several
+    # generation stops (llama3's <|eot_id|>, gemma's <turn|>) keeps its list
+    # exactly as healed by degrees. tokenizer_config's eos list is merged
+    # separately (merged control-token ids); this is config.json only.
+    gguf_eos = md.get("tokenizer.ggml.eos_token_id")
+    gguf_pad = md.get("tokenizer.ggml.padding_token_id")
+    if isinstance(gguf_eos, int):
+        current_eos = cfg.get("eos_token_id")
+        eos_ids = current_eos if isinstance(current_eos, list) else [current_eos]
+        if gguf_eos not in eos_ids:
+            built["eos_token_id"] = gguf_eos
+    if isinstance(gguf_pad, int) and cfg.get("pad_token_id") is None:
+        built["pad_token_id"] = gguf_pad
     repaired = [k for k, v in built.items() if v is not None and cfg.get(k) != v]
     cfg.update({k: v for k, v in built.items() if v is not None})
     cfg_path.write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")

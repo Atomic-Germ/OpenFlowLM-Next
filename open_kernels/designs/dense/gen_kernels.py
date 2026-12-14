@@ -20,6 +20,78 @@ from recipes.families import for_spec  # noqa: E402
 
 
 
+def ln_add_src(n: int) -> str:
+    """The norm helper's closing add for an n-piece down split: y = x + (a0 + a1 + ...),
+    the pieces summed left-to-right first, as ln_add3 (n = 2) has always formed it. One
+    symbol per TU; n is the recipe's piece count for this spec (`down_split`)."""
+    args = ", ".join(["const float *__restrict x"] +
+                     [f"const float *__restrict a{i}" for i in range(n)])
+    lines = [f"    v32f s = aie::load_v<kV>(a0 + j);"] + \
+            [f"    s = fadd32(s, aie::load_v<kV>(a{i} + j));" for i in range(1, n)]
+    body = "\n".join(lines)
+    return f'''// The dense FFN close for a {n}-piece down split (recipes/qwen36moe.py down_split):
+// y = x + (a0 + ... + a{n - 1}) over ONE half -- x the residual, the a's the pieces'
+// partial outputs, whose sum is the down projection.
+#include "ln.h"
+
+extern "C" {{
+void ln_add{n + 1}({args}, float *__restrict y) {{
+  aie::set_rounding(aie::rounding_mode::conv_even);
+#pragma clang loop unroll(disable)
+  for (unsigned j = 0; j < kHalf; j += kV) {{
+{body}
+    aie::store_v(y + j, fadd32(aie::load_v<kV>(x + j), s));
+  }}
+}}
+}}
+'''
+
+
+def ln_nr32x_src(n: int) -> str:
+    """The split-down sandwich post norm for n pieces: t = norm(a0 + ... + a{n-1}) * w,
+    emitting fp32 half i (ln_nr32x generalised from two pieces). The reduction is over
+    the summed vector, pieces added left-to-right."""
+    args = ", ".join(f"const float *__restrict a{i}{h}" for i in range(n) for h in (0, 1))
+    ptrs = "\n".join(f"    const float *p{i} = (j < kHalf) ? (a{i}0 + j) : (a{i}1 + (j - kHalf));"
+                     for i in range(n))
+    sums = [f"    v32f s = aie::load_v<kV>(p0);"] + \
+           [f"    s = fadd32(s, aie::load_v<kV>(p{i}));" for i in range(1, n)]
+    sum2 = ["    v32f s = aie::load_v<kV>((i ? a01 : a00) + j);"] + \
+           [f"    s = fadd32(s, aie::load_v<kV>((i ? a{i}1 : a{i}0) + j));" for i in range(1, n)]
+    return f'''// Split-down sandwich post norm, {n} pieces: t = norm(sum of the pieces) * w, emitting
+// fp32 half i. Elements are LN_N*2 bytes: each piece as two fp32 halves, w bf16[LN_N],
+// y_i one fp32 half. One entry per TU, as ln_nr32.cc.
+#include "ln.h"
+
+extern "C" {{
+void ln_nr32x{n}({args},
+                  const bfloat16 *__restrict w, float *__restrict y, int32_t i) {{
+  aie::set_rounding(aie::rounding_mode::conv_even);
+  accf32 ss = aie::zeros<accfloat, kV>();
+#pragma clang loop unroll(disable)
+  for (unsigned j = 0; j < kN; j += kV) {{
+{ptrs}
+{chr(10).join(sums)}
+    v32b h, l;
+    split32(s, h, l);
+    ss = aie::mac(ss, h, h);
+    ss = aie::mac(ss, h, l);
+    ss = aie::mac(ss, h, l);
+  }}
+  const float inv = srsqrt(aie::reduce_add(ss.template to_vector<float>()) * (1.0f / kN) + LN_EPS);
+  const bfloat16 *wh = w + (i ? kHalf : 0);
+#pragma clang loop unroll(disable)
+  for (unsigned j = 0; j < kHalf; j += kV) {{
+{chr(10).join(sum2)}
+    const v32f t = mul3bv_32(s, aie::load_v<kV>(wh + j));
+    const v32f o = mul3_32(t, aie::broadcast<float, kV>(inv));
+    aie::store_v(y + j, o);
+  }}
+}}
+}}
+'''
+
+
 def q8_gy(pc: int) -> str:
     """The q8 projection entry: the q4 `gemv_q4_gy` with the half-tile band law
     (OPEN-QUANT-Q8). One symbol, one TU, generated only when a role is q8."""
@@ -181,6 +253,13 @@ void dense_prep_f32(const bfloat16 *__restrict e, uint8_t *__restrict tab, int32
         out["gemv_q8_gy.cc"] = q8_gy(G.PER_CALL)
     if "ffn" in q8:
         out["gemv_q8_gms.cc"] = q8_gms(G.PER_CALL, G.MS_U, G.MS_G)
+    if G.DOWN_SPLIT:
+        # the norm-close kernels at this spec's piece count (dx.py reads them from HERE;
+        # the streamed close accumulates with ln_add2 and needs no generated TU)
+        if not G.NORM_SPLIT:
+            out[f"ln_add{len(G.DOWN_SPLIT) + 1}.cc"] = ln_add_src(len(G.DOWN_SPLIT))
+        if G.SANDWICH:
+            out[f"ln_nr32x{len(G.DOWN_SPLIT)}.cc"] = ln_nr32x_src(len(G.DOWN_SPLIT))
     return out
 
 
@@ -190,6 +269,8 @@ STALE = ["dense_silu.cc"]
 def generate(R, out: Path = HERE) -> int:
     fs = files(R)
     gone = list(STALE) + [n for n in Q8_FILES + FOLD_FILES if n not in fs]
+    gone += [p.name for p in out.glob("ln_add*.cc")] + [p.name for p in out.glob("ln_nr32x*.cc")]
+    gone = [n for n in gone if n not in fs]
     if mixed(R):                      # the folded entry replaces the pair on disk too
         gone += [n for n in ("gemv_q4_gy.cc", "gemv_q4_gms.cc") if n not in fs]
     for name in gone:

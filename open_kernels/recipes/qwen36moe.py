@@ -351,7 +351,10 @@ class Layout:
     # ffn="dense" only (the qwen35 composition): the FFN's pool block and the two extra act stages
     POOL_FFN_UP: int = 0; POOL_FFN_GATE: int = 0; POOL_FFN_DOWN: int = 0
     A_H: int = 0; A_OUT2: int = 0; AA_H: int = 0; AA_OUT2: int = 0
-    # ... and the second down piece's output when the down GEMV is split along K (`down_split`)
+    # the down pieces' output regions along K (`down_split`), in piece order: A_OUT2S[0] is
+    # A_OUT2 (the unsplit output when there is no split); A_OUT2B / AA_OUT2B name the second
+    # piece's region (0 when there is none)
+    A_OUT2S: tuple = (); AA_OUT2S: tuple = ()
     A_OUT2B: int = 0; AA_OUT2B: int = 0
 
     def constants(self) -> dict[str, int]:
@@ -596,19 +599,26 @@ def kwide(spec: ModelSpec, ffn: str = "moe") -> int:
     return max(wide, *(down_split(spec) or (spec.intermediate,)))
 
 
+def _balanced_pieces(units: int, n: int, e: int) -> tuple[int, ...]:
+    """`units` whole f32 elements cut into n pieces differing by at most one element,
+    the remainder elements going to the tail pieces."""
+    base, rem = divmod(units, n)
+    return tuple((base + (1 if i >= n - rem else 0)) * e for i in range(n))
+
+
 def down_split(spec: ModelSpec, chunk: int = CHUNK, stack: int = STACK,
                x_elems: int = 2) -> tuple[int, ...]:
     """The dense down GEMV's K pieces, or () when FF's table fits a main core whole.
 
     The down GEMV reduces over FF, and its activation table is 2.25 FF bytes. At the 27B's
     FF 17408 that is 39 168 B, and the core is over its L1 even at 5 KB weight elements. So
-    the reduction runs in two pieces, each a GEMV of its own with its own table, results to
-    two act regions that the norm helper adds. The pieces cut at an f32 element of h (1024
-    values, what `dense_prep_f32` prepares per call), the first the largest such cut at or
-    below FF / 2. Nothing is repacked: inside a band, pool chunk c covers k-tile c / 2
-    (gemv_q4.h's band law), so the first 2 K0 / 256 chunks of every FF-wide band ARE a
-    K0-wide band and the rest a (FF - K0)-wide one, and each piece is a strided DMA tap over
-    the pool the packer already writes.
+    the reduction runs in pieces, each a GEMV of its own with its own table, results to one
+    act region per piece that the norm helper adds. The pieces cut at an f32 element of h
+    (1024 values, what `dense_prep_f32` prepares per call) and differ by at most one such
+    element; the piece count is the smallest that fits a main core's L1 (two at FF 17408,
+    three at FF 32768, more as FF grows). Nothing is repacked: inside a band, pool chunk c
+    covers k-tile c / 2 (gemv_q4.h's band law), so a piece is a contiguous run of chunks in
+    every FF-wide band, read by a strided DMA tap over the pool the packer already writes.
 
     Shared with the dense recipe (recipes/dense.py): both tails run the same split, so the
     pieces and the budget they are measured against live in one place. `chunk` and `stack`
@@ -625,8 +635,6 @@ def down_split(spec: ModelSpec, chunk: int = CHUNK, stack: int = STACK,
     if core_l1(tab_bytes(max(base, ff)), FFN_MS_FLOATS, ds, 1, chunk, stack, x_elems) <= L1_BUDGET:
         return ()
     e = ELEM // 4
-    k0 = ff // 2 // e * e
-    pieces = (k0, ff - k0)
     if ff % e:
         # Every piece is a whole f32 element (dense_prep_f32 prepares ELEM/4
         # values per call), and any sum of whole elements is a multiple of e --
@@ -635,11 +643,15 @@ def down_split(spec: ModelSpec, chunk: int = CHUNK, stack: int = STACK,
         raise OpRangeError(f"dense: an FF of {ff} is {ff % e} values short of a whole f32 "
                            f"element ({e}); the down GEMV needs partial-element prep, which "
                            f"is not implemented (a different split count cannot help)")
-    if not k0 or any(core_l1(tab_bytes(max(base, k)), FFN_MS_FLOATS, ds, 1, chunk, stack, x_elems) > L1_BUDGET
-                     for k in pieces):
-        raise OpRangeError(f"dense: an FF of {ff} does not fit a main core's L1 in two pieces of "
-                           f"whole f32 elements ({pieces}); a three-way split is not implemented")
-    return pieces
+    units = ff // e
+    for n in range(2, units + 1):
+        pieces = _balanced_pieces(units, n, e)
+        if all(core_l1(tab_bytes(max(base, k)), FFN_MS_FLOATS, ds, 1, chunk, stack, x_elems) <= L1_BUDGET
+               for k in pieces):
+            return pieces
+    raise OpRangeError(f"dense: an FF of {ff} does not fit a main core's L1 even split into "
+                       f"{units} pieces of one f32 element ({e} values) -- {base} is the widest "
+                       f"other table the core prepares, and its table alone leaves no room")
 
 
 # The dense norm helper (Tile(0, 3)): the residual + norm stage holds [x0 x1 w a0 a1] and one
@@ -956,15 +968,17 @@ def _layout_dense(spec: ModelSpec, max_ctx: int = 4096) -> Layout:
         a.add("xm", F.XM_ELEMS * ELEM)
         a.add("h", F.H_ELEMS * ELEM)
         a.add("out2", hid * 4)
-        if F.DOWN_SPLIT:
-            a.add("out2b", hid * 4)
+        out2s = [a.off["out2"]]
+        for i in range(1, len(F.DOWN_SPLIT)):
+            out2s.append(a.add(f"out2_{i}", hid * 4))
         # Preserve all existing offsets and the old BF16 slot. The appended
         # FP32 region matches the independently validated full-lx experiment.
         if linear_post_fp32(spec):
             a.add("og_fp32", vw * 4, ELEM)
         kv.update(A_XN=a.off["xn"], A_QKV=a.off["qkv"], A_Z=a.off["z"], A_VEC=a.off["vec"], A_O=a.off["o"],
                   A_OG=a.off.get("og_fp32", a.off["og"]), A_OUT=a.off["out"], A_RES=a.off["res"], A_XM=a.off["xm"],
-                  A_ROUT=0, A_HP=0, A_H=a.off["h"], A_OUT2=a.off["out2"], A_OUT2B=a.off.get("out2b", 0),
+                  A_ROUT=0, A_HP=0, A_H=a.off["h"], A_OUT2=a.off["out2"], A_OUT2S=tuple(out2s),
+                  A_OUT2B=out2s[1] if len(out2s) > 1 else 0,
                   A_BYTES=roundup(a.n, ELEM))
         s_head = C.DN_PAD * C.DN_DIM * 4
         s_off = (spec.conv_kernel - 1) * nch * (4 if linear_fp32(spec) else 2)
@@ -1002,11 +1016,13 @@ def _layout_dense(spec: ModelSpec, max_ctx: int = 4096) -> Layout:
         a.add("xm", F.XM_ELEMS * ELEM)
         a.add("h", F.H_ELEMS * ELEM)
         a.add("out2", hid * 4)
-        if F.DOWN_SPLIT:
-            a.add("out2b", hid * 4)
+        out2s = [a.off["out2"]]
+        for i in range(1, len(F.DOWN_SPLIT)):
+            out2s.append(a.add(f"out2_{i}", hid * 4))
         kv.update(AA_XN=a.off["xn"], AA_QG=a.off["qg"], AA_KVN=a.off["kvn"], AA_OG=a.off["og"],
                   AA_OUT=a.off["out"], AA_RES=a.off["res"], AA_XM=a.off["xm"], AA_ROUT=0, AA_HP=0,
-                  AA_H=a.off["h"], AA_OUT2=a.off["out2"], AA_OUT2B=a.off.get("out2b", 0),
+                  AA_H=a.off["h"], AA_OUT2=a.off["out2"], AA_OUT2S=tuple(out2s),
+                  AA_OUT2B=out2s[1] if len(out2s) > 1 else 0,
                   AA_BYTES=roundup(a.n, ELEM))
     else:
         kv.update({k: 0 for k in ("CA_LNW", "CA_POSTLN", "CA_META", "CA_RW", "CA_SGW", "CA_BYTES", "AA_XN",

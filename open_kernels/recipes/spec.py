@@ -1544,8 +1544,9 @@ def _phi3_hf(cfg: Mapping[str, Any], real_vocab: int | None) -> ModelSpec:
     over the same theta, chosen by the context, plus one attention scale on cos / sin), silu
     FFN, tied head. The container materialises `lm_head.weight` and splits the fused
     `qkv_proj` / `gate_up_proj` into the plain names, so the dense recipe reads it as it
-    reads Llama. Only the HF derivation exists: a Phi-3 GGUF carries the factor lists as
-    tensors, not metadata."""
+    reads Llama. The GGUF derivation (_phi3_gguf) covers the unscaled case: a Phi-3 GGUF
+    carries any longrope factor lists as tensors, not metadata, so long contexts
+    still derive from the HF config."""
     n = _need(cfg, "num_hidden_layers")
     heads = _need(cfg, "num_attention_heads")
     hd = cfg.get("head_dim") or _need(cfg, "hidden_size") // heads
@@ -1594,6 +1595,80 @@ def _phi3_hf(cfg: Mapping[str, Any], real_vocab: int | None) -> ModelSpec:
                # canonical dict above renames keys and adds the derived factor, so it is
                # not what a container's config.json literally holds at this key
                "rope_scaling_raw": raw_scaling},
+    )
+
+
+def _phi3_gguf(md: Mapping[str, Any]) -> ModelSpec:
+    """Phi-3 / Phi-4-mini from a GGUF header: the same dense shape as _phi3_hf.
+
+    microsoft's Phi-3 GGUFs declare no rope.freq_base and no scaling keys (read
+    from the q4 file's header directly): theta is the family value every HF
+    phi3 config carries (10000), and a longrope factor list is a tensor in this
+    container (`rope_factors_short/long.weight`), not metadata -- so a context
+    past the originals derives its scaling from the HF config (the climb
+    gen-kernel-spec already does when GGUF derivation declines), never from
+    invented lists. Scaling the GGUF *does* describe (attn_factor +
+    original_context_length, as unsloth's Phi-4 GGUF writes them) is built
+    when the lists come with it.
+    """
+    a = md["general.architecture"]
+
+    def k(name: str):
+        return _need(md, f"{a}.{name}", "GGUF metadata")
+
+    heads = k("attention.head_count")
+    hd = md.get(f"{a}.attention.key_length", k("embedding_length") // heads)
+    rot = md.get(f"{a}.rope.dimension_count", hd)
+    vocab = md.get(f"{a}.vocab_size")
+    if vocab is None:
+        toks = md.get("tokenizer.ggml.tokens")
+        if toks is None:
+            raise SpecError(f"GGUF metadata lacks '{a}.vocab_size' and 'tokenizer.ggml.tokens'")
+        vocab = len(toks)
+    scaling = None
+    orig = md.get(f"{a}.rope.scaling.original_context_length")
+    if orig is not None:
+        ctx = int(md.get(f"{a}.context_length") or orig)
+        short = md.get(f"{a}.rope.scaling.short_factor")
+        long = md.get(f"{a}.rope.scaling.long_factor")
+        if short is not None or long is not None:
+            if not short or not long or len(short) != rot // 2 or len(long) != rot // 2:
+                raise SpecError(
+                    f"phi3: longrope wants {rot // 2} short and long factors (one per rotary pair)")
+            scaling = {"rope_type": "longrope",
+                       "short_factor": [float(x) for x in short],
+                       "long_factor": [float(x) for x in long],
+                       "factor": md.get(f"{a}.rope.scaling.factor") or ctx / int(orig),
+                       "original_max_position_embeddings": int(orig)}
+        elif ctx > int(orig):
+            raise SpecError(
+                f"phi3: context_length {ctx} past the {orig} originals needs longrope "
+                f"factor lists, which this GGUF carries as rope_factors_short/long tensors, "
+                f"not metadata -- derive this model from its HF config (the climb)")
+    elif f"{a}.rope.scaling.attn_factor" in md and int(md.get(f"{a}.context_length", 0)) > 4096:
+        raise SpecError(
+            f"phi3: context_length past the 4k originals needs longrope factor lists, which a "
+            f"Phi GGUF carries as rope_factors_short/long tensors, not metadata -- "
+            f"derive this model from its HF config (the climb)")
+    return ModelSpec(
+        family="phi3",
+        hidden=k("embedding_length"),
+        num_layers=k("block_count"),
+        layer_types=tuple([DENSE] * k("block_count")),
+        vocab=vocab,
+        real_vocab=vocab,
+        num_heads=heads,
+        num_kv_heads=k("attention.head_count_kv"),
+        head_dim=hd,
+        rotary_dim=rot,
+        rope_theta=float(md.get(f"{a}.rope.freq_base", 10000.0)),
+        rope_scaling=scaling,
+        qk_norm=False,
+        attn_gate=False,
+        intermediate=k("feed_forward_length"),
+        norm_eps=float(md.get(f"{a}.attention.layer_norm_rms_epsilon", 1e-5)),
+        quant="q4_1",
+        extra={"architecture": a, "source": "gguf"},
     )
 
 
@@ -2511,6 +2586,9 @@ GGUF_FAMILIES = {"qwen35moe": _qwen36moe_gguf, "qwen3next": _qwen36moe_gguf, "qw
                  # The LFM hybrids: one head_count_kv entry per layer (0 = short conv) is
                  # the layer law, and lfm3's sliding_window_pattern adds the third kind.
                  "lfm2": _lfm2_gguf, "lfm2moe": _lfm2moe_gguf, "lfm3": _lfm3_gguf,
+                 # Phi GGUFs: llama.cpp writes arch "phi3" for Phi-3 and Phi-4 alike
+                 # (the phi4 -> phi3 kernel alias, as on the HF side).
+                 "phi3": _phi3_gguf, "phi4": _phi3_gguf,
     "gpt-oss": _gptoss_gguf,
      "nanbeige": _llama3_gguf,  # oflm dev register-alias
 }
@@ -2521,7 +2599,7 @@ _FAMILY_OF = {_qwen36moe_hf: "qwen36moe", _qwen36moe_gguf: "qwen36moe", _qwen35_
               _qwen25vl_hf: "qwen2",
               _llama3_hf: "llama3", _llama3_gguf: "llama3", _gemma3_hf: "gemma3", _gemma3_gguf: "gemma3",
               _hunyuan_hf: "hunyuan", _hunyuan_gguf: "hunyuan",
-              _granite_hf: "granite", _granite_gguf: "granite", _phi3_hf: "phi3",
+              _granite_hf: "granite", _granite_gguf: "granite", _phi3_hf: "phi3", _phi3_gguf: "phi3",
               _lfm2_hf: "lfm2", _lfm2moe_hf: "lfm2moe", _lfm3_hf: "lfm3",
               _lfm2_gguf: "lfm2", _lfm2moe_gguf: "lfm2moe", _lfm3_gguf: "lfm3",
               _gptoss_hf: "gptoss", _gptoss_gguf: "gptoss", _k2_hf: "k2",

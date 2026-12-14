@@ -197,6 +197,7 @@ static_assert(kHD % kV == 0 && kRot % kV == 0 && kRot <= kHD && kKVH % 2 == 0 &&
 static constexpr float kScale = ATTN_SCALE;
 #else
 static constexpr float kScale = kHD == 256 ? 0.0625f : kHD == 128 ? 0.08838834764831845f
+                                : kHD == 96 ? 0.10206207261596577f
                                 : kHD == 64 ? 0.125f : 0.0f;   // 1/sqrt(HD); a new HD adds its constant here
 #endif
 static_assert(kScale > 0.0f, "attn.h: no 1/sqrt(HD) for this head dim");

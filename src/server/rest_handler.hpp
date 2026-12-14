@@ -20,6 +20,7 @@
 #include "model_downloader.hpp"
 #include <nlohmann/json.hpp>
 #include <string>
+#include <map>
 #include <memory>
 #include <functional>
 #include <mutex>
@@ -132,18 +133,50 @@ public:
         StreamResponseCallback send_streaming_response);
 
 private:
+    /// One resident chat engine under a name a request can address. A slot
+    /// carries exactly the state that used to be the handler's one engine:
+    /// the engine itself, the tag it is loaded for, its prompt cache, the
+    /// prefill chunk length resolved for that model, and the model the cache
+    /// was last primed for. "primary" is the positional serve model and the
+    /// slot every request that names no role lands on, so a server with no
+    /// --role behaves exactly as it did with one engine.
+    struct ChatSlot {
+        std::string name;
+        std::string startup_tag;
+        std::unique_ptr<AutoModel> engine;
+        std::string current_tag;
+        mutable std::mutex tag_mutex;
+        PromptCache prompt_cache;
+        int prefill_chunk_len = -1;
+        std::string last_model = "model-faker";
+    };
     using ModelLoad = openai_compat::ModelLoad;
     /// \param model_field_present the request carried a "model" key. Without it an
     ///        omitted field and an explicit "" are the same string -- see
     ///        openai_compat::preflight().
-    ModelLoad ensure_model_loaded(const std::string& model_tag, bool model_field_present = false);
+    ModelLoad ensure_model_loaded(ChatSlot& slot, const std::string& model_tag, bool model_field_present = false);
+    /// The slot a request's model field addresses: a role name ("voice",
+    /// "decision", "primary") selects that slot, a model tag selects the slot
+    /// serving it (its startup or currently loaded tag), anything else --
+    /// including no model field -- the primary slot.
+    ChatSlot& resolve_chat_slot(const std::string& model_field);
+    ChatSlot* slot_by_name(const std::string& name);
+    /// The tag a role-named or model-less request should ensure-load: the
+    /// slot's loaded tag, or its startup tag when nothing is loaded (after an
+    /// image swap the tag is cleared but the startup model is the intent).
+    std::string slot_model_tag(ChatSlot& slot);
+    /// The model tag for a request routed to `slot`: the request's own model
+    /// field when it names a model, the slot's tag when it names the role or
+    /// no model at all.
+    std::string slot_request_model(ChatSlot& slot, const json& request);
+    void set_slot_tag(ChatSlot& slot, const std::string& tag);
+    std::string slot_loaded_tag(const ChatSlot& slot) const;
     void ensure_asr_model_loaded(const std::string& model_tag);
     void ensure_embed_model_loaded(const std::string& model_tag);
-    /// current_model_tag is written by ensure_model_loaded() on the NPU-queued
-    /// routes and read by GET /api/ps, which is not queued. These two are the
-    /// only way either side touches it across threads (#135).
-    void set_current_model_tag(const std::string& tag);
-    std::string loaded_model_tag() const;
+    /// A slot's current_tag is written by ensure_model_loaded() on the
+    /// NPU-queued routes and read by GET /api/ps, which is not queued.
+    /// set_slot_tag()/slot_loaded_tag() are the only way either side touches
+    /// it across threads (#135).
     /// The tag an image request names (or --imagemodel's, when it names none), resolved
     /// and checked BEFORE anything is unloaded. Empty json and *tag set, or the 400.
     json resolve_image_model(const json& request, std::string* tag);
@@ -154,12 +187,12 @@ private:
     /// Take the image engine off the NPU before a chat model loads, unless it is resident.
     void release_image_engine_for_chat();
     void unload_image_engine();
-    void configure_chat_engine_parameters(const json& options, const json& request);
-    json build_nstream_response(std::string response_text,
+    void configure_chat_engine_parameters(ChatSlot& slot, const json& options, const json& request);
+    json build_nstream_response(ChatSlot& slot, std::string response_text,
                                 stop_reason_t stop_reason = EOT_DETECTED);
 
-
-    std::unique_ptr<AutoModel> auto_chat_engine;
+    // The resident chat engines by role name; "primary" always exists.
+    std::map<std::string, ChatSlot> chat_slots;
     // The open diffusion engine and its prompt tokenizer.
     std::unique_ptr<open_diffusion::Engine> image_engine;
     std::unique_ptr<Tokenizer> image_tokenizer;
@@ -173,8 +206,6 @@ private:
     oflm_rt::device npu_device_inst;
     model_list& supported_models;
     ModelDownloader& downloader;
-    std::string current_model_tag;
-    mutable std::mutex current_model_tag_mutex;
     std::string default_model_tag;
     bool modelscope;
     bool asr;
@@ -197,7 +228,6 @@ private:
     int img_pre_resize;
     std::string last_question;
     bool preemption;
-    PromptCache prompt_cache;
     // The command line, kept so the settings can be resolved again for
     // whichever model a request asks for.
     program_args_t args;

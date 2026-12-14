@@ -26,6 +26,33 @@ def dnx_files(R) -> dict[str, str]:
     return DNX
 
 
+def ln_add_src(n: int) -> str:
+    """The norm helper's closing add for an n-piece down split: y = x + (a0 + a1 + ...),
+    the pieces summed left-to-right first, as ln_add3 (n = 2) has always formed it. One
+    symbol per TU; n is the recipe's piece count for this spec (`down_split`)."""
+    args = ", ".join(["const float *__restrict x"] +
+                     [f"const float *__restrict a{i}" for i in range(n)])
+    lines = [f"    v32f s = aie::load_v<kV>(a0 + j);"] + \
+            [f"    s = fadd32(s, aie::load_v<kV>(a{i} + j));" for i in range(1, n)]
+    body = "\n".join(lines)
+    return f'''// The dense FFN close for a {n}-piece down split (recipes/qwen36moe.py down_split):
+// y = x + (a0 + ... + a{n - 1}) over ONE half -- x the residual, the a's the pieces'
+// partial outputs, whose sum is the down projection.
+#include "ln.h"
+
+extern "C" {{
+void ln_add{n + 1}({args}, float *__restrict y) {{
+  aie::set_rounding(aie::rounding_mode::conv_even);
+#pragma clang loop unroll(disable)
+  for (unsigned j = 0; j < kHalf; j += kV) {{
+{body}
+    aie::store_v(y + j, fadd32(aie::load_v<kV>(x + j), s));
+  }}
+}}
+}}
+'''
+
+
 def q8_gy(pc: int) -> str:
     """The q8 projection entry: the q4 `gemv_q4_gy` with the half-tile band law
     (OPEN-QUANT-Q8). One symbol, one TU, generated only when a role is q8."""
@@ -228,6 +255,10 @@ void dense_prep_f32(const bfloat16 *__restrict e, uint8_t *__restrict tab, int32
         # gate; do not change unvalidated single-piece model arithmetic.
         out["dense_prep_f32.cc"] = out["dense_prep_f32.cc"].replace(
             "gemv_q4_prep_f32_blocks(", "gemv_q4_prep_f32_direct_blocks(")
+        # the fused norm-close add at this spec's piece count (xcommon.py reads it from
+        # HERE; the streamed close accumulates with ln_add2 and needs no generated TU)
+        if not R.ln_split:
+            out[f"ln_add{len(F.DOWN_SPLIT) + 1}.cc"] = ln_add_src(len(F.DOWN_SPLIT))
     if F.CONSISTENT_SUM:
         # Scope the arithmetic to the validated direct FP32 prep TU, shared by
         # lx/ax entry and FFN projections. BF16 and other model routes stay intact.
@@ -428,6 +459,8 @@ def generate(R, out: Path = HERE) -> int:
         if not p.is_file() or p.read_text(encoding="utf-8") != src:
             p.write_text(src, encoding="utf-8", newline="\n")
     gone = list(STALE) + [n for n in Q8_FILES + FOLD_FILES if n not in fs]
+    gone += [p.name for p in out.glob("ln_add*.cc")]
+    gone = [n for n in gone if n not in fs]
     if mixed(R):                      # the folded entry replaces the pair on disk too
         gone += [n for n in ("gemv_q4_gy.cc", "gemv_q4_gms.cc") if n not in fs]
     for name in gone:

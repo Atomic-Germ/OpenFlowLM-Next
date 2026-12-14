@@ -66,6 +66,7 @@ class DenseLayout:
     # act: the DDR bounce between stages (T / T2: the sandwich norms' outputs, f32 HID)
     AD_XN: int; AD_Q: int; AD_KVN: int; AD_OG: int; AD_OUT: int; AD_RES: int; AD_XM: int
     AD_H: int; AD_OUT2: int; AD_OUT2B: int; AD_JUNK: int; AD_T: int; AD_T2: int; AD_BYTES: int
+    AD_OUT2S: tuple          # the down pieces' output regions in piece order (AD_OUT2S[0] = AD_OUT2)
     # pool
     POOL_Q: int; POOL_K: int; POOL_V: int; POOL_O: int; POOL_UP: int; POOL_GATE: int; POOL_DOWN: int; POOL_BYTES: int
     # KV / ptab / lm_head
@@ -307,8 +308,8 @@ def _ffn_split(spec: ModelSpec) -> tuple[int, ...]:
     forced = os.environ.get("DENSE_DOWN_SPLIT")
     if forced:
         pieces = tuple(int(x) for x in forced.replace("+", ",").split(",") if x.strip())
-        if len(pieces) != 2 or sum(pieces) != spec.intermediate:
-            raise OpRangeError(f"dense: DENSE_DOWN_SPLIT={forced!r} must be two widths that sum "
+        if not pieces or sum(pieces) != spec.intermediate:
+            raise OpRangeError(f"dense: DENSE_DOWN_SPLIT={forced!r} must be widths that sum "
                                f"to the FF ({spec.intermediate})")
         return pieces
     ch = chunk_bytes(pool_quant(spec))
@@ -455,9 +456,13 @@ def layout(spec: ModelSpec, max_ctx: int = 4096) -> DenseLayout:
     # act
     a: dict[str, int] = {}
     off = 0
+    # one output region per down piece (the first is `out2`, and the lone region carries the
+    # whole down output when the FF fits a core unsplit)
+    npieces = len(G.DOWN_SPLIT) or 1
+    piece_names = ["out2"] + [f"out2_{i}" for i in range(1, npieces)]
     for name, size in (("xn", G.XN_ELEMS * ELEM), ("q", G.QW * 4), ("kvn", 2 * G.KVW * 4), ("og", G.QW * 2),
                        ("out", hid * 4), ("res", hid * 4), ("xm", G.XM_ELEMS * ELEM), ("h", G.H_ELEMS * ELEM),
-                       ("out2", hid * 4), ("out2b", hid * 4 if G.DOWN_SPLIT else 0),
+                       *[(nm, hid * 4) for nm in piece_names],
                        ("junk", eln), ("t", hid * 4), ("t2", hid * 4)):
         a[name] = off
         off += size
@@ -481,7 +486,8 @@ def layout(spec: ModelSpec, max_ctx: int = 4096) -> DenseLayout:
         CD_LNW=c["lnw"], CD_POSTLN=c["postln"], CD_META=c["meta"], CD_PREFFN=c["preffn"], CD_POSTFFN=c["postffn"],
         CD_QB=c["qb"], CD_KB=c["kb"], CD_VB=c["vb"], CD_BYTES=cd_bytes,
         AD_XN=a["xn"], AD_Q=a["q"], AD_KVN=a["kvn"], AD_OG=a["og"], AD_OUT=a["out"], AD_RES=a["res"], AD_XM=a["xm"],
-        AD_H=a["h"], AD_OUT2=a["out2"], AD_OUT2B=a["out2b"], AD_JUNK=a["junk"], AD_T=a["t"], AD_T2=a["t2"],
+        AD_H=a["h"], AD_OUT2=a["out2"], AD_OUT2B=a[piece_names[1]] if len(piece_names) > 1 else a["junk"],
+        AD_OUT2S=tuple(a[nm] for nm in piece_names), AD_JUNK=a["junk"], AD_T=a["t"], AD_T2=a["t2"],
         AD_BYTES=ad_bytes,
         POOL_Q=p["q"], POOL_K=p["k"], POOL_V=p["v"], POOL_O=p["o"], POOL_UP=p["up"], POOL_GATE=p["gate"],
         POOL_DOWN=p["down"], POOL_BYTES=pool_bytes,

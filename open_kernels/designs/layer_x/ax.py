@@ -50,7 +50,7 @@ ATTN = HERE.parent / "attn"
 sys.path.insert(0, str(HERE.parent.parent))
 sys.path.insert(0, str(HERE))
 from ironutil import Pipeline, include_dirs  # noqa: E402
-from layout import (AA_BYTES, AA_H, AA_HP, AA_KVN, AA_OG, AA_OUT, AA_OUT2, AA_OUT2B, AA_QG, AA_RES, AA_ROUT,  # noqa: E402
+from layout import (AA_BYTES, AA_H, AA_HP, AA_KVN, AA_OG, AA_OUT, AA_OUT2, AA_OUT2B, AA_OUT2S, AA_QG, AA_RES, AA_ROUT,  # noqa: E402
                     AA_XM, AA_XN, CA_BYTES, CA_LNW, CA_META, CA_POSTLN, CA_RW, CA_SGW, ELN, KV_BYTES,
                     KV_ROW, POOL_BYTES, POOL_FFN_DOWN, POOL_FFN_GATE, POOL_FFN_UP, POOL_GATE, POOL_K,
                     POOL_O, POOL_Q, POOL_V, PTAB_BYTES, PTAB_ROW, R, SPEC)
@@ -178,15 +178,23 @@ def ax(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, pa
             lni.fill(a_act, tap=bt(AA_BYTES, AA_OUT, HID * 4), wait=True, group=tg_ln2)
             tg_ln2.finish()                                       # res, xm are in DDR
         X.ffn_sequence(pw, px, py, a_pool, a_act, w_prods, x_prod, y_conss,
-                       AA_BYTES, AA_XM, AA_H, AA_OUT2, POOL_FFN_UP, POOL_FFN_GATE, POOL_FFN_DOWN, AA_OUT2B)
+                       AA_BYTES, AA_XM, AA_H, AA_OUT2, POOL_FFN_UP, POOL_FFN_GATE, POOL_FFN_DOWN, AA_OUT2S)
         if X.LN_SPLIT:
-            py.finish()                                           # out2 (and out2b) are in DDR
-            X.ln_split_close(lni, lno, c_xres, a_act, AA_BYTES, AA_RES, AA_OUT2, AA_OUT2B)
+            py.finish()                                           # the piece outputs are in DDR
+            X.ln_split_close(lni, lno, c_xres, a_act, AA_BYTES, AA_RES, AA_OUT2, AA_OUT2S)
             pw.finish()
             px.finish()
             pa_in.finish()
             return
         tg_ln3 = TaskGroup()
+        if X.DOWN_SPLIT:
+            py.finish()                                           # the piece outputs are in DDR
+            X.ln_fused_close(lni, lno, c_xres, a_act, AA_BYTES, AA_RES, AA_OUT2S, tg_ln3)
+            tg_ln3.finish()
+            pw.finish()
+            px.finish()
+            pa_in.finish()
+            return
         lni.fill(a_act, tap=bt(AA_BYTES, AA_RES, HID * 4), wait=True, group=tg_ln3)
         lni.fill(a_consts, tap=bt(CA_BYTES, CA_POSTLN, ELN), wait=True, group=tg_ln3)    # unused w
         lno.drain(c_xres, tap=bt(HID, 0, HID), wait=True, group=tg_ln3)

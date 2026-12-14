@@ -75,7 +75,10 @@ FFN = R.ffn                           # the dense tail's geometry; None on the M
 # the down GEMV's K pieces (`down_split`), and the norm helper's streamed residual (`norm_split`).
 DOWN_SPLIT = FFN.DOWN_SPLIT if FFN is not None else ()
 LN_SPLIT = R.ln_split
-LNI_DEPTH = 3 if LN_SPLIT else 5      # the norm helper's input fifo: [x0 x1 w] at most when split
+LNI_DEPTH = max(3 if LN_SPLIT else 5, (len(DOWN_SPLIT) + 1) if (DOWN_SPLIT and not LN_SPLIT) else 0)
+# the norm helper's input fifo: [x0 x1 w] at most when split (the streamed close
+# accumulates one element at a time), or the residual + one element per down piece at
+# the fused split close
 ELN = R.layout.ELN                    # the norm helper's element: HID*2 bytes
 NE, NX = C.NE, C.NX                   # routed experts, + the shared one
 HID, FF = C.HID, C.FF
@@ -462,11 +465,11 @@ def piece_tap(off: int, band_stride: int, n: int, nbands: int) -> TensorAccessPa
 
 
 def ffn_sequence(pipe_w, pipe_x, pipe_y, a_pool, a_act, w_prods, x_prod, y_conss,
-                 A_BYTES, A_XM, A_H, A_OUT2, POOL_UP, POOL_GATE, POOL_DOWN_FFN, A_OUT2B=0):
+                 A_BYTES, A_XM, A_H, A_OUT2, POOL_UP, POOL_GATE, POOL_DOWN_FFN, A_OUT2S=()):
     """Host side of ffn_body. The h drains are issued before the per-band weight fills so a
     core is never blocked on a full y fifo while the host is still pacing its w stream.
     With the down GEMV split, each piece is its h elements, its strided slice of every band
-    and its own output region (A_OUT2, then A_OUT2B)."""
+    and its own output region (A_OUT2S, in piece order)."""
     bb_h, bb_f, yb = role_band_bytes("ffn", HID), role_band_bytes("ffn", FF), BAND_ROWS * 4
     pipe_x.fill(x_prod, a_act, bt(A_BYTES, A_XM, FFN.XM_ELEMS * ELEM))
     for c in range(N_CORES):
@@ -477,9 +480,9 @@ def ffn_sequence(pipe_w, pipe_x, pipe_y, a_pool, a_act, w_prods, x_prod, y_conss
             pipe_w.fill(w_prods[c], a_pool, bt(POOL_BYTES, POOL_GATE + (c * FFN.UP_PC + j) * bb_h, bb_h))
     pipe_y.finish(*y_conss)                                   # h is in DDR
     if DOWN_SPLIT:
-        assert len(DOWN_SPLIT) == 2 and A_OUT2B, (DOWN_SPLIT, A_OUT2B)
+        assert len(A_OUT2S) == len(DOWN_SPLIT), (DOWN_SPLIT, A_OUT2S)
         k0 = 0
-        for k, dst in zip(DOWN_SPLIT, (A_OUT2, A_OUT2B)):
+        for k, dst in zip(DOWN_SPLIT, A_OUT2S):
             pipe_x.fill(x_prod, a_act, bt(A_BYTES, A_H + k0 * 4, k * 4))
             for c in range(N_CORES):
                 pipe_w.fill(w_prods[c], a_pool, piece_tap(POOL_DOWN_FFN + c * FFN.DOWN_PC * bb_f + role_band_bytes("ffn", k0),
@@ -667,13 +670,11 @@ def ln_kernels(inc, t):
             k["ln_nr32"] = ExternalFunction("ln_nr32", source_file=str(LN / "ln_nr32.cc"),
                                             arg_types=[u] * 4 + [np.int32], include_dirs=inc,
                                             compile_flags=LN_FLAGS)
-        if DOWN_SPLIT:
-            k["ln_add3"] = ExternalFunction("ln_add3", source_file=str(LN / "ln_add3.cc"), arg_types=[u] * 4,
-                                            include_dirs=inc, compile_flags=LN_FLAGS)
+        # the streamed split close accumulates with ln_add2 (ln_split_bodyN): no extra TU
         return k
     if KIND == "dense":
         u, i32 = t["u8_ln"], np.int32
-        return {
+        k = {
             "ln_nr": ExternalFunction("ln_nr", source_file=str(LINL / "ln_nr.cc"), arg_types=[u] * 4,
                                       include_dirs=inc, compile_flags=LN_FLAGS),
             "ln_y": ExternalFunction("ln_y", source_file=str(LN / "ln_y.cc"), arg_types=[u] * 5 + [i32],
@@ -681,6 +682,13 @@ def ln_kernels(inc, t):
             "ln_xn": ExternalFunction("ln_xn", source_file=str(LN / "ln_xn.cc"), arg_types=[u] * 6,
                                       include_dirs=inc, compile_flags=LN_FLAGS),
         }
+        if DOWN_SPLIT:
+            npieces = len(DOWN_SPLIT)
+            k["ln_add"] = ExternalFunction(f"ln_add{npieces + 1}",
+                                           source_file=str(HERE / f"ln_add{npieces + 1}.cc"),
+                                           arg_types=[u] * (npieces + 2),
+                                           include_dirs=inc, compile_flags=LN_FLAGS)
+        return k
     u = t["u8_4k"]
     k = {}
     k["ln_nr"] = ExternalFunction("ln_nr", source_file=str(LINL / "ln_nr.cc"), arg_types=[u] * 4, include_dirs=inc)
@@ -764,16 +772,53 @@ def ln_split_body(ain, aout, f_nr, f_add2):
         ain.release(2)
 
 
-def ln_split_body3(ain, aout, f_nr, f_add2, f_add3, f_nr32=None, entry_fp32=False):
-    """... 3. xres_i = res_i + (out2_i + out2b_i), the two down pieces' outputs
-    (recipes/qwen36moe.py down_split)   [res_i out2_i out2b_i] -> [xres_i]"""
+def ln_body_split(ain, aout, f_nr, f_lny, f_lnx, f_add):
+    """The fused norm helper when the down GEMV ran in K pieces: ln_body's stage 1 and
+    stage 2 (one [x0 x1 w a0 a1] group), then per half [res_i piece0_i piece1_i ...] ->
+    [xres_i] through the generated ln_add{k}."""
+    e = ain.acquire(3)
+    o = aout.acquire(1)
+    f_nr(e[0], e[1], e[2], o)
+    aout.release(1)
+    ain.release(3)
+    e = ain.acquire(5)
+    for i in range(2):
+        o = aout.acquire(1)
+        f_lny(e[0], e[1], e[3], e[4], o, i)
+        aout.release(1)
+    o = aout.acquire(1)
+    f_lnx(e[0], e[1], e[3], e[4], e[2], o)
+    aout.release(1)
+    ain.release(5)
+    nin = len(f_add.arg_types()) - 1          # the residual + one element per piece
+    for _ in range(2):
+        e = ain.acquire(nin)
+        o = aout.acquire(1)
+        f_add(*e, o)
+        aout.release(1)
+        ain.release(nin)
+
+
+def ln_split_bodyN(ain, aout, f_nr, f_add2, npieces, f_nr32=None, entry_fp32=False):
+    """... 3. xres_i = res_i + sum of the down pieces' outputs
+    (recipes/qwen36moe.py down_split)   [res_i piece0_i piece1_i ...] -> [xres_i]
+
+    The close accumulates one element at a time into the output element, so it holds no
+    more elements than the helper's other stages whatever the piece count."""
     _split_stages(ain, aout, f_nr, f_add2, f_nr32, entry_fp32)
     for _ in range(2):
-        e = ain.acquire(3)
+        e = ain.acquire(2)                    # res_i, piece0_i
         o = aout.acquire(1)
-        f_add3(e[0], e[1], e[2], o)
+        f_add2(e[0], e[1], o)
+        ain.release(2)
+        for _ in range(npieces - 1):
+            e = ain.acquire(1)
+            f_add2(o, e, o)
+            ain.release(1)
         aout.release(1)
-        ain.release(3)
+
+
+ln_split_body3 = ln_split_bodyN               # the former name (two pieces, always)
 
 
 def ln_dense_worker(of_lni, of_lno, L, entry_fp32=False):
@@ -781,10 +826,12 @@ def ln_dense_worker(of_lni, of_lno, L, entry_fp32=False):
     if entry_fp32 and not (LN_SPLIT and DOWN_SPLIT and FFN.XM_F32):
         raise ValueError("FP32 attention entry requires split FP32 norm/down")
     if not LN_SPLIT:
+        if DOWN_SPLIT:
+            return ln_body_split, [of_lni.cons(), of_lno.prod(), L["ln_nr"], L["ln_y"], L["ln_xn"], L["ln_add"]]
         return ln_body, [of_lni.cons(), of_lno.prod(), L["ln_nr"], L["ln_y"], L["ln_xn"]]
     if DOWN_SPLIT:
-        return ln_split_body3, ([of_lni.cons(), of_lno.prod(), L["ln_nr"], L["ln_add2"], L["ln_add3"]]
-                               + ([L["ln_nr32"], entry_fp32] if FFN.XM_F32 else []))
+        return ln_split_bodyN, ([of_lni.cons(), of_lno.prod(), L["ln_nr"], L["ln_add2"], len(DOWN_SPLIT)]
+                                + ([L["ln_nr32"], entry_fp32] if FFN.XM_F32 else []))
     return ln_split_body, [of_lni.cons(), of_lno.prod(), L["ln_nr"], L["ln_add2"]]
 
 
@@ -805,16 +852,26 @@ def ln_split_residual_norm(lni, lno, c_xres, a_act, a_consts, A_BYTES, C_BYTES, 
     p.finish()                                       # xm is in DDR
 
 
-def ln_split_close(lni, lno, c_xres, a_act, A_BYTES, A_RES, A_OUT2, A_OUT2B=0):
-    """Host side of stage 3: xres = res + out2 (+ out2b), half by half, straight into xres."""
+def ln_split_close(lni, lno, c_xres, a_act, A_BYTES, A_RES, A_OUT2, A_OUT2S=()):
+    """Host side of stage 3: xres = res + the pieces' outputs, half by half, into xres."""
+    outs = A_OUT2S or (A_OUT2,)
     p = Pipeline(3)
     for i in range(2):
         p.fill(lni, a_act, bt(A_BYTES, A_RES + i * ELN, ELN))
-        p.fill(lni, a_act, bt(A_BYTES, A_OUT2 + i * ELN, ELN))
-        if DOWN_SPLIT:
-            p.fill(lni, a_act, bt(A_BYTES, A_OUT2B + i * ELN, ELN))
+        for dst in outs:
+            p.fill(lni, a_act, bt(A_BYTES, dst + i * ELN, ELN))
     p.drain(lno, c_xres, bt(HID, 0, HID))
     p.finish()
+
+
+def ln_fused_close(lni, lno, c_xres, a_act, A_BYTES, A_RES, outs, tg):
+    """Host side of the fused split close: per half [res_i piece0_i piece1_i ...] into the
+    helper, xres drained whole, all in task group `tg` (the caller's)."""
+    for i in range(2):
+        lni.fill(a_act, tap=bt(A_BYTES, A_RES + i * ELN, ELN), wait=True, group=tg)
+        for dst in outs:
+            lni.fill(a_act, tap=bt(A_BYTES, dst + i * ELN, ELN), wait=True, group=tg)
+    lno.drain(c_xres, tap=bt(HID, 0, HID), wait=True, group=tg)
 
 
 def ln_router_body(ain, aout, xs, acc, f_nr, f_ln, f_rc, f_ra, f_rf):

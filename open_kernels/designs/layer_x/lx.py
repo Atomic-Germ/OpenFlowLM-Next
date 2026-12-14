@@ -48,7 +48,7 @@ sys.path.insert(0, str(HERE.parent.parent))
 sys.path.insert(0, str(HERE))
 from ironutil import Pipeline, include_dirs  # noqa: E402
 from layout import (A_BYTES, A_O, A_OG, A_OUT, A_QKV, A_RES, A_VEC, A_XM, A_XN, A_Z, A_HP,  # noqa: E402
-                    A_H, A_OUT2, A_OUT2B, A_ROUT, C_BYTES, C_LNW, C_NW, C_POSTLN, C_SGW, C_SIDE, C_WOUT,
+                    A_H, A_OUT2, A_OUT2B, A_OUT2S, A_ROUT, C_BYTES, C_LNW, C_NW, C_POSTLN, C_SGW, C_SIDE, C_WOUT,
                     ELN, GLUE_SIDE_BYTES, POOL_BYTES, POOL_FFN_DOWN, POOL_FFN_GATE, POOL_FFN_UP,
                     POOL_QKV, POOL_Z, SIDE_ALPHA, SIDE_BETA, SIDE_CONV, SIDE_SMALL,
                     STATE_BYTES, STATE_S_OFF, S_HEAD_BYTES, R, SPEC)
@@ -219,18 +219,26 @@ def lx(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, *, part: Com
             lno.drain(a_act, tap=bt(A_BYTES, A_XM, ELN), wait=True, group=tg_ln2)
             lni.fill(a_act, tap=bt(A_BYTES, A_OUT, HID * 4), wait=True, group=tg_ln2)
             tg_ln2.finish()                              # res, xm are in DDR
-        # 8. the dense FFN: up | gate -> h, down -> out2 (and out2b when the down GEMV is split)
+        # 8. the dense FFN: up | gate -> h, down -> one output region per piece
         X.ffn_sequence(pw, px, py, a_pool, a_act, w_prods, x_prod, y_conss,
-                       A_BYTES, A_XM, A_H, A_OUT2, POOL_FFN_UP, POOL_FFN_GATE, POOL_FFN_DOWN, A_OUT2B)
+                       A_BYTES, A_XM, A_H, A_OUT2, POOL_FFN_UP, POOL_FFN_GATE, POOL_FFN_DOWN, A_OUT2S)
         if X.LN_SPLIT:
-            # 9. xres = res + out2 (+ out2b), half by half
-            py.finish()                                  # out2 (and out2b) are in DDR
-            X.ln_split_close(lni, lno, c_xres, a_act, A_BYTES, A_RES, A_OUT2, A_OUT2B)
+            # 9. xres = res + the pieces' outputs, half by half
+            py.finish()                                  # the piece outputs are in DDR
+            X.ln_split_close(lni, lno, c_xres, a_act, A_BYTES, A_RES, A_OUT2, A_OUT2S)
             pw.finish()
             px.finish()
             return
-        # 9. xres = res + out2 (the norm output is junk; nothing reads it)
+        # 9. xres = res + out2 (the norm output is junk; nothing reads it), or, when the
+        # down GEMV is split, the fused per-half add over every piece
         tg_ln3 = TaskGroup()
+        if X.DOWN_SPLIT:
+            py.finish()                                  # the piece outputs are in DDR
+            X.ln_fused_close(lni, lno, c_xres, a_act, A_BYTES, A_RES, A_OUT2S, tg_ln3)
+            tg_ln3.finish()
+            pw.finish()
+            px.finish()
+            return
         lni.fill(a_act, tap=bt(A_BYTES, A_RES, HID * 4), wait=True, group=tg_ln3)
         lni.fill(a_consts, tap=bt(C_BYTES, C_POSTLN, ELN), wait=True, group=tg_ln3)   # unused w
         lno.drain(c_xres, tap=bt(HID, 0, HID), wait=True, group=tg_ln3)

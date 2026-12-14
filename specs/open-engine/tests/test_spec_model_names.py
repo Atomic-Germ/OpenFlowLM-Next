@@ -173,6 +173,9 @@ EXPECTED = {
     "qwen3-next-80b-a3b-thinking-mxfp4_moe-gguf": "Qwen3-Next-80B-A3B-Thinking-MXFP4_MOE-GGUF-NPU2",
     "confucius4-r2t2-gguf": "Confucius4-R2T2-GGUF-NPU2",
     "qwen3-8b-base-gguf": "Qwen3-8B-Base-GGUF-NPU2",
+    "jev-style-2b-decision-v3-gguf": "Jev-Style-2B-Decision-v3-GGUF-NPU2",
+    "m7-7b-gguf": "M7-7b-GGUF-NPU2",
+    "devstral-small-2507_gguf": "Devstral-Small-2507_gguf-NPU2",
 }
 
 

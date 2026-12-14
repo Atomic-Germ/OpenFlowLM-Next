@@ -339,6 +339,34 @@ RMSNorm → `mm.a.input_projection`. The app payload's merged patches are interl
 `gemma4uv_forward` permutes. The mmproj names its types nested
 (`clip.vision.projector_type`), which the installer and `VitConfig::from_gguf` read.
 
+### Wide FF: the down split is N-way, and the norm close must stream the pieces
+
+`qwen36moe.down_split` cuts the down reduction into the smallest number of pieces
+(balanced at whole 1024-value f32 elements, remainder to the tail) whose activation
+tables each fit a main core's L1 — two at FF 17408 (8192 + 9216), three at FF 32768
+(Devstral-Small: 10240 + 11264 + 11264), more beyond. A piece count is never a
+property of the family, only of the geometry and the build's chunk/stack/x-fifo
+parameters. Layouts carry one output region per piece (`AD_OUT2S` / `A_OUT2S` /
+`AA_OUT2S`, in piece order); every consumer iterates the tuple.
+
+The norm close follows the piece count, in two forms:
+
+- **Streamed** (`ln_split_bodyN`, `open_kernels/ln_split.py` and layer_x's copy):
+  accumulate with `ln_add2` one element at a time into the output element. Acquiring
+  residual + pieces at once overflows the norm core from three pieces at HID 5120:
+  IRON allocates depth+1 consumer buffers, so the core holds
+  stack + lno + (depth+1)·ELN against 64 KB, and a 4-element acquire needs depth 4
+  (5 buffers × 10 KB + stack + output = 67 584 B > 65 536 B). The streamed close
+  acquires at most 2 elements, so its fifo depth stays 3 at any piece count.
+- **Fused**: the generated `ln_add{k}.cc` (k = pieces + 1 inputs) and, for sandwich
+  norms, `ln_nr32x{n}.cc` (norm of the pieces' sum), both emitted by the designs'
+  `gen_kernels.py` at the spec's piece count. Fused fifo depth is
+  max(5, pieces+1, sandwich ? 2·pieces+1 : 0).
+
+Summation order differs by form (streamed: ((res+p0)+p1)+…; fused:
+res+(p0+p1+…)) — both within the layer gates' tolerance, and `model/ffn_partials.py`
+checks every piece separately so errors cannot cancel in the sum.
+
 ### Qwen3.5-VL
 
 The text arch is `qwen35`; the vision tower is Qwen3-VL's
