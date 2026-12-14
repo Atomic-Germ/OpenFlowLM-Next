@@ -621,6 +621,8 @@ Core::Core(const CoreConfig& cfg, xrt::device* dev) : cfg_(cfg) {
     }
     if (const char* env = std::getenv("OFLM_OPEN_FOLD_DEDUP_INPUT_SPLIT"))
         fold_dedup_input_split_ = std::string(env) == "1";
+    if (const char* env = std::getenv("OFLM_OPEN_HOST_PREFILL_AVX2_SCORES"))
+        host_prefill_avx2_scores_ = std::string(env) == "1";
     // OFLM_OPEN_FOLD_PROFILE: exclusive host-fold accounting. Opt-in, measurement only;
     // unset leaves the sink null. Arithmetic and dispatch scheduling are unchanged.
     if (const char* env = std::getenv("OFLM_OPEN_FOLD_PROFILE")) {
@@ -4740,6 +4742,7 @@ void Core::block_layer_full(int l, float* xres, size_t T, size_t t_real, size_t 
     g.T = T; g.t_real = t_real; g.nh = gb.nh; g.kvh = gb.kvh; g.hd = gb.hd; g.rot = gb.rot;
     g.pos0 = pos0; g.eps = gb.eps; g.rope_il = w_->rope_interleaved;
     g.kv_pair = w_->attn_kv_pair;
+    g.avx2_scores = host_prefill_avx2_scores_;
     float* og = BlockScratch::fit(bs_.og, T * qw);
     auto t0 = std::chrono::steady_clock::now();
     if (attn_block_on_ && gb.attn_block.present() && !g.kv_pair) {

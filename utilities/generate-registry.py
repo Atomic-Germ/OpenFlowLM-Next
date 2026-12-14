@@ -33,6 +33,8 @@ NON_SETTING_ENV_VARS = {
     # Default-off CPU host-fold experiment, shared Core (native CLI and engine).
     # Only exact "1" reuses the validated input split for the low-weight products.
     "OFLM_OPEN_FOLD_DEDUP_INPUT_SPLIT",
+    # Default-off paired-KV host prefill score experiment; only exact "1" opts in.
+    "OFLM_OPEN_HOST_PREFILL_AVX2_SCORES",
     # install layout / paths
     "OFLM_CONFIG_PATH", "OFLM_SETTINGS_PATH", "OFLM_MODELINFO_PATH",
     "OFLM_MODEL_PATH", "OFLM_MODEL_DIR", "OFLM_EXECUTABLE", "OFLM_PYTHON",

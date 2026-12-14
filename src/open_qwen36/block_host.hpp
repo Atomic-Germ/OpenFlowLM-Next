@@ -109,6 +109,7 @@ struct AttnGeom {
     bool rope_il = false;   ///< interleaved rope pairs (2i, 2i + 1) -- llama.cpp's NORM layout;
                             ///< false = half-split (i, i + rot/2), everything before this shipped
     bool kv_pair = false;   ///< cache planes [K hi, K lo, V hi, V lo]
+    bool avx2_scores = false; ///< opt-in ordered score tiles for paired KV, head dimension 256
 };
 
 /// The full-attention layer's middle over a block. q / gate [T, nh*hd], k / v [T, kvh*hd]

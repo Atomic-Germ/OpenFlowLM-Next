@@ -571,6 +571,35 @@ int argmax_bf16_row(const float* p, size_t n) {
     return best;
 }
 
+namespace {
+constexpr size_t score_lanes = 8;
+constexpr size_t score_dim = 256;
+
+bool ordered_score_available() {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(_MSC_VER)
+    return __builtin_cpu_supports("avx2");
+#else
+    return false;
+#endif
+}
+
+// K is [tile][dimension][lane]. A lane always adds dimensions in scalar order.
+void ordered_scores(const float* k, const float* q, size_t count, float scale, float* scores) {
+    const size_t full = count / score_lanes;
+    for (size_t t = 0; t < full; ++t, k += score_dim * score_lanes) {
+        __m256 sum = _mm256_setzero_ps();
+        for (size_t j = 0; j < score_dim; ++j)
+            sum = _mm256_add_ps(sum, _mm256_mul_ps(_mm256_loadu_ps(k + j * score_lanes), _mm256_broadcast_ss(q + j)));
+        _mm256_storeu_ps(scores + t * score_lanes, _mm256_mul_ps(sum, _mm256_set1_ps(scale)));
+    }
+    for (size_t r = full * score_lanes; r < count; ++r) {
+        float sum = 0;
+        for (size_t j = 0; j < score_dim; ++j) sum += k[j * score_lanes + r % score_lanes] * q[j];
+        scores[r] = sum * scale;
+    }
+}
+}  // namespace
+
 void attention_block(const AttnGeom& g, const float* q, const float* k, const float* v, const float* gate,
                      const float* qn, const float* kn, const double* inv_freq, uint16_t* kv, size_t kv_row_elems,
                      float* og) {
@@ -584,13 +613,21 @@ void attention_block(const AttnGeom& g, const float* q, const float* k, const fl
 
     // ---- phase 1: the cache window as floats (old rows from the cache, the block's rows
     // normed, roped, written to the cache in bf16), the block's queries normed and roped
-    std::vector<float> K(rows * kvw), V(rows * kvw), Q(R * qw);
+    const bool packed = g.avx2_scores && g.kv_pair && g.hd == score_dim && rows >= score_lanes && ordered_score_available();
+    const size_t k_rows = packed ? (rows + score_lanes - 1) / score_lanes * score_lanes : rows;
+    std::vector<float> K(k_rows * kvw), V(rows * kvw), Q(R * qw);
+    auto key = [&](size_t row, size_t j) -> float& {
+        if (!packed) return K[row * kvw + j];
+        const size_t head = j / score_dim, dim = j % score_dim;
+        return K[(head * k_rows + row - row % score_lanes) * score_dim + dim * score_lanes + row % score_lanes];
+    };
     for (size_t r = 0; r < g.pos0; ++r)
         for (size_t j = 0; j < kvw; ++j) {
-            K[r * kvw + j] = bf16_to_f32(kv[r * kv_row_elems + j]);
+            float& kr = key(r, j);
+            kr = bf16_to_f32(kv[r * kv_row_elems + j]);
             V[r * kvw + j] = bf16_to_f32(kv[r * kv_row_elems + v_off + j]);
             if (g.kv_pair) {
-                K[r * kvw + j] += bf16_to_f32(kv[r * kv_row_elems + kvw + j]);
+                kr += bf16_to_f32(kv[r * kv_row_elems + kvw + j]);
                 V[r * kvw + j] += bf16_to_f32(kv[r * kv_row_elems + v_off + kvw + j]);
             }
         }
@@ -610,14 +647,15 @@ void attention_block(const AttnGeom& g, const float* q, const float* k, const fl
             const uint16_t kb = f32_to_bf16(kh[j]), vb = f32_to_bf16(v[t * kvw + j]);
             kv[p * kv_row_elems + j] = kb;
             kv[p * kv_row_elems + v_off + j] = vb;
-            K[p * kvw + j] = bf16_to_f32(kb);
+            float& kr = key(p, j);
+            kr = bf16_to_f32(kb);
             V[p * kvw + j] = bf16_to_f32(vb);
             if (g.kv_pair) {
-                const uint16_t kl = f32_to_bf16(kh[j] - K[p * kvw + j]);
+                const uint16_t kl = f32_to_bf16(kh[j] - kr);
                 const uint16_t vl = f32_to_bf16(v[t * kvw + j] - V[p * kvw + j]);
                 kv[p * kv_row_elems + kvw + j] = kl;
                 kv[p * kv_row_elems + v_off + kvw + j] = vl;
-                K[p * kvw + j] += bf16_to_f32(kl);
+                kr += bf16_to_f32(kl);
                 V[p * kvw + j] += bf16_to_f32(vl);
             }
         }
@@ -632,12 +670,17 @@ void attention_block(const AttnGeom& g, const float* q, const float* k, const fl
         const size_t kh_off = (h / grp) * g.hd;
         std::vector<float> s(p + 1);
         float mx = -1e30f;
-        for (size_t r = 0; r <= p; ++r) {
-            const float* kr = K.data() + r * kvw + kh_off;
-            float acc = 0;
-            for (size_t j = 0; j < g.hd; ++j) acc += kr[j] * qv[j];
-            s[r] = acc * scale;
-            mx = std::max(mx, s[r]);
+        if (packed) {
+            ordered_scores(K.data() + k_rows * kh_off, qv, p + 1, scale, s.data());
+            for (size_t r = 0; r <= p; ++r) mx = std::max(mx, s[r]);
+        } else {
+            for (size_t r = 0; r <= p; ++r) {
+                const float* kr = K.data() + r * kvw + kh_off;
+                float acc = 0;
+                for (size_t j = 0; j < g.hd; ++j) acc += kr[j] * qv[j];
+                s[r] = acc * scale;
+                mx = std::max(mx, s[r]);
+            }
         }
         double denom = 0;
         for (size_t r = 0; r <= p; ++r) {
