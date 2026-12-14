@@ -7,6 +7,7 @@
  *  \version 0.9.24
  */
 #include "server/openai_compat.hpp"
+#include "server/metrics.hpp"
 #include "server.hpp"
 #include "rest_handler.hpp"
 #include <sstream>
@@ -201,9 +202,13 @@ bool requires_npu_access(const std::string& method, const std::string& path) {
     return false;
 }
 
-// Health probes should not produce request or connection lifecycle logs.
+// Health probes and metrics scrapes should not produce request or connection lifecycle logs.
 static bool is_healthcheck(const http::request<http::string_body>& req) {
-    return req.method() == http::verb::get && req.target() == "/api/version";
+    if (req.method() != http::verb::get) return false;
+    std::string_view target(req.target().data(), req.target().size());
+    auto qpos = target.find('?');
+    std::string_view path = (qpos == std::string_view::npos) ? target : target.substr(0, qpos);
+    return path == "/api/version" || path == "/metrics" || path == "/api/metrics";
 }
 
 ///@brief HttpSession class implementation
@@ -273,6 +278,11 @@ void HttpSession::read_request(bool cors) {
                 json err = {{"error", "Request payload too large"}, {"max_bytes", self->server_.get_max_body_size_bytes()}};
                 self->res_.body() = err.dump();
                 self->res_.prepare_payload();
+                // The request never reaches WebServer::handle_request, so it is
+                // recorded here. The target is not parsed yet on this path and
+                // can be any arbitrary string, so it gets the one bounded label.
+                oflm::metrics::Collector::instance().record_http_request(
+                    oflm::metrics::rejected_route_label(), 413);
                 self->write_response();
                 return;
             }
@@ -713,10 +723,16 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         header_print("LOG", "Error parsing request body: " + std::string(e.what()));
     }
 
-    // Route lookup
-    std::string key = std::string(req.method_string()) + " " + std::string(req.target());
+    // Route lookup (strip optional query string so /metrics?format=prometheus matches GET /metrics)
+    std::string target_str = std::string(req.target());
+    auto qpos = target_str.find('?');
+    std::string route_path = (qpos == std::string::npos) ? target_str : target_str.substr(0, qpos);
+    std::string key = std::string(req.method_string()) + " " + route_path;
     auto it = routes.find(key);
     if (it == routes.end()) {
+        // Bucket unmatched paths under one label: probes for random URLs must
+        // not grow a new series per URL.
+        oflm::metrics::Collector::instance().record_http_request("unmatched", 404);
         // No route: respond 404 synchronously.
         res.result(http::status::not_found);
         res.body() = safe_dump(json{ {"error", "Not Found"} });
@@ -726,7 +742,7 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
     }
 
     // Decide if this handler needs exclusive NPU access.
-    bool needs_npu = requires_npu_access(std::string(req.method_string()), std::string(req.target()));
+    bool needs_npu = requires_npu_access(std::string(req.method_string()), route_path);
 
     // Store stable pointers for deferred execution to avoid reference lifetime issues.
     auto* req_ptr = &req;
@@ -737,13 +753,26 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         auto& req_ref = *req_ptr;
         auto& res_ref = *res_ptr;
 
+        // Per-request accounting state, shared by the handler and the stream
+        // callbacks. The handler reports the logical outcome through its
+        // outcome pointer; the callbacks record the request exactly once with
+        // it. Both live in shared state: a queued request's stream runs on
+        // another thread after this scope ends.
+        auto req_recorded = std::make_shared<bool>(false);
+        auto req_outcome = std::make_shared<StreamOutcome>(StreamOutcome::Success);
+        auto stream_started = std::make_shared<bool>(false);
+
+        // Metrics scrapes are not counted as requests: a scraper polling
+        // /metrics every few seconds would drown out real traffic.
+        const bool is_metrics_scrape = key == "GET /metrics" || key == "GET /api/metrics";
+
         // Parse JSON request body
         json request_json;
         try {
             if (!req_ref.body().empty()) {
                 if(is_json)
                     request_json = json::parse(req_ref.body());
-                //else 
+                //else
                     //do some parse to the MultiPart request?
                     //std::map<std::string, MultipartPart> parts = parse_multipart(req_ref);
             }
@@ -756,6 +785,10 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
                 {"code", "invalid_value"}}} });
             res_ref.set(http::field::content_type, "application/json");
             res_ref.prepare_payload();
+
+            if (!is_metrics_scrape && !*req_recorded) {
+                oflm::metrics::Collector::instance().record_request_once(*req_recorded, key, 400);
+            }
 
             // Only write from callback when deferred
             if (is_deferred && session) session->write_response_from_callback();
@@ -779,6 +812,10 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
                 {"code", "invalid_value"}}} });
             res_ref.set(http::field::content_type, "application/json");
             res_ref.prepare_payload();
+
+            if (!is_metrics_scrape && !*req_recorded) {
+                oflm::metrics::Collector::instance().record_request_once(*req_recorded, key, 400);
+            }
 
             if (is_deferred && session) session->write_response_from_callback();
 
@@ -805,8 +842,8 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
 
         register_active_request(request_id, cancellation_token);
 
-        // catch is_deferred 
-        auto send_response = [res_ptr, session, this, request_id, needs_npu, is_deferred, cancellation_token](const json& response_data) {
+        // catch is_deferred
+        auto send_response = [res_ptr, session, this, request_id, needs_npu, is_deferred, cancellation_token, key, is_metrics_scrape, req_recorded](const json& response_data) {
             auto& response_ref = *res_ptr;
             http::status status = http::status::ok;
 
@@ -830,6 +867,10 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             // guaranteed valid UTF-8.
             response_ref.body() = safe_dump(response_data);
             response_ref.set(http::field::content_type, "application/json");
+
+            if (!is_metrics_scrape && !*req_recorded) {
+                oflm::metrics::Collector::instance().record_request_once(*req_recorded, key, static_cast<int>(status));
+            }
             response_ref.prepare_payload();
             cancellation_token->complete();
             unregister_active_request(request_id);
@@ -843,9 +884,49 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             }
         };
 
-        auto send_streaming_response = [session, this, request_id, needs_npu, cancellation_token](const json& data, bool is_final) {
+        // Raw (non-JSON) response path: for handlers whose body is not JSON,
+        // such as Prometheus text exposition.
+        auto send_raw_response = [res_ptr, session, this, request_id, needs_npu, is_deferred, cancellation_token, key, is_metrics_scrape, req_recorded](const std::string& body, const std::string& content_type, http::status status) {
+            auto& response_ref = *res_ptr;
+            response_ref.result(status);
+            response_ref.body() = body;
+            response_ref.set(http::field::content_type, content_type);
+
+            if (!is_metrics_scrape && !*req_recorded) {
+                oflm::metrics::Collector::instance().record_request_once(*req_recorded, key, static_cast<int>(status));
+            }
+            response_ref.prepare_payload();
+            cancellation_token->complete();
+            unregister_active_request(request_id);
+
+            if (needs_npu) {
+                this->process_next_npu_request();
+            }
+
+            if (is_deferred && session) {
+                session->write_response_from_callback();
+            }
+        };
+
+        // A stream can fail after its HTTP 200 has already been sent.
+        // Account for the logical outcome once, independently of that status.
+        auto record_stream = [req_recorded, req_outcome, key, is_metrics_scrape]() {
+            if (!is_metrics_scrape) {
+                oflm::metrics::Collector::instance().record_stream_outcome(
+                    *req_recorded, key, *req_outcome == StreamOutcome::Failed);
+            } else {
+                *req_recorded = true;
+            }
+        };
+
+        auto send_streaming_response = [session, this, request_id, needs_npu, cancellation_token, req_outcome, stream_started, record_stream](const json& data, bool is_final) {
+            *stream_started = true;
+            if (oflm::metrics::stream_frame_reports_error(data)) {
+                *req_outcome = StreamOutcome::Failed;
+            }
             if (is_final) {
                 cancellation_token->complete();
+                record_stream();
             }
 
             if (session) {
@@ -861,7 +942,8 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         };
 
         try {
-            it->second(req_ref, send_response, send_streaming_response, session, cancellation_token);
+            it->second(req_ref, send_response, send_streaming_response, send_raw_response, session, cancellation_token,
+                       req_outcome.get());
         }
         catch (const std::exception& e) {
             cancellation_token->complete();
@@ -872,10 +954,16 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             // client's fault (400); anything else is ours (500).
             header_print("ERROR", "Handler exception: " + std::string(e.what()));
             const json body = openai_compat::exception_body(e);
-            res_ref.result(static_cast<http::status>(openai_compat::status_for(body)));
+            const int status = openai_compat::status_for(body);
+            res_ref.result(static_cast<http::status>(status));
             res_ref.body() = safe_dump(body);
             res_ref.set(http::field::content_type, "application/json");
             res_ref.prepare_payload();
+
+            if (!is_metrics_scrape) {
+                oflm::metrics::Collector::instance().record_request_once(
+                    *req_recorded, key, *stream_started ? 200 : status, *stream_started);
+            }
 
             if (needs_npu) {
                 this->process_next_npu_request();
@@ -893,6 +981,11 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
             res_ref.body() = safe_dump(json{ {"error", "Unknown handler exception"} });
             res_ref.set(http::field::content_type, "application/json");
             res_ref.prepare_payload();
+
+            if (!is_metrics_scrape) {
+                oflm::metrics::Collector::instance().record_request_once(
+                    *req_recorded, key, *stream_started ? 200 : 500, *stream_started);
+            }
 
             if (needs_npu) {
                 this->process_next_npu_request();
@@ -930,6 +1023,7 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
         });
         res.set(http::field::content_type, "application/json");
         res.prepare_payload();
+        oflm::metrics::Collector::instance().record_http_request(key, 503);
         header_print("🚫 ", "NPU busy and queue full, request denied: " + key);
         return false;
     }
@@ -953,14 +1047,15 @@ bool WebServer::handle_request(http::request<http::string_body>& req,
 std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader& downloader, program_args_t& args) {
     auto server = std::make_unique<WebServer>(args.host, args.port, args.cors);
     auto rest_handler = std::make_shared<RestHandler>(models, downloader, args);
-    
     // Register Ollama-compatible routes
     server->register_handler("POST", "/api/show",
         [rest_handler](const http::request<http::string_body>& req,
             std::function<void(const json&)> send_response,
             std::function<void(const json&, bool)> send_streaming_response,
+            std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
             std::shared_ptr<HttpSession> session,
-            std::shared_ptr<CancellationToken> cancellation_token) {
+            std::shared_ptr<CancellationToken> cancellation_token,
+            StreamOutcome* outcome) {
                 json request_json;
                 if (!req.body().empty()) {
                     request_json = json::parse(req.body());
@@ -968,38 +1063,46 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                 rest_handler->handle_show(request_json, send_response, send_streaming_response);
         });
 
-    server->register_handler("POST", "/api/generate", 
-        [rest_handler](const http::request<http::string_body>& req, 
+    server->register_handler("POST", "/api/generate",
+        [rest_handler](const http::request<http::string_body>& req,
                       std::function<void(const json&)> send_response,
                       std::function<void(const json&, bool)> send_streaming_response,
+                      std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
                       std::shared_ptr<HttpSession> session,
-                      std::shared_ptr<CancellationToken> cancellation_token) {
-            json request_json;
-            if (!req.body().empty()) {
-                request_json = json::parse(req.body());
-            }
-            rest_handler->handle_generate(request_json, send_response, send_streaming_response, cancellation_token);
-        });
+                      std::shared_ptr<CancellationToken> cancellation_token,
+                      StreamOutcome* outcome) {
+                      json request_json;
+                      if (!req.body().empty()) {
+                          request_json = json::parse(req.body());
+                      }
+                      rest_handler->handle_generate(request_json, send_response, send_streaming_response, cancellation_token,
+                                                    outcome);
+                  });
     
     server->register_handler("POST", "/api/chat",
         [rest_handler](const http::request<http::string_body>& req,
                       std::function<void(const json&)> send_response,
                       std::function<void(const json&, bool)> send_streaming_response,
+                      std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
                       std::shared_ptr<HttpSession> session,
-                      std::shared_ptr<CancellationToken> cancellation_token) {
-            json request_json;
-            if (!req.body().empty()) {
-                request_json = json::parse(req.body());
-            }
-            rest_handler->handle_chat(request_json, send_response, send_streaming_response, cancellation_token);
-        });
+                      std::shared_ptr<CancellationToken> cancellation_token,
+                      StreamOutcome* outcome) {
+                      json request_json;
+                      if (!req.body().empty()) {
+                          request_json = json::parse(req.body());
+                      }
+                      rest_handler->handle_chat(request_json, send_response, send_streaming_response, cancellation_token,
+                                                outcome);
+                  });
 
     server->register_handler("GET", "/api/ps",
         [rest_handler](const http::request<http::string_body>& req,
                       std::function<void(const json&)> send_response,
                       std::function<void(const json&, bool)> send_streaming_response,
+                      std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
                       std::shared_ptr<HttpSession> session,
-                      std::shared_ptr<CancellationToken> cancellation_token) {
+                      std::shared_ptr<CancellationToken> cancellation_token,
+            StreamOutcome* outcome) {
             json request_json;
             rest_handler->handle_ps(request_json, send_response, send_streaming_response);
         });
@@ -1008,8 +1111,10 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [rest_handler](const http::request<http::string_body>& req,
                       std::function<void(const json&)> send_response,
                       std::function<void(const json&, bool)> send_streaming_response,
+                      std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
                       std::shared_ptr<HttpSession> session,
-                      std::shared_ptr<CancellationToken> cancellation_token) {
+                      std::shared_ptr<CancellationToken> cancellation_token,
+            StreamOutcome* outcome) {
             json request_json;
             if (!req.body().empty()) {
                 request_json = json::parse(req.body());
@@ -1021,8 +1126,10 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [rest_handler](const http::request<http::string_body>& req,
                       std::function<void(const json&)> send_response,
                       std::function<void(const json&, bool)> send_streaming_response,
+                      std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
                       std::shared_ptr<HttpSession> session,
-                      std::shared_ptr<CancellationToken> cancellation_token) {
+                      std::shared_ptr<CancellationToken> cancellation_token,
+            StreamOutcome* outcome) {
             json request_json;
             rest_handler->handle_models(request_json, send_response, send_streaming_response);
         });
@@ -1031,8 +1138,10 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [rest_handler](const http::request<http::string_body>& req,
                       std::function<void(const json&)> send_response,
                       std::function<void(const json&, bool)> send_streaming_response,
+                      std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
                       std::shared_ptr<HttpSession> session,
-                      std::shared_ptr<CancellationToken> cancellation_token) {
+                      std::shared_ptr<CancellationToken> cancellation_token,
+            StreamOutcome* outcome) {
             json request_json;
             rest_handler->handle_version(request_json, send_response, send_streaming_response);
         });
@@ -1042,8 +1151,10 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [](const http::request<http::string_body>& req,
            std::function<void(const json&)> send_response,
            std::function<void(const json&, bool)> send_streaming_response,
+           std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
            std::shared_ptr<HttpSession> session,
-           std::shared_ptr<CancellationToken> cancellation_token) {
+           std::shared_ptr<CancellationToken> cancellation_token,
+           StreamOutcome* outcome) {
             json response = {
                 {"npu_available", NPUAccessManager::is_npu_available()},
                 {"active_requests", NPUAccessManager::get_active_npu_requests()},
@@ -1051,14 +1162,58 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             };
             send_response(response);
         });
+
+    // Prometheus text exposition (/metrics) and plain JSON summary (/api/metrics).
+    // OTLP is a push protocol; nothing scrapes OTLP/JSON with a GET, so there is
+    // no OTLP endpoint here. Scrapers that want OTLP should use /metrics with an
+    // OpenTelemetry Collector `prometheus` receiver.
+    WebServer* srv = server.get();
+    auto handle_metrics = [srv, rest_handler](const http::request<http::string_body>& req,
+           std::function<void(const json&)> send_response,
+           std::function<void(const json&, bool)> send_streaming_response,
+           std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
+           std::shared_ptr<HttpSession> session,
+           std::shared_ptr<CancellationToken> cancellation_token,
+           StreamOutcome* outcome) {
+        // Subtract 1 from active_requests so the /metrics scrape itself is not counted as work.
+        size_t active_reqs = srv->get_active_requests();
+        if (active_reqs > 0) active_reqs -= 1;
+
+        oflm::metrics::LiveState live;
+        live.active_connections = srv->get_active_connections();
+        live.active_requests = active_reqs;
+        live.npu_available = NPUAccessManager::is_npu_available();
+        live.npu_active_requests = NPUAccessManager::get_active_npu_requests();
+        live.npu_queued_requests = srv->get_npu_queued_requests();
+        // A selected tag survives an image swap, but is resident only while its
+        // chat engine exists. Never publish the no-model sentinel either.
+        const std::string loaded_tag = rest_handler->resident_chat_model_tag();
+        live.loaded_model = oflm::metrics::is_model_sentinel(loaded_tag) ? std::string{} : loaded_tag;
+
+        auto snap = oflm::metrics::Collector::instance().snapshot(live);
+        std::string_view target(req.target().data(), req.target().size());
+        std::string accept = std::string(req[http::field::accept]);
+
+        if (oflm::metrics::wants_json(target, accept)) {
+            send_response(oflm::metrics::render_json_summary(snap));
+        } else {
+            send_raw_response(oflm::metrics::render_prometheus(snap),
+                              "text/plain; version=0.0.4; charset=utf-8",
+                              http::status::ok);
+        }
+    };
+    server->register_handler("GET", "/metrics", handle_metrics);
+    server->register_handler("GET", "/api/metrics", handle_metrics);
     
     // Add other endpoints...
     server->register_handler("POST", "/api/pull",
         [rest_handler](const http::request<http::string_body>& req,
                       std::function<void(const json&)> send_response,
                       std::function<void(const json&, bool)> send_streaming_response,
+                      std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
                       std::shared_ptr<HttpSession> session,
-                      std::shared_ptr<CancellationToken> cancellation_token) {
+                      std::shared_ptr<CancellationToken> cancellation_token,
+            StreamOutcome* outcome) {
             json request_json;
             if (!req.body().empty()) {
                 request_json = json::parse(req.body());
@@ -1071,8 +1226,10 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [rest_handler](const http::request<http::string_body>& req,
             std::function<void(const json&)> send_response,
             std::function<void(const json&, bool)> send_streaming_response,
+            std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
             std::shared_ptr<HttpSession> session,
-            std::shared_ptr<CancellationToken> cancellation_token) {
+            std::shared_ptr<CancellationToken> cancellation_token,
+            StreamOutcome* outcome) {
                 json request_json;
                 rest_handler->handle_version(request_json, send_response, send_streaming_response);
         });
@@ -1081,8 +1238,10 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [rest_handler](const http::request<http::string_body>& req,
             std::function<void(const json&)> send_response,
             std::function<void(const json&, bool)> send_streaming_response,
+            std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
             std::shared_ptr<HttpSession> session,
-            std::shared_ptr<CancellationToken> cancellation_token) {
+            std::shared_ptr<CancellationToken> cancellation_token,
+            StreamOutcome* outcome) {
                 json request_json;
                 rest_handler->handle_models_openai(request_json, send_response, send_streaming_response);
         });
@@ -1091,8 +1250,10 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [rest_handler](const http::request<http::string_body>& req,
             std::function<void(const json&)> send_response,
             std::function<void(const json&, bool)> send_streaming_response,
+            std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
             std::shared_ptr<HttpSession> session,
-            std::shared_ptr<CancellationToken> cancellation_token) {
+            std::shared_ptr<CancellationToken> cancellation_token,
+            StreamOutcome* outcome) {
                 json request_json;
                 if (!req.body().empty()) {
                     request_json = json::parse(req.body());
@@ -1104,21 +1265,26 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [rest_handler](const http::request<http::string_body>& req,
                       std::function<void(const json&)> send_response,
                       std::function<void(const json&, bool)> send_streaming_response,
+                      std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
                       std::shared_ptr<HttpSession> session,
-                      std::shared_ptr<CancellationToken> cancellation_token) {
+                      std::shared_ptr<CancellationToken> cancellation_token,
+                      StreamOutcome* outcome) {
             json request_json;
             if (!req.body().empty()) {
                 request_json = json::parse(req.body());
             }
-            rest_handler->handle_openai_chat_completion(request_json, send_response, send_streaming_response, cancellation_token);
+            rest_handler->handle_openai_chat_completion(request_json, send_response, send_streaming_response, cancellation_token,
+                                                        outcome);
         });
     
     server->register_handler("POST", "/v1/audio/transcriptions",
         [rest_handler](const http::request<http::string_body>& req,
             std::function<void(const json&)> send_response,
             std::function<void(const json&, bool)> send_streaming_response,
+            std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
             std::shared_ptr<HttpSession> session,
-            std::shared_ptr<CancellationToken> cancellation_token) {
+            std::shared_ptr<CancellationToken> cancellation_token,
+            StreamOutcome* outcome) {
                 std::multimap<std::string, MultipartPart> parts = parse_multipart(req);
                 json request_json = json::object();
                 // Only the parts that are actually there. `parts["file"]` would
@@ -1137,8 +1303,10 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [rest_handler](const http::request<http::string_body>& req,
             std::function<void(const json&)> send_response,
             std::function<void(const json&, bool)> send_streaming_response,
+            std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
             std::shared_ptr<HttpSession> session,
-            std::shared_ptr<CancellationToken> cancellation_token) {
+            std::shared_ptr<CancellationToken> cancellation_token,
+            StreamOutcome* outcome) {
                 json request_json;
                 if (!req.body().empty()) {
                     request_json = json::parse(req.body());
@@ -1150,8 +1318,10 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [rest_handler](const http::request<http::string_body>& req,
             std::function<void(const json&)> send_response,
             std::function<void(const json&, bool)> send_streaming_response,
+            std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
             std::shared_ptr<HttpSession> session,
-            std::shared_ptr<CancellationToken> cancellation_token) {
+            std::shared_ptr<CancellationToken> cancellation_token,
+            StreamOutcome* outcome) {
                 std::multimap<std::string, MultipartPart> parts;
                 try {
                     parts = parse_multipart(req);
@@ -1182,13 +1352,16 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [rest_handler](const http::request<http::string_body>& req,
             std::function<void(const json&)> send_response,
             std::function<void(const json&, bool)> send_streaming_response,
+            std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
             std::shared_ptr<HttpSession> session,
-            std::shared_ptr<CancellationToken> cancellation_token) {
+            std::shared_ptr<CancellationToken> cancellation_token,
+            StreamOutcome* outcome) {
                 json request_json;
                 if (!req.body().empty()) {
                     request_json = json::parse(req.body());
                 }
-                rest_handler->handle_openai_completion(request_json, send_response, send_streaming_response, cancellation_token);
+                rest_handler->handle_openai_completion(request_json, send_response, send_streaming_response, cancellation_token,
+                                                       outcome);
         });
 
 
@@ -1198,8 +1371,10 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
         [server_ptr](const http::request<http::string_body>& req,
                      std::function<void(const json&)> send_response,
                      std::function<void(const json&, bool)> send_streaming_response,
+                     std::function<void(const std::string&, const std::string&, http::status)> send_raw_response,
                      std::shared_ptr<HttpSession> session,
-                     std::shared_ptr<CancellationToken> cancellation_token) {
+                     std::shared_ptr<CancellationToken> cancellation_token,
+            StreamOutcome* outcome) {
             json request_json;
             if (!req.body().empty()) {
                 request_json = json::parse(req.body());
