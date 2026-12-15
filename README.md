@@ -194,8 +194,8 @@ OpenFlowLM uses a unified CMake build system. From a clean recursive clone, conf
 ```bash
 cmake --preset linux-default
 cmake --build --preset linux-default
-cmake --test --preset linux-default
-cmake --install --preset linux-default
+ctest --preset linux-default
+sudo cmake --install build
 ```
 
 Or do all of it, in the host-native and portable package formats, with one command:

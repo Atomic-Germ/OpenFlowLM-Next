@@ -257,7 +257,7 @@ raised, as for running `oflm`.
 ```sh
 cmake --preset linux-default
 cmake --build --preset linux-default
-cmake --install --preset linux-default
+sudo cmake --install build
 ```
 
 **Native package and portable tarball, in one command:**
