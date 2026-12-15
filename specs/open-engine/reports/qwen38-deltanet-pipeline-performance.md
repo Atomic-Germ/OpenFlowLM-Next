@@ -203,9 +203,29 @@ does not rerun smoke or create the scaling captures; their exact invocations are
 in the retained capture metadata. For a new campaign, complete the same smoke
 gate before timing and use the standard capture tool for the scaling samples.
 
-[Historical JSON](qwen38-deltanet-pipeline-historical.json) is a byte-preserved
-archive, not accepted input. The [instrumentation gate](qwen38-pipeline-instrumentation.md)
-documents CPU-only lifecycle and numerical checks separately.
+Historical captures lacking the current provenance contract are not accepted input.
+
+### Instrumentation and capture validation
+
+The CPU-only lifecycle and numerical gates exercise the real scoped profiler and
+fold with stubbed route bodies. They check independent per-block records, cleanup
+on failure, grouped FP32 association, non-finite and corruption rejection, and
+zero timestamp reads on the disabled path. They do not measure hardware Core
+routes or full model state. Run the portable checks with:
+
+```sh
+ironvenv/bin/python -m pytest -q \
+  specs/open-engine/tests/test_fold_instrumentation.py \
+  specs/open-engine/tests/test_pipeline_capture.py \
+  specs/open-engine/tests/test_layer_profile.py
+```
+
+The capture driver requires explicit phase, token lengths and build attestation;
+its sealed records include executable and input hashes, command, environment and
+loaded runtime identity. Hashes establish integrity, not proof that the claimed
+build inputs were used. The evidence auditor checks retained captures read-only
+and does not invent missing historical metadata. POSIX locking and live process
+provenance are required; unavailable capabilities are not acceptance passes.
 
 ## Verification and remaining evidence
 
