@@ -371,7 +371,10 @@ def test_named_local_q4nx_dry_run_unchanged(tmp_path, capsys, monkeypatch):
     out = capsys.readouterr().out
     assert "details.family : qwen3" in out
     assert "tag            : qwen3-custom:4b" in out
-    assert "official match : qwen3:4b" in out
+    # No installed set serves this geometry in the test env: the line says so,
+    # with no nearest-template fiction filling the gap.
+    assert "kernel set     : (none)" in out
+    assert "official" not in out.lower()
     assert "GGUF-direct" not in out
 
 
@@ -396,7 +399,10 @@ def test_chaotic_local_q4nx_dry_run_peeks_config(tmp_path, capsys, monkeypatch):
     out = capsys.readouterr().out
     assert "details.family : qwen3" in out
     assert "chaoticfinetune:5b" in out
-    assert "official match : qwen3:4b" in out
+    # No installed set serves this geometry in the test env, and there is no
+    # nearest-template fallback: the kernel set line says (none), honestly.
+    assert "kernel set     : (none)" in out
+    assert "official" not in out.lower()
 
 
 def test_named_local_q4nx_full_install_registers(tmp_path, capsys, monkeypatch):
@@ -571,7 +577,8 @@ def test_chaotic_local_gguf_dry_run_detects_family_and_size(tmp_path, capsys,
     out = capsys.readouterr().out
     assert "details.family : qwen3" in out
     assert "mycoolfinetune:4.4b" in out
-    assert "official match : qwen3:4b" in out
+    assert "kernel set     : (none)" in out
+    assert "official" not in out.lower()
 
 
 def _gguf_bytes(kv_items, tensors=()):
@@ -1356,12 +1363,12 @@ def test_chat_template_is_climbed_from_the_chain(tmp_path):
     assert "chat_template" in json.loads((tmp_path / "tokenizer_config.json").read_text())
 
 
-def test_official_repo_id_fills_hf_owner():
+def test_template_repo_id_fills_hf_owner():
     entry = {"name": "Nanbeige4.1-3B-NPU2",
              "url": "https://huggingface.co/{hf_owner}/Nanbeige4.1-3B-NPU2"}
-    assert oflm_add.official_repo_id(entry, {"hf_owner": "Atomic-Germ"}) == \
+    assert oflm_add.template_repo_id(entry, {"hf_owner": "Atomic-Germ"}) == \
         "Atomic-Germ/Nanbeige4.1-3B-NPU2"
-    assert oflm_add.official_repo_id({"name": "x", "url": "https://huggingface.co/acme/x"}, {}) == "acme/x"
+    assert oflm_add.template_repo_id({"name": "x", "url": "https://huggingface.co/acme/x"}, {}) == "acme/x"
 
 
 def test_a_set_the_registry_does_not_list_still_names_its_family(tmp_path):
@@ -1395,7 +1402,7 @@ def test_a_set_the_registry_does_not_list_still_names_its_family(tmp_path):
 
 
 def test_gguf_kernel_set_with_no_name_is_a_refusal_not_a_crash():
-    """No official match and no geometry match: the caller must get None (and say so),
+    """No installed set matches by geometry: the caller must get None (and say so),
     not `Path / None`."""
     assert oflm_add.gguf_kernel_set(None, ["/nonexistent"]) is None
 

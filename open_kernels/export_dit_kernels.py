@@ -117,7 +117,10 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
+
+_STREAM_LOCK = threading.Lock()   # build_stream workers stream concurrently; keep lines whole
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -368,6 +371,39 @@ def layout_hash(sets: dict[str, dict]) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
+# The design behind each set, for the manifest's source fingerprints.
+SET_DESIGNS = {"gemm": DESIGN, "fa": FA_DESIGN, "ew": EW_DESIGN,
+               "conv": CONV_DESIGN, "conv1": CONV_DESIGN, "vew": VEW_DESIGN}
+
+
+def src_fingerprints() -> dict:
+    """design_fingerprint per set: what the installed ELFs were actually built from."""
+    return {s: design_fingerprint(d) for s, d in SET_DESIGNS.items()}
+
+
+def installed_current(dst: Path, family: str, resolutions: list[int], edits: list[int]) -> bool:
+    """True when dst already ships this family's complete ELFs, built from the
+    current sources at the requested resolutions/edits.
+
+    The shipped manifest is the retained record — the build scratch under
+    build/dit-kernels is transient and may be cleaned at any time without
+    forcing a rebuild. A manifest written before fingerprints were recorded
+    has no "src" and is never current (one rebuild re-records it)."""
+    m = _read_json(dst / MANIFEST)
+    if (m is None or not m.get("complete") or m.get("format") != MANIFEST_FORMAT
+            or m.get("family") != family or m.get("src") != src_fingerprints()
+            or m.get("resolutions") != list(resolutions) or m.get("edits") != list(edits)):
+        return False
+    want = set_streams(family, list(resolutions), edits=list(edits))
+    if layout_hash(want) != m.get("layout"):
+        return False
+    keys = [klein_pipeline.config_key(R) for R in resolutions] + \
+        [klein_pipeline.config_key(R, True) for R in edits]
+    elfs = m.get("elf") or {}
+    return (sorted(elfs) == sorted(keys)
+            and all((dst / n).is_file() and (dst / n).stat().st_size > 0 for n in elfs.values()))
+
+
 def install(src: Path, dst: Path, family: str) -> None:
     """Copy a built kernel directory's runtime files -- the full ELFs compose_elf.py
     assembled from the six sets (one per resolution), their description and the toolchain
@@ -413,7 +449,8 @@ def install(src: Path, dst: Path, family: str) -> None:
     (dst / MANIFEST).write_text(json.dumps({
         "format": MANIFEST_FORMAT, "family": family, "resolutions": resolutions,
         "edits": edits, "layout": layout_hash(sets), "elf": elf_meta["elf"], "sets": elf_meta["sets"],
-        "cfg": elf_meta["cfg"], "valid_len": elf_meta["valid_len"], "complete": True},
+        "cfg": elf_meta["cfg"], "valid_len": elf_meta["valid_len"],
+        "src": src_fingerprints(), "complete": True},
         indent=2) + "\n", encoding="utf-8")
     mib = sum(e.stat().st_size for e in elfs) / 2**20
     print(f"installed {len(elfs)} ELFs ({mib:.1f} MiB) -> {dst} (layout {layout_hash(sets)})")
@@ -468,13 +505,23 @@ def build_stream(name: str, stamp: dict, env_vars: dict, design: Path, out: Path
         print(f"  {name:16s} {what}  (kept)")
         return bdir
     env = dict(os.environ, **{k: str(v) for k, v in env_vars.items()})
+    # Streamed live, never captured: a stream build takes minutes, and a
+    # buffered subprocess makes the export look hung (no output, disk still
+    # growing) for exactly that long. The tail is kept only for the failure
+    # report and the BUILD_OK check.
+    print(f"  {name:16s} {what}  building...", flush=True)
     t0 = time.time()
-    r = subprocess.run([sys.executable, str(HERE / "build_design.py"), str(design), str(bdir)],
-                       env=env, cwd=str(HERE), capture_output=True, text=True)
-    if r.returncode != 0 or "BUILD_OK" not in r.stdout:
-        sys.stdout.write(r.stdout[-4000:])
-        sys.stderr.write(r.stderr[-4000:])
-        raise SystemExit(f"build of stream {name} failed (exit {r.returncode})")
+    p = subprocess.Popen([sys.executable, str(HERE / "build_design.py"), str(design), str(bdir)],
+                         env=env, cwd=str(HERE), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    tail = b""
+    for chunk in iter(lambda: p.stdout.read1(4096), b""):
+        with _STREAM_LOCK:
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.flush()
+        tail = (tail + chunk)[-8192:]
+    if p.wait() != 0 or b"BUILD_OK" not in tail:
+        print(tail.decode("utf-8", errors="replace")[-4000:], file=sys.stderr, flush=True)
+        raise SystemExit(f"build of stream {name} failed (exit {p.returncode})")
     (bdir / "shape.json").write_text(json.dumps(stamp))
     print(f"  {name:16s} {what}  built in {time.time() - t0:.0f} s")
     return bdir

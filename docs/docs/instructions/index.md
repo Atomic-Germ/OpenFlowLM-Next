@@ -19,6 +19,8 @@ This section will walk you through how to use OpenFlowLM with examples.
 ## 📚 Sections
 
 - [System Command and CLI Mode](cli/)
+- [Adding Models: `oflm add` / `oflm pack`](add/)
+- [Developer Tools: `oflm dev`](dev/)
 - [Server Mode](server/)
 - [Server Basics](server/basics/)
 - [API / Client Usage](server/openapi/)

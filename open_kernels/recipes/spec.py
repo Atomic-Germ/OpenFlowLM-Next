@@ -372,7 +372,14 @@ class ModelSpec:
     # set does not have cannot be packed, so `serves()` below carries the
     # asymmetry the hash cannot. Do not compare vocabs in the hash; ask
     # `serves()`.
-    _KERNEL_INDEPENDENT = ("num_layers", "real_vocab", "extra", "layer_types", "vocab")
+    _KERNEL_INDEPENDENT = ("num_layers", "real_vocab", "extra", "layer_types", "vocab",
+                           # rope_theta / rope_local_theta are manifest/host-side: the
+                           # cos/sin position table is built host-side from them
+                           # (manifest layout's rope_inv_freq, pools/core prep), and no
+                           # compiled piece consumes theta. Mistral-FT (theta 10000) runs
+                           # on Mathstral's kernels (theta 1000000) with only the
+                           # manifest's rope fields rewritten -- verified on hardware.
+                           "rope_theta", "rope_local_theta")
 
     # Engine/adapter families that run on another family's RECIPE. `family`
     # names the engine (details.family in the registry), but the kernels are

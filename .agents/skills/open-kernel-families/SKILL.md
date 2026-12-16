@@ -367,6 +367,19 @@ Summation order differs by form (streamed: ((res+p0)+p1)+…; fused:
 res+(p0+p1+…)) — both within the layer gates' tolerance, and `model/ffn_partials.py`
 checks every piece separately so errors cannot cancel in the sum.
 
+### Staging law: generated TUs are a function of (spec × build env)
+
+`export_qwen36_kernels.py` stages one design-tree copy **per build** and runs the
+family generator inside `_build_one`, under that build's env, into that build's stage.
+Generating once per spec in the ambient env breaks any recipe whose `recipe()` reads a
+build knob: Gemma 4's `G4_KIND` (local has no down split, global does) — the global
+`dxg` builds then fail with `ln_add3.cc not found` in the staged tree, because the
+generator ran as local and emitted no `ln_add*`/`ln_nr32x*`. The same law applies to
+any future env-variant recipe: if a build's env changes the recipe, its generated set
+is its own. (Found Dec 2026: gemma-4-12b-it-gguf `dxg`/`dxg_f32` missing-`ln_add3`
+after `ln_add3` went from a checked-in static TU to a generated one; with per-build
+generation its `insts.bin` is byte-identical to the pre-change shipped set.)
+
 ### Qwen3.5-VL
 
 The text arch is `qwen35`; the vision tower is Qwen3-VL's

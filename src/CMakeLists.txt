@@ -1469,6 +1469,9 @@ if(OFLM_BUILD_KERNELS AND NOT WIN32)
         COMMAND "${Python3_EXECUTABLE}" "${_export_script}" "--specs=${OFLM_KERNEL_SPECS}"
                 "-j" "${OFLM_KERNEL_JOBS}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
+        # Console pool: the export takes minutes and speaks throughout; without
+        # this ninja buffers all of it to the end, which reads as a hang.
+        USES_TERMINAL
         VERBATIM)
 
     # Kernel-side cleaning. CMake owns the target name `clean` (build outputs), so these are

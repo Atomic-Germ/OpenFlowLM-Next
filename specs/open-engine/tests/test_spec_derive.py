@@ -200,6 +200,23 @@ def test_engine_family_alias_shares_the_kernel_hash():
     assert c.kernel_hash() != a.kernel_hash()
 
 
+def test_rope_theta_is_outside_the_kernel_hash():
+    """Theta is manifest/host-side (the cos/sin table is built from it on the
+    host; no compiled piece consumes it), so two specs differing only in
+    rope_theta need the same kernels -- Mistral-FT (10000) runs on Mathstral's
+    set (1000000) with only the manifest's rope fields rewritten. The vocab
+    asymmetry still applies on top: the narrower set cannot serve the wider
+    head, theta notwithstanding."""
+    import dataclasses
+    base = ModelSpec.from_hf_config(dict(HF_QWEN36))
+    other = dataclasses.replace(base, rope_theta=10000.0, rope_local_theta=5000.0)
+    assert other.kernel_hash() == base.kernel_hash()
+    assert other.spec_hash() != base.spec_hash()
+    wide = dataclasses.replace(other, vocab=base.vocab + 64)
+    assert wide.serves(base) is None
+    assert base.serves(wide) is not None
+
+
 def test_repo_gguf_url_finds_a_split_quant_subdirectory(monkeypatch):
     """Unsloth's UD quants live in subdirectories; a root-only scan misses them."""
     import importlib.util

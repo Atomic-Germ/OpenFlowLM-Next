@@ -88,28 +88,44 @@ FILES = ("final.xclbin", "insts.bin")
 KEY_FILE = ".build_key"
 
 
-def build_content_key(design: Path, out: Path, env: dict, spec: Path | None = None,
+def _geometry_blob(spec_file: Path) -> bytes:
+    """The recipe geometry a spec resolves to, canonically repr'd.
+
+    This is the spec's contribution to a build's *content*: two specs that
+    resolve to the same geometry (and generate the same TUs, hashed with the
+    design sources below) are the same build and reuse one another's output,
+    whatever their names, vocabs or layer counts. Provenance never enters a
+    key. Falls back to the raw spec bytes if the geometry cannot be computed,
+    which can only over-distinguish, never collide."""
+    try:
+        sp = load_spec(spec_file)
+        return repr(for_spec(sp).geometry(sp)).encode()
+    except Exception:
+        return Path(spec_file).read_bytes()
+
+
+def build_content_key(design: Path, out: Path, env: dict, blob: bytes = b"",
                       extra_dirs: tuple[Path, ...] = ()) -> str:
     """Hash of everything that determines the build's output.
 
-    Covers the design's source files (excluding build outputs and caches) and
-    the compile-time knobs. Two builds with the same key produce the same
-    xclbin, so the second one can reuse the first one's output.
+    Covers the design's source files (excluding build outputs and caches) --
+    which, for a staged build, includes the generated kernel TUs written into
+    the stage -- the compile-time knobs, and `blob`: the recipe geometry for
+    designs that read their geometry from the spec at build time (dx/dx_attn:
+    head geometry, kv row, rope). Two builds with the same key produce the
+    same xclbin, so the second reuses the first one's output, whoever asked.
 
-    The SPEC is part of it when the design is given one (`env
-    OPEN_KERNELS_SPEC`): several designs read their whole geometry from it at
-    build time (dx/dx_attn: head geometry, kv row, rope), so their SOURCE
-    bytes are identical for every spec of a family while the compiled output
-    is not. Without this, two specs that share a build dir (llama3 h2048:
-    Llama-3.2-1B and MiniCPM5-2B) also share a cache marker, and the second
-    build reuses the first one's kernels VERBATIM -- Llama-3.2-1B shipped
-    MiniCPM5-2B's head-dim-128 dx and refused to load ("unexpected kv
-    transfer at offset 4096").
+    Geometry, not provenance: keying on the raw spec file (the earlier scheme)
+    made every sibling spec rebuild identical kernels into the shared dir and
+    overwrite each other, while keying on sources alone let two specs whose
+    generated TUs differ share a marker -- Llama-3.2-1B shipped MiniCPM5-2B's
+    dx ("unexpected kv transfer at offset 4096"). TU content plus geometry
+    distinguishes exactly the builds that actually differ.
     """
     h = hashlib.sha256()
-    if spec is not None and spec.is_file():
-        h.update(b"\0spec=")
-        h.update(spec.read_bytes())
+    if blob:
+        h.update(b"\0geometry=")
+        h.update(blob)
         h.update(b"\0")
     # relpath, not relative_to: a --build-root output can live outside DESIGNS.
     h.update(os.path.relpath(out.resolve(), DESIGNS.resolve()).encode())
@@ -299,11 +315,17 @@ def disambiguate_build_dirs(sets: dict) -> dict:
     return out
 
 
-def staging_root(spec, build_root: Path | None = None) -> Path:
-    """Keep relative design imports while isolating private compiler workspaces."""
+def staging_root(spec, build_root: Path | None = None, name: str | None = None) -> Path:
+    """Keep relative design imports while isolating private compiler workspaces.
+
+    One stage per (spec, build): the generated kernel TUs are a function of the spec
+    AND the build's env (a recipe may read a kind knob -- gemma4's G4_KIND local/global
+    dx builds generate different TU sets), so builds of one spec cannot share a staged
+    tree the way specs already could not share the real one."""
     suffix = "" if build_root is None else "_" + hashlib.sha256(
         str(build_root.resolve()).encode()).hexdigest()[:16]
-    return HERE / f".staging_{spec.spec_hash()[7:26]}{suffix}"
+    here = f"_{name}" if name else ""
+    return HERE / f".staging_{spec.spec_hash()[7:26]}{here}{suffix}"
 
 
 def stage_design_tree(stage_root: Path) -> None:
@@ -377,23 +399,57 @@ def _snapshot(name: str, bdir: Path, stage_root: Path | None) -> Path:
     return d
 
 
+def _generate(spec_file: Path, env: dict, stage_root: Path | None) -> None:
+    """Generate this build's kernel TUs, under this build's env.
+
+    The recipe is computed with `env` applied (a recipe may read a kind knob the build
+    sets -- gemma4's local/global dx builds generate different TU sets from one spec),
+    and the TUs land in this build's staged design dir (the real tree when unstaged).
+    Generating once per spec in the ambient env silently produced the wrong set for
+    every build whose env the recipe reads."""
+    import importlib.util
+    spec = load_spec(spec_file)
+    F = for_spec(spec)
+    gen_dir = HERE / F.GEN_KERNELS
+    target = (stage_root if stage_root is not None else DESIGNS) / gen_dir.parent.relative_to(DESIGNS)
+    target.mkdir(parents=True, exist_ok=True)
+    gspec = importlib.util.spec_from_file_location("gen_kernels", gen_dir)
+    gen = importlib.util.module_from_spec(gspec)
+    gspec.loader.exec_module(gen)
+    saved = {k: os.environ.get(k) for k in set(env) | set(CLEAR)}
+    os.environ.update(env)
+    for k in CLEAR:
+        if k not in env:
+            os.environ.pop(k, None)
+    try:
+        gen.generate(F.recipe(spec), out=target)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def _build_one(name: str, sets: dict, spec_file: Path, stage_root: Path | None = None) -> tuple[str, Path]:
     """Build one kernel set. Worker for the parallel build; returns (name, bdir).
 
-    stage_root, when given, is a per-spec mirror of the design tree: the design
-    sources and the generated kernel TUs are copied into it, so this spec
-    compiles its own sources and no other spec can change them mid-build. The
-    mirror keeps design_path relative to the stage root, so the staged path has
-    the same shape as the real one.
+    stage_root, when given, is this build's OWN mirror of the design tree (one stage
+    per (spec, build) -- see staging_root): the design sources are copied into it and
+    this build's generated kernel TUs are generated into it under its env, so no other
+    spec or build can change them mid-build. The mirror keeps design_path relative to
+    the stage root, so the staged path has the same shape as the real one.
     """
     design_path = sets[name]["design"]
-    src = (stage_root / design_path) if stage_root else (DESIGNS / design_path)
-
     out = _bdir(name, sets)
     knobs = sets[name]["env"]
     env = {k: v for k, v in os.environ.items() if k not in CLEAR}
     env.update(knobs)
     env["OPEN_KERNELS_SPEC"] = str(spec_file)
+    if stage_root is not None:
+        stage_design_tree(stage_root)
+    _generate(spec_file, env, stage_root)
+    src = (stage_root / design_path) if stage_root else (DESIGNS / design_path)
     t0 = time.time()
     knob_str = " ".join(f"{k}={v}" for k, v in knobs.items())
     print(f"[{name}] {knob_str} python build_design.py {src.relative_to(HERE).as_posix()} "
@@ -408,7 +464,7 @@ def _build_one(name: str, sets: dict, spec_file: Path, stage_root: Path | None =
                  if src.name in ("lx.py", "ux.py", "mx.py") else ())
         uses_spec = src.parent.name in ("short_conv", "dense", "dxl", "layer_x")
         key = build_content_key(src.parent, out, knobs,
-                                spec=spec_file if uses_spec else None,
+                                blob=_geometry_blob(spec_file) if uses_spec else b"",
                                 extra_dirs=extra)
         marker = out / KEY_FILE
         have = all((out / f).is_file() for f in FILES)
@@ -540,33 +596,16 @@ def main() -> int:
             if marker.is_file():
                 marker.unlink()
 
-    # ---- the whole-layer designs' kernel TUs for this spec, then the builds
-    # The generated kernel TUs differ per spec (dense/gen_kernels.py and
-    # layer_x/gen_kernels.py read the spec), and they land in a design dir
-    # that 12 and 3 specs respectively share. Writing them there meant one
-    # spec's gen could overwrite the sources another spec was compiling, and
-    # the xclbin that came out was silently wrong. So each spec stages its
-    # own copy of the design tree and compiles from that.
-    # The stage is named after the spec (and the private build root) so the
-    # audit tooling can find the tree a finished export compiled from, which
+    # ---- the builds
+    # The generated kernel TUs differ per spec AND per build env (dense/gen_kernels.py
+    # and layer_x/gen_kernels.py read the spec; a recipe may also read a kind knob its
+    # builds set -- gemma4's G4_KIND), and they land in a design dir that a dozen specs
+    # share. Writing them there meant one spec's gen could overwrite the sources another
+    # spec was compiling, and the xclbin that came out was silently wrong. So each build
+    # stages its own copy of the design tree and generates + compiles from that
+    # (_build_one); the stage is named after the spec, the build and the private build
+    # root so the audit tooling can find the tree a finished export compiled from, which
     # also means a stage left behind by an earlier run has to be replaced.
-    stage_root = staging_root(spec, a.build_root)
-
-    if not a.no_build:
-        os.environ["OPEN_KERNELS_SPEC"] = str(spec_file)
-        gen_dir = HERE / F.GEN_KERNELS
-        import importlib.util
-        gspec = importlib.util.spec_from_file_location("gen_kernels", gen_dir)
-        gen = importlib.util.module_from_spec(gspec)
-        gspec.loader.exec_module(gen)
-        # Stage the design tree once, before the parallel builds: the workers
-        # would otherwise copy the same file over each other and one could
-        # read a half-written source.
-        stage_design_tree(stage_root)
-        # Generate into the staged copy of the design dir the generator targets.
-        gen_design_dir = gen_dir.parent.relative_to(DESIGNS)
-        (stage_root / gen_design_dir).mkdir(parents=True, exist_ok=True)
-        gen.generate(F.recipe(spec), out=stage_root / gen_design_dir)
 
     # Build the requested sets in parallel, then copy outputs in deterministic order.
     bdirs: dict[str, Path] = {}
@@ -583,7 +622,8 @@ def main() -> int:
     else:
         workers = max(1, min(a.jobs, len(names)))
         with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
-            futures = [ex.submit(_build_one, n, sets, spec_file, stage_root) for n in names]
+            futures = [ex.submit(_build_one, n, sets, spec_file,
+                                 staging_root(spec, a.build_root, n)) for n in names]
             for future in concurrent.futures.as_completed(futures):
                 n, bdir = future.result()
                 bdirs[n] = bdir

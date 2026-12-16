@@ -257,10 +257,37 @@ def export_diffusion_sets(py: Path, force: bool, jobs: int = 4,
     """
     script = REPO / "open_kernels" / "export_dit_kernels.py"
     failed = 0
+    # The shipped manifest is the retained record: when it is complete and
+    # current for these resolutions/edits and sources, the export is a no-op
+    # however much scratch a clean removed. Only --force rebuilds. The check
+    # itself must run under the venv interpreter (`py`): this script may be
+    # running under a bare system python (CMake's Python3, no numpy), where
+    # importing the exporter fails -- and a failed check must degrade to a
+    # noisy rebuild decision, never a silently assumed "not current".
+    def _current(fam: str, shipped: Path) -> bool:
+        code = ("import sys; sys.path.insert(0, 'open_kernels'); "
+                "import export_dit_kernels as D; from pathlib import Path; "
+                "print(D.installed_current(Path(sys.argv[1]), sys.argv[2], "
+                "[int(r) for r in sys.argv[3].split(',')], "
+                "[int(r) for r in sys.argv[4].split(',') if r]))")
+        r = subprocess.run([str(py), "-c", code, str(shipped), fam,
+                            DIT_RESOLUTIONS, DIT_EDITS],
+                           cwd=REPO, capture_output=True, text=True)
+        if r.returncode != 0:
+            print(f"   {fam}: currency check failed (assuming not current): "
+                  f"{r.stderr.strip().splitlines()[-1] if r.stderr.strip() else r.returncode}",
+                  flush=True)
+            return False
+        return r.stdout.strip().endswith("True")
+
     for fam in (families or diffusion_families(py)):
         scratch = REPO / "build" / "dit-kernels" / fam
         shipped = REPO / "src" / "xclbins" / fam / "open_kernels"
         print(f"-- diffusion: {fam} (resolutions {DIT_RESOLUTIONS}, edits {DIT_EDITS})", flush=True)
+        if not force and _current(fam, shipped):
+            print(f"   {fam}: already installed and current in {shipped} (skipping)", flush=True)
+            record(f"diffusion:{fam}", True)
+            continue
         cmd = [str(py), str(script), "--family", fam, "--resolutions", DIT_RESOLUTIONS,
                "--edits", DIT_EDITS, "--out", str(scratch), "--jobs", str(jobs)]
         if force:

@@ -1,5 +1,5 @@
 """
-`oflm add <user>/<repo>` is the Official, Canonical way to install a model.
+`oflm add <user>/<repo>` is the Template, Canonical way to install a model.
 
 It is a first-class installer, not an optional helper for models too obscure for
 a curated list. The shipped `src/model_list.json` is a set of SUGGESTIONS -- it
@@ -190,7 +190,7 @@ EMBEDDING_FAMILIES = {"embed-gemma"}
 # checkpoint plus a pre-tiled `.npue` container packed on first load. They are
 # NOT GGUF/q4nx and do not use the chat-model xclbin linking -- their kernels
 # live under <xclbin_root>/xclbins/<npue_design_family>/. The authoritative file
-# list and npue_design_family come from the official model_list.json entry
+# list and npue_design_family come from the template model_list.json entry
 # (matched by name); the engine routes by the exact registered tag.
 NPU_EMBED_FAMILIES = {"bge", "nomic", "minilm", "gte"}
 NPU_EMBED_FILES = [
@@ -605,7 +605,7 @@ def tree_xclbins():
 
 
 def gguf_kernel_set(name, roots):
-    """The kernel set for an official model that carries the GGUF-direct build.
+    """The kernel set for an template model that carries the GGUF-direct build.
 
     Kept for `--xclbin-from NAME`, where the user names a set explicitly. The
     automatic path does NOT use it: a set chosen by NAME was the second matching
@@ -888,7 +888,7 @@ SYSTEM_XCLBIN_PREFIXES = [
     Path("/usr/local/share/oflm"),
 ]
 
-# Dir-name prefix -> runtime details.family, used only when no official entry
+# Dir-name prefix -> runtime details.family, used only when no template entry
 # can be matched by name or geometry
 FAMILY_ALIASES = [
     ("qwen3.5-omni", "qwen3.5-omni"),
@@ -1287,17 +1287,17 @@ def _strip_org(name):
     return name.split("-", 1)[1] if "-" in name else name
 
 
-def match_npue_official(system_registry, family, dir_name):
-    """Best official NPU-embedding entry for `family` whose name best matches
+def match_npue_template(system_registry, family, dir_name):
+    """Best template NPU-embedding entry for `family` whose name best matches
     `dir_name`. Registry names sometimes carry a leading "Org-" prefix the HF
     repo slug omits (e.g. "BAAI-bge-base-en-v1.5" vs "bge-base-en-v1.5"), and
     sometimes do not ("nomic-embed-text-v1.5"). Score BOTH the org-stripped name
     and the full name against the dir tokens and keep the best, requiring a >=2
-    token common prefix (tolerant of the prefix, unlike match_official_entry).
+    token common prefix (tolerant of the prefix, unlike match_template_entry).
     Returns the 4-tuple (common, bucket, size, info) or None."""
     best = None
     dir_tokens = re.split(r"[-_ ]+", dir_name)
-    for bucket, sz, info in _official_entries(system_registry, family):
+    for bucket, sz, info in _template_entries(system_registry, family):
         name = info.get("name", "")
         if not name:
             continue
@@ -1318,8 +1318,11 @@ def match_npue_official(system_registry, family, dir_name):
     return best
 
 
-def match_official_entry(system_registry, dir_name):
-    """Official entry whose directory name shares the longest token prefix."""
+def match_template_entry(system_registry, dir_name):
+    """Shipped-list template entry whose directory name shares the longest
+    token prefix. A template supplies registry-entry defaults (details, size,
+    design family) for a model the list names -- it never supplies kernels:
+    those come from the installed set serving the geometry."""
     best = None
     dir_tokens = re.split(r"[-_ ]+", dir_name)
     for bucket, sizes in system_registry.get("models", {}).items():
@@ -1337,7 +1340,7 @@ def match_official_entry(system_registry, dir_name):
     return best
 
 
-def _official_entries(system_registry, family):
+def _template_entries(system_registry, family):
     return [
         (bucket, sz, info)
         for bucket, sizes in system_registry.get("models", {}).items()
@@ -1346,69 +1349,24 @@ def _official_entries(system_registry, family):
     ]
 
 
-def match_official_by_family_size(system_registry, family, size):
-    """Official entry matching details.family and registry size (bytes).
-
-    Used for repos that share an engine with an official model but not a
-    name prefix (e.g. Huihui-Qwythos-9B-... -> qwen3.5 + 9B -> Qwen3.5-9B-NPU2).
-    """
-    if not family or not size:
-        return None
-    for bucket, sz, info in _official_entries(system_registry, family):
-        if info.get("size") == size:
-            return (0, bucket, sz, info)
-    return None
-
-
-def resolve_official(system_registry, dir_name, family, size):
-    """Pick the official model that supplies the xclbins for this install.
-
-    Custom OFLM models never ship xclbins (closed source), so the kernels must
-    be linked from the matching official model, keyed by family (engine) and
-    size. Returns (official_4tuple, note) where note explains any size
-    mismatch, or (None, None) when no official model matches.
-    """
-    official = match_official_entry(system_registry, dir_name)
-    if official:
-        return official, None
-    official = match_official_by_family_size(system_registry, family, size)
-    if official:
-        return official, None
-    entries = _official_entries(system_registry, family)
-    if len(entries) == 1:
-        bucket, sz, info = entries[0]
-        note = None
-        if size:
-            official_size = info.get("size", 0)
-            if official_size and official_size != size:
-                note = f"tag size {size/1e9:g}B differs from official {official_size/1e9:g}B"
-        return (0, bucket, sz, info), note
-    if entries and size:
-        best = min(entries, key=lambda e: abs(e[2].get("size", 0) - size))
-        bucket, sz, info = best
-        return (0, bucket, sz, info), (
-            f"no exact size match for {size/1e9:g}B; using {info.get('size', 0)/1e9:g}B kernels"
-        )
-    return None, None
-
-
 def derive_family(system_registry, dir_name, explicit=None, base_entry=None,
                   content_families=()):
     """details.family for this install.
 
-    The explicit --family wins; then the official entry's own family; then
-    what the model IS (the content routes: the kernels it needs, the base
-    model it was built on); and last the name, which is the weakest signal --
-    a fine-tune's name usually says nothing about its family ("Ornith-1.5-9B"
-    is a Qwen3.5-9B).
+    The explicit --family wins; then what the model IS (the content routes:
+    the kernels it needs, the base model it was built on); then the shipped
+    list's template entry for this exact name; and last the name prefix,
+    which is the weakest signal -- a fine-tune's name usually says nothing
+    about its family ("Ornith-1.5-9B" is a Qwen3.5-9B). Content outranks the
+    template: the list describes models it ships, never this model.
     """
     if explicit:
         return explicit
-    if base_entry:
-        fam = base_entry.get("details", {}).get("family")
+    for fam in content_families:
         if fam:
             return fam
-    for fam in content_families:
+    if base_entry:
+        fam = base_entry.get("details", {}).get("family")
         if fam:
             return fam
     lower = dir_name.lower()
@@ -1421,8 +1379,8 @@ def derive_family(system_registry, dir_name, explicit=None, base_entry=None,
     )
 
 
-def family_of_official(system_registry, name):
-    """The registry's details.family for an official model's name, or None."""
+def family_of_template(system_registry, name):
+    """The registry's details.family for an template model's name, or None."""
     if not name:
         return None
     for sizes in system_registry.get("models", {}).values():
@@ -1443,12 +1401,12 @@ def _model_key(name):
 
 
 def family_from_base_chain(system_registry, bases):
-    """The family of the official model a fine-tune is built on.
+    """The family of the template model a fine-tune is built on.
 
-    A fine-tune's README names its base model, and the official registry says
+    A fine-tune's README names its base model, and the template registry says
     that base's family. The fine-tune needs the base's kernels (the same
     shape, the same engine), so this is where its family comes from when its
-    own name says nothing. Returns (family, official name).
+    own name says nothing. Returns (family, template name).
     """
     for b in bases or ():
         key = _model_key(b)
@@ -1508,10 +1466,10 @@ def rope_ignore(source) -> tuple[str, ...]:
 
 
 def family_of_set(system_registry, kdir, name):
-    """The family a kernel set runs: the registry's for its official name, else
+    """The family a kernel set runs: the registry's for its template name, else
     the family its manifest's spec was built for (a set of ours the registry does
     not list)."""
-    fam = family_of_official(system_registry, name)
+    fam = family_of_template(system_registry, name)
     if fam:
         return fam
     try:
@@ -1550,7 +1508,7 @@ def family_from_kernels(system_registry, spec, roots, source=None, need_gguf=Fal
     The kernels decide the engine, and so the family: a fine-tune of a
     supported model runs on the base model's kernels -- the depth is the
     manifest's business, not the kernels' -- and the installed set's directory
-    is named after the official model, which the registry ties to a family.
+    is named after the template model, which the registry ties to a family.
     The match is `scan_kernel_sets` (geometry plus the head-row requirement),
     so it is the kernels that decide, not the depth, the tokenizer's id count,
     or the model's name. Returns (family, set name).
@@ -1746,8 +1704,8 @@ def kernel_manifest_dir(name, roots):
     return None
 
 
-def official_repo_id(entry, registry=None):
-    """The Hugging Face repo id of an official entry ("Atomic-Germ/Nanbeige4.1-3B-NPU2").
+def template_repo_id(entry, registry=None):
+    """The Hugging Face repo id of an template entry ("Atomic-Germ/Nanbeige4.1-3B-NPU2").
 
     The registry writes its own repositories' urls with `{hf_owner}`; the engine
     fills it from the list's "hf_owner" (or OFLM_HF_OWNER). oflm add has the same
@@ -3322,7 +3280,7 @@ def link_npue_design(system_prefixes, user_root, design_family, force=False, qui
 def link_whisper_set(model_dir, system_prefixes, model_name, force=False, quiet=False):
     """Symlink the open whisper_gemm set into <model_dir>/open_kernels so the
     open whisper engine finds it (whisper_kernels.json + design.json), keyed by
-    the official model name exactly where export_whisper_kernels.py writes it:
+    the template model name exactly where export_whisper_kernels.py writes it:
     <xclbin_root>/xclbins/<model_name>/open_kernels.
 
     This mirrors link_npue_design: the kernel set ships under a system xclbin
@@ -3347,7 +3305,7 @@ def build_entry(base_entry, dir_name, files, size):
     # Deep copy: the new entry shares no nested objects with the registry it
     # was seeded from, so stamping details below cannot corrupt the curated
     # entry it was derived from (a shallow dict() copy once leaked
-    # details.format/family back into the overlay's official entry).
+    # details.format/family back into the overlay's template entry).
     entry = copy.deepcopy(base_entry) if base_entry else {}
     entry["name"] = dir_name
     entry["files"] = list(files)
@@ -3414,9 +3372,9 @@ def register(
         # and unconditionally. Checking only when --name was absent let
         # `--name qwen3.8:27b` write a user entry that shadows the shipped
         # one through the merged overlay. Exceptions: the NPU-embedding flow
-        # deliberately re-installs the official design under its shipped tag
+        # deliberately re-installs the template design under its shipped tag
         # (the engine routes by that exact tag), and a supported Whisper GGUF
-        # install may reuse its corresponding official shipped Whisper tag.
+        # install may reuse its corresponding template shipped Whisper tag.
         shipped_entry = (system_registry.get("models", {})
                          .get(model_type, {}).get(size))
         if shipped_entry is not None:
@@ -3493,7 +3451,7 @@ def _link_one(user_root, name, target, force, quiet):
 def link_xclbins(system_root, user_root, dir_name, source_name, force=False, quiet=False):
     if not source_name:
         if not quiet:
-            log("[WARN] No xclbin source; skipping symlink. Pass --xclbin-from NAME to link an official model's kernels.")
+            log("[WARN] No xclbin source; skipping symlink. Pass --xclbin-from NAME to link an template model's kernels.")
         return
     src = system_root / source_name
     if not src.is_dir():
@@ -3505,7 +3463,7 @@ def link_xclbins(system_root, user_root, dir_name, source_name, force=False, qui
             src = tree / source_name
     if not src.is_dir():
         if not quiet:
-            log(f"[WARN] Official model has no xclbins directory: {source_name}")
+            log(f"[WARN] Template model has no xclbins directory: {source_name}")
         return
     user_root.mkdir(parents=True, exist_ok=True)
     target = str(src)
@@ -3522,7 +3480,7 @@ def link_xclbins(system_root, user_root, dir_name, source_name, force=False, qui
 
 # -------------------------------------------------------------- open kernels
 #
-# Closed kernels are per official model; open kernel sets are per ModelSpec --
+# Closed kernels are per template model; open kernel sets are per ModelSpec --
 # the shape plus the per-role weight format. Two shape-identical models (a
 # fine-tune, a distill) share one set. The engine finds a set at
 # OFLM_OPEN_KERNELS_DIR, then <model dir>/open_kernels, then
@@ -3728,10 +3686,12 @@ def model_spec(model_dir):
 def sibling_spec(base_spec, model_spec):
     """The spec a sibling kernel set's manifest is written for.
 
-    The BASE's compiled geometry -- widths, head layout, rope law and `vocab` (the
-    row count the head kernel was built for) -- with the MODEL's own loop and
-    tokenizer: its depth, its layer sequence, and the id count the logits are
-    masked at.
+    The BASE's compiled geometry -- widths, head layout and `vocab` (the
+    row count the head kernel was built for) -- with the MODEL's own loop,
+    tokenizer and HOST-SIDE rope law: its depth, its layer sequence, the id
+    count the logits are masked at, and its rope theta/local theta (the
+    cos/sin table is built host-side from the manifest, so the model's own
+    frequencies belong in its manifest even though the kernels are the base's).
 
     `vocab` is the field that must NOT come from the model. A set built for a
     padded vocabulary serves a narrower head (the pack zero-fills the rest), but
@@ -3748,6 +3708,8 @@ def sibling_spec(base_spec, model_spec):
     return dataclasses.replace(base_spec, num_layers=model_spec.num_layers,
                                layer_types=tuple(model_spec.layer_types),
                                real_vocab=model_spec.real_vocab,
+                               rope_theta=model_spec.rope_theta,
+                               rope_local_theta=model_spec.rope_local_theta,
                                extra={**base_spec.extra, **model_spec.extra})
 
 
@@ -3763,7 +3725,9 @@ def sibling_open_kernels(model_dir, roots, quiet=False, prefer=None):
     a model that runs today.
 
     The manifest is the BASE set's spec with this model's own loop: its depth,
-    its layer sequence and its tokenizer's id count. Everything else stays the
+    its layer sequence, its tokenizer's id count and its host-side rope law
+    (theta/local theta -- the cos/sin table is host-built from the manifest).
+    Everything else stays the
     base's, and `vocab` most of all -- that is the row count the head kernel was
     COMPILED for, not a property of the model (the pack zero-fills the rows past
     the model's own). Writing the model's own vocab here would hand the engine a
@@ -5054,7 +5018,7 @@ def install_bundle(args, source, dir_name, modelscope=False):
 
     A bundle is neither a q4nx container nor a GGUF -- it is what `q4nx-build
     --open-diffusion` writes and what `oflm image` replays -- so it gets its own path:
-    copy (or fetch) its files, register it with the official `flux2-klein` entry as the
+    copy (or fetch) its files, register it with the template `flux2-klein` entry as the
     template, and link the kernel set whose layout hash matches. Returns the tag.
     """
     system_list = Path(args.system_list) if args.system_list else find_system_model_list()
@@ -5175,12 +5139,12 @@ def main():
                          "or local directory. Omitted with --lora: fold into the installed klein bundle.")
     ap.add_argument("--tag", help="Registry tag (default: derived from the repo name, e.g. qwen3.5-claude:9b)")
     ap.add_argument("--name", help="Install under a custom tag (e.g. my-finetune:3b). Overrides --tag.")
-    ap.add_argument("--family", help="details.family for engine dispatch (default: from matching official entry)")
+    ap.add_argument("--family", help="details.family for engine dispatch (default: derived from the model's weights)")
     ap.add_argument("--config", help="your settings.json to update (default: $OFLM_SETTINGS_PATH, or next to the models directory)")
     ap.add_argument("--models-root", help="models directory (default: $OFLM_MODEL_PATH or ~/.config/oflm/models)")
     ap.add_argument("--xclbin-dir", help="user xclbins directory (default: ~/.config/oflm/xclbins)")
-    ap.add_argument("--xclbin-from", help="official model directory name to link xclbins from (default: best match, e.g. Qwen3.6-35B-A3B-NPU2)")
-    ap.add_argument("--system-list", help="official model_list.json used for defaults (default: auto-detect)")
+    ap.add_argument("--xclbin-from", help="installed kernel set to link xclbins from (default: the set serving this geometry, e.g. Qwen3.6-35B-A3B-NPU2)")
+    ap.add_argument("--system-list", help="shipped model_list.json for template defaults only, never a kernel route (default: auto-detect)")
     ap.add_argument("--modelscope", action="store_true", help="Treat REPO as a ModelScope repo id (implied by www.modelscope.ai/.cn URLs)")
     ap.add_argument("--open-kernels", help="open kernel set for this model (a directory holding manifest.json); default: the installed set whose manifest spec_hash matches")
     ap.add_argument("--no-xclbin", action="store_true", help="Do not create the xclbins symlink (nor the open-kernels link, unless --open-kernels is given)")
@@ -5553,21 +5517,19 @@ def main():
         # carries `npue_design_family` + the safetensors file list, and the engine
         # routes by the EXACT registered tag -- so default the tag to that entry
         # rather than deriving a numeric size these repos (bge-base:en-v1.5) lack.
-        official = match_npue_official(system_registry, family, dir_name)
-        if not official:
+        template = match_npue_template(system_registry, family, dir_name)
+        if not template:
             raise SystemExit(
-                f"No official entry found for npue-embedding family '{family}' "
+                f"No shipped-list template entry found for npue-embedding family '{family}' "
                 f"(repo '{dir_name}'). The npue_design_family metadata is required; "
                 "pass --tag if the model is a known variant.")
-        base_entry = official[3]
-        official_note = None
-        src_tag = f"{official[1]}:{official[2]}"
+        base_entry = template[3]
         xclbin_source = base_entry.get("name")
-        tag = f"{official[1]}:{official[2]}" if not args.tag else args.tag
+        tag = f"{template[1]}:{template[2]}" if not args.tag else args.tag
         bucket, size_token = tag.split(":", 1)
         size_value = base_entry.get("size") or size_from_tag(tag)
         if gguf_mode:
-            # The official entry's `size` is its safetensors checkpoint (438 MB
+            # The template entry's `size` is its safetensors checkpoint (438 MB
             # for bge-base); the install is one GGUF (118 MB). Report the file
             # that is actually on disk.
             size_value = (gguf_byte_size(None if local_dir else repo, modelscope,
@@ -5587,8 +5549,14 @@ def main():
             gguf_mode = False
             gguf_name = None
     else:
-        official = match_official_entry(system_registry, dir_name)
-        base_entry = official[3] if official else None
+        # The shipped list is a template source only (registry-entry defaults
+        # for a model it names exactly) -- never a kernel route. Kernels come
+        # from the installed set that serves this geometry (geom_set above);
+        # there is no "template match" to fall back to, nearest-size or
+        # otherwise: a Llama and a CPM of one geometry link the SAME installed
+        # set, whichever model it was built for, and neither builds the other.
+        template = match_template_entry(system_registry, dir_name)
+        base_entry = template[3] if template else None
         try:
             tag = derive_tag(dir_name, args.tag)
         except SystemExit:
@@ -5616,20 +5584,19 @@ def main():
             tag = derive_tag(dir_name, None, size_guess)
         bucket, size_token = tag.split(":", 1)
         size_value = (base_entry or {}).get("size") or size_from_tag(tag)
-        official, official_note = resolve_official(system_registry, dir_name, family, size_value)
-        base_entry = official[3] if official else None
-        src_tag = f"{official[1]}:{official[2]}" if official else None
-        if whisper_model and official:
-            # The open whisper engine's kernel discovery keys off the official
-            # entry's name (xclbins/<name>/open_kernels) and routes by tag the
-            # way npue_embed does, so a whisper model installs as its official
-            # tag, not a slug derived from the quant repo's name.
-            tag = src_tag
+        tmpl_tag = f"{template[1]}:{template[2]}" if template else None
+        if whisper_model and template:
+            # The open whisper engine's kernel discovery keys off the shipped
+            # set's name (xclbins/<name>/open_kernels) and routes by tag the
+            # way npue_embed does, so a whisper model installs under the
+            # template tag its set ships with, not a slug from the quant repo.
+            tag = tmpl_tag
             bucket, size_token = tag.split(":", 1)
-        # A set whose KERNELS match this model's geometry is the right answer, and
-        # resolve_official's last resort -- the nearest official size -- is not: a
-        # Qwen3-14B model was being handed Qwen3-8B's kernels because the registry
-        # has no 14B entry, which is a wrong link, not a small one.
+        # A set whose KERNELS match this model's geometry is the only right
+        # answer. There is no nearest-size fallback: a Qwen3-14B model handed
+        # Qwen3-8B's kernels because a list has no 14B entry is a wrong link,
+        # not a small one. The template name is a label for the legacy
+        # per-model (closed/q4nx) sets only; open sets route by geom_set.
         xclbin_source = args.xclbin_from or geom_set or (base_entry or {}).get("name")
 
     # ---- the GGUF-direct gate: the engine must read model.gguf AND the linked
@@ -5701,7 +5668,7 @@ def main():
                         geom_notes = []
                         built_set = geom_set
                         # The closed set for this size does not exist (we just built the
-                        # open one), so do not link the nearest official size's xclbins
+                        # open one), so do not link the nearest template size's xclbins
                         # under this model: a GGUF model runs on the open kernels, and a
                         # symlink to a different geometry would be a lie in the registry.
                         xclbin_source = geom_set
@@ -5715,12 +5682,9 @@ def main():
 
     if not args.dry_run:
         if built_set:
-            # The registry's nearest entry is only the model's template here (size,
+            # The shipped list's entry is only the model's template here (size,
             # details); the kernels are the set this install just built.
             log(f"[INFO] xclbins from the set built for this model ({built_set})")
-        elif official:
-            note = f" ({official_note})" if official_note else ""
-            log(f"[INFO] xclbins from {src_tag}{note}")
         elif geom_set:
             # The GEOMETRY matched an installed set, and that is where the kernels come from
             # (`xclbin_source` already prefers it). The registry is a suggestion list, not
@@ -5735,7 +5699,14 @@ def main():
         print(f"repo directory : {dir_name}")
         print(f"tag            : {tag}")
         print(f"details.family : {family}")
-        print(f"official match : {src_tag or '(none)'}")
+        # The kernel match is an INSTALLED set serving this geometry -- the
+        # only match that exists. Its name is a label (whichever model it was
+        # built for); a same-geometry model links it without building its own.
+        _kset = geom_set or (gguf_kernel_dir.parent.name if gguf_kernel_dir else None)
+        if _kset:
+            print(f"kernel set     : {_kset} (installed, by geometry)")
+        else:
+            print(f"kernel set     : {xclbin_source or '(none)'}")
         print(f"xclbin source  : {xclbin_source or '(none)'}")
         if gguf_mode and not npue_embed:
             shards = "" if len(gguf_installed) <= 1 else f" (+{len(gguf_installed) - 1} shards)"
@@ -5993,7 +5964,7 @@ def main():
     # the family's converted container (Nanbeige4.1-3B-NPU2), which is the repo
     # the kernels came from.
     _chain = list(get_base_chain())
-    _off_repo = official_repo_id(base_entry, system_registry)
+    _off_repo = template_repo_id(base_entry, system_registry)
     if _off_repo and _off_repo not in _chain:
         _chain.append(_off_repo)
     if not whisper_model and not npue_embed:
@@ -6056,7 +6027,7 @@ def main():
             log(f"[INFO] removed {len(stale)} stale .npue container(s); "
                 "the model repacks on first load")
     if npue_embed:
-        # build_entry copies npue_design_family / details / label from the official
+        # build_entry copies npue_design_family / details / label from the template
         # entry, but blanks `url`; restore it so the .npue packer attributes the
         # weights to their source repository (a licensing statement, not optional).
         entry["url"] = base_entry.get("url") or f"https://huggingface.co/{repo}"
@@ -6099,7 +6070,7 @@ def main():
                 quiet=args.quiet,
             )
 
-    # Open kernels: keyed by this model's spec, not by an official model name.
+    # Open kernels: keyed by this model's spec, not by an template model name.
     # NPU-embedding uses the npue_design_family design set (already installed),
     # not the chat-model open-kernel link, so it is skipped here; whisper does
     # the same by discovering its own set.

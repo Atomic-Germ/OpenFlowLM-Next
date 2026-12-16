@@ -61,6 +61,12 @@ class FamilyPackage:
     tensors: list[Any] = field(default_factory=list)
     catalogue: dict[str, Any] = field(default_factory=dict)
 
+    # research provenance (the --research stage): {paper, source_repo, found_via}.
+    # `paper` is the arXiv/paper link heuristically found on the representative
+    # model's repo -- provenance for the human/model doing the port, never a
+    # gate: any plausible link is acceptable, and null is acceptable too.
+    research: dict[str, Any] = field(default_factory=dict)
+
     # the missing data
     delta: dict[str, Any] = field(default_factory=dict)
 
@@ -96,7 +102,7 @@ class FamilyPackage:
         d = asdict(self)
         # Elide empty sections so a rename package is just identity + derived.
         for key in ("model_type", "name_prefixes", "base_reasons", "gguf_keys", "tensors",
-                    "catalogue", "delta", "recipe", "designs"):
+                    "catalogue", "research", "delta", "recipe", "designs"):
             if not d[key]:
                 d.pop(key, None)
         if not d.get("delta") and "delta" in d:
@@ -123,6 +129,13 @@ def validate(pkg: FamilyPackage) -> None:
                                f"(have keys/overrides/new_tensors/extra)")
     if not isinstance(delta.get("extra", {}), dict):
         raise PackageError("delta.extra must be an object")
+    research = pkg.research or {}
+    if not isinstance(research, dict):
+        raise PackageError("research must be an object")
+    unknown_r = sorted(set(research) - {"paper", "source_repo", "found_via"})
+    if unknown_r:
+        raise PackageError(f"research has unknown field(s) {unknown_r} "
+                           "(have paper/source_repo/found_via)")
     for entry in pkg.delta_keys():
         unknown = sorted(set(entry) - set(_DELTA_KEY_FIELDS))
         if unknown:
@@ -169,14 +182,15 @@ def from_parts(*, family: str, architecture: str, base: str, geometry: dict[str,
                model_type: str = "", name_prefixes: list[str] | None = None,
                catalogue: dict[str, Any] | None = None,
                delta: dict[str, Any] | None = None,
-               recipe: str = "", designs: str = "") -> FamilyPackage:
+               recipe: str = "", designs: str = "",
+               research: dict[str, Any] | None = None) -> FamilyPackage:
     """Build a package from the emit step's derived facts + an empty delta."""
     return FamilyPackage(
         family=family, architecture=architecture, base=base, model_type=model_type,
         name_prefixes=list(name_prefixes or []), geometry=geometry,
         gguf_keys=gguf_keys, tensors=tensors, base_reasons=list(base_reasons),
         catalogue=dict(catalogue or {}), delta=dict(delta or {}),
-        recipe=recipe, designs=designs,
+        recipe=recipe, designs=designs, research=dict(research or {}),
     )
 
 
@@ -191,6 +205,7 @@ def render_research(pkg: FamilyPackage, weight_file: str = "") -> str:
         f"- family: `{pkg.family}`",
         f"- base / nearest recipe: `{pkg.base or '(none)'}`",
         f"- weight file: `{weight_file or '(not recorded)'}`",
+        f"- paper: {pkg.research.get('paper') or '(none found)'}",
         f"- tensors: {len(pkg.tensors)}",
         "",
         "## Nearest recipe",

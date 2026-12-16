@@ -21,7 +21,8 @@ def rms_norm(x: np.ndarray, eps: float) -> np.ndarray:
 def norm_rope(x: np.ndarray, w: np.ndarray, cs: np.ndarray, eps: float,
               qk_norm: bool, post: bool, interleaved: bool = False,
               pair: int | None = None) -> np.ndarray:
-    """rms(q) * w, then the rotation over the first rotary_dim dims.
+    """rms(q), the rotation over the first rotary_dim dims, and rms(q) * w with
+    the weight multiply on one side of the rotation or the other.
 
     `cs` is [cos(ROT/2) | sin(ROT/2)] as the host sends it -- pair-ordered under
     both pairing laws. Half-split (the default): the pair (j, j + ROT/2) turns
@@ -33,8 +34,12 @@ def norm_rope(x: np.ndarray, w: np.ndarray, cs: np.ndarray, eps: float,
     there) while the record holds only ROT/2 cos / sin.
     """
     y = np.asarray(x, np.float64).copy()
-    if qk_norm and not post:
-        y = rms_norm(y, eps) * np.asarray(w, np.float64)
+    # The RMS always applies under qk_norm (attn.h's norm_rope); `post` only
+    # moves where the weight multiplies, from before the rotation to after it.
+    if qk_norm:
+        y = rms_norm(y, eps)
+        if not post:
+            y = y * np.asarray(w, np.float64)
     rot = len(cs)                     # cs is [cos(ROT/2) | sin(ROT/2)]: ROT entries
     half = rot // 2                   # pair j turns by the angle at j, either law
     step = pair if (pair is not None and pair > 0) else half

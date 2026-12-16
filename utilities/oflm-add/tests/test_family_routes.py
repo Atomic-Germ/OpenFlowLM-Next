@@ -17,9 +17,9 @@ REGISTRY = {
 }
 
 
-def test_family_of_official_names_the_registry_family():
-    assert oflm_add.family_of_official(REGISTRY, "Qwen3.5-9B-NPU2") == "qwen3.5"
-    assert oflm_add.family_of_official(REGISTRY, "Nope-NPU2") is None
+def test_family_of_template_names_the_registry_family():
+    assert oflm_add.family_of_template(REGISTRY, "Qwen3.5-9B-NPU2") == "qwen3.5"
+    assert oflm_add.family_of_template(REGISTRY, "Nope-NPU2") is None
 
 
 def test_a_finetune_inherits_the_family_of_the_model_it_is_built_on():

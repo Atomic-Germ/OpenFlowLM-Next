@@ -229,6 +229,7 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                  (128, 32, 4, 128, False, False, False, False),  # yi-9bx2-moe-i1-gguf (the attention gate, designs/attn/probe_dense.py)
                  (64, 16, 16, 64, False, False, False, True),    # qwen1.5-0.5b-gguf (the attention gate, designs/attn/probe_dense.py)
                  (64, 64, 8, 64, False, False, False, False),    # gpt-oss-20b-gguf (whole-layer gate, designs/gptoss/check_layer.py)
+                 (128, 16, 4, 128, True, False, True, False),    # hy-mt1.5-1.8b-gguf (the attention gate, designs/attn/probe_dense.py)
                  keys=("head_dim", "num_heads", "num_kv_heads", "rotary_dim",
                        "qk_norm", "attn_gate", "qk_norm_post_rope", "qkv_bias"),
                  # the MoE and Qwen3.5 recipes predate the post-RoPE and bias knobs and never set them
@@ -296,7 +297,7 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                   "then 4096 (the 9B) and 1024 (the 0.8B) with the rest of that family, 5120 with "
                   "the 27B"),
     Template("lm_head_q4", "designs/lm_head_q4/lm_head_q4.py",
-             {"K": values(1024, 2048, 2560, 3072, 3840, 4096, 5120, 768, 1536, 5376, 6144, 7168), "vocab": multiple_of(64)},  # qwen3-14b (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # amd-llama-350m-upgraded-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # lfm2-700m-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # gemma-3-27b-it-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # codestral-22b-v0.1-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # yi-1.5-34b-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)
+             {"K": values(1024, 2048, 2560, 3072, 3840, 4096, 5120, 768, 1536, 5376, 6144, 7168, 8192), "vocab": multiple_of(64)},  # qwen3-14b (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # amd-llama-350m-upgraded-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # lfm2-700m-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # gemma-3-27b-it-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # codestral-22b-v0.1-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # yi-1.5-34b-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)  # qwen1.5-72b-chat-gguf (utilities/op-gate.py: the lm_head_q4 fixture at this geometry)
              note="the q4 head is the gemv_q4 kernel with lm_head_q8's uneven band split; validated per K"),
 ]}
 

@@ -51,6 +51,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
@@ -721,10 +722,127 @@ def architecture_signals(facts: GGUFFacts) -> list[str]:
     return out
 
 
+_ARXIV_PATTERNS = (
+    re.compile(r"arxiv\.org/(?:abs|pdf)/([0-9]{4}\.[0-9]{4,5})"),
+    re.compile(r"arxiv\.org/(?:abs|pdf)/([a-z\-]+/[0-9]{7})"),
+    re.compile(r"\barxiv[:\s]+([0-9]{4}\.[0-9]{4,5})\b", re.I),
+    re.compile(r"\barxiv[:\s]+([a-z\-]+/[0-9]{7})\b", re.I),
+)
+
+
+def _arxiv_from_text(text: str) -> str | None:
+    """The most-mentioned arXiv id in `text` (ties: earliest). A repo README
+    that links arXiv at all is overwhelmingly linking its own paper, so this
+    needs no corroboration -- provenance for the port, never a gate."""
+    best: tuple[int, int, str] | None = None
+    for pat in _ARXIV_PATTERNS:
+        for m in pat.finditer(text):
+            cand = (sum(1 for _ in pat.finditer(text)), -m.start(), m.group(1))
+            if best is None or cand[:2] > best[:2]:
+                best = cand
+    return f"https://arxiv.org/abs/{best[2]}" if best else None
+
+
+def find_paper_link(repo: str, args: argparse.Namespace) -> dict[str, Any]:
+    """Best-effort paper hunt for the --research stage: the representative
+    model's own repo is the only source consulted. Returns the package's
+    `research` object; `paper` is None (found_via "none") when nothing
+    plausible was found -- the stage proceeds regardless."""
+    out: dict[str, Any] = {"paper": None, "source_repo": repo, "found_via": "none"}
+
+    def consider(text: str, via: str) -> bool:
+        url = _arxiv_from_text(text)
+        if url:
+            out.update(paper=url, found_via=via)
+            return True
+        return False
+
+    local = Path(repo) if repo and Path(repo).is_dir() else None
+    if local is not None:
+        readme = local / "README.md"
+        if readme.is_file():
+            try:
+                if consider(readme.read_text(encoding="utf-8", errors="replace"), "readme"):
+                    return out
+            except OSError:
+                pass
+    if repo and "/" in repo and not local:
+        # HF model-card frontmatter first (cardData), then the raw README.
+        try:
+            with urllib.request.urlopen(
+                    f"https://huggingface.co/api/models/{repo}", timeout=15) as r:
+                card = json.loads(r.read().decode("utf-8", errors="replace"))
+            if consider(json.dumps(card.get("cardData") or {}), "model_card"):
+                return out
+        except Exception:  # noqa: BLE001 - offline / gated: best-effort only
+            pass
+        try:
+            with urllib.request.urlopen(
+                    f"https://huggingface.co/{repo}/raw/main/README.md", timeout=15) as r:
+                if consider(r.read().decode("utf-8", errors="replace"), "readme"):
+                    return out
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+def research_handoff(work: Path, family_name: str, recipe_name: str,
+                     research: dict[str, Any], repo: str, pkg_path: Path,
+                     research_path: str) -> Path:
+    """Scaffold the design-contrib dir and print the neon handoff.
+
+    The scaffold is deliberately minimal: a HANDOFF.md naming the one thing
+    only the dev/model can supply (the arithmetic), plus a copy of the nearest
+    recipe as the starting point when one exists by that name. Everything
+    else stays with the tool -- the resume command re-enters this same front
+    door, which installs the contribution and runs the size pipeline."""
+    scaffold = work / "design-contrib" / family_name
+    scaffold.mkdir(parents=True, exist_ok=True)
+    recipe_src = ROOT / "open_kernels" / "recipes" / f"{recipe_name}.py"
+    copied = ""
+    if recipe_src.is_file():
+        shutil.copyfile(recipe_src, scaffold / f"{family_name}.py")
+        copied = (f"a copy of the nearest recipe (`{recipe_src.name}`) as your "
+                  f"starting point — edit its arithmetic; do not rename it away\n")
+    paper = research.get("paper") or "(none found — proceed from the GGUF arithmetic signals)"
+    (scaffold / "HANDOFF.md").write_text(
+        f"# Handoff: new family `{family_name}`\n\n"
+        f"- representative repo: `{repo}`\n"
+        f"- paper: {paper} (found via {research.get('found_via')})\n"
+        f"- nearest recipe: `{recipe_name}`\n"
+        f"- family package: `{pkg_path}`\n"
+        f"- build report: `{research_path}`\n\n"
+        f"You supply ONLY the arithmetic {family_name} needs that "
+        f"`{recipe_name}` does not explain: edit `{family_name}.py` here"
+        + (f" ({copied})" if copied else " (starting from the nearest recipe)\n")
+        + "and add any new designs under `designs/`.\n\n"
+        f"Resume through the same front door:\n\n"
+        f"    oflm dev build-new-family {repo} --design-contrib {scaffold} "
+        f"--family {family_name}\n\n"
+        "Everything else — spec derivation, gates, catalogue, export,\n"
+        "registration — is the tool's job. Do not hand-place specs,\n"
+        "catalogue entries or recipe files anywhere else.\n",
+        encoding="utf-8")
+    resume = (f"oflm dev build-new-family {repo} --design-contrib {scaffold} "
+              f"--family {family_name}")
+    bar = "═" * 64
+    print(f"\n╔{bar}╗\n"
+          f"  HANDOFF — new family `{family_name}` (nearest recipe `{recipe_name}`)\n"
+          f"  paper: {paper}\n"
+          f"  You supply ONLY the arithmetic: edit the scaffold at\n"
+          f"    {scaffold}\n"
+          f"  Then resume through this same front door:\n"
+          f"    {resume}\n"
+          f"  Spec, gates, catalogue, export and registration are the tool's.\n"
+          f"╚{bar}╝\n", flush=True)
+    return scaffold
+
+
 def write_research(work: Path, facts: GGUFFacts, derived: Derived,
                    base: str, install_target: str, recipe: str = "",
                    recipe_reasons: list[str] | None = None,
-                   built: bool = False) -> Path:
+                   built: bool = False,
+                   research: dict[str, Any] | None = None) -> Path:
     """The build report: what recipe was extended, what matched, what to verify."""
     work.mkdir(parents=True, exist_ok=True)
     meta = facts.trimmed_kv()
@@ -753,6 +871,8 @@ def write_research(work: Path, facts: GGUFFacts, derived: Derived,
             pass
     if facts.arch:
         refs.append(f"https://github.com/ggml-org/llama.cpp/search?q={facts.arch}&type=code")
+    if (research or {}).get("paper"):
+        refs.insert(0, research["paper"])
 
     lines = [
         f"# Build report: {facts.arch or facts.family}",
@@ -765,6 +885,7 @@ def write_research(work: Path, facts: GGUFFacts, derived: Derived,
         f"- `general.size_label`: `{facts.size_label or '(none)'}`",
         f"- tensors: {len(facts.tensors)}; candidate spec: `{derived.path or '(not written)'}`",
         f"- nearest recipe: `{recipe or '(none)'}`",
+        f"- paper: {(research or {}).get('paper') or '(none found)'}",
         f"- built: **{'yes' if built else 'no'}**",
         "",
         "## Nearest recipe",
@@ -1656,6 +1777,9 @@ def consume_package(args: argparse.Namespace, add) -> int:
     """
     fp = load_family_package()
     pkg = fp.load(args.package)
+    if pkg.research.get("paper"):
+        print(f"-- family package ({pkg.family}): paper {pkg.research['paper']} "
+              f"(via {pkg.research.get('found_via')}, from {pkg.research.get('source_repo')})")
     if pkg.delta_keys() or pkg.delta_overrides() or pkg.delta_new_tensors():
         raise StageError(
             f"family package {pkg.family!r}: the key-map / override / new-tensor delta is not "
@@ -1736,6 +1860,14 @@ def main() -> int:
     ap.add_argument("--design-ref", default="",
                     help="a git ref (commit/branch) holding the contribution, e.g. "
                          "FETCH_HEAD from the PR fork; extracted into the work dir")
+    ap.add_argument("--research", action="store_true",
+                    help="producer stage for a genuinely new family: on the would_extend "
+                         "path, heuristically find the representative repo's paper link, "
+                         "record it in the package's research frontmatter + RESEARCH.md, "
+                         "scaffold a design-contrib dir from the nearest recipe, print "
+                         "the handoff, and stop. Resume by re-running this command with "
+                         "--design-contrib <scaffold>. No-op (with a note) when no new "
+                         "family is needed")
     ap.add_argument("--family", default="", help="the recipe to build against. For an unknown "
                     "architecture this overrides the nearest recipe chosen by geometry; also "
                     "the conservative oflm add hint")
@@ -1836,6 +1968,9 @@ def main() -> int:
     name_only = False
     recipe_ok, _recipe_reason = recipe_facts(derived.family)
     needs_family = (not recipe_ok) or (derived.status == "error" and not derived.family)
+    if args.research and not needs_family:
+        print("-- research: not needed (a recipe already owns this architecture); "
+              "continuing on the normal path", flush=True)
     if needs_family:
         # No recipe owns this architecture. Read the model's own weights, pick
         # the nearest existing recipe, build a candidate spec against it and go
@@ -1910,10 +2045,15 @@ def main() -> int:
                     print(f"   candidate spec {display(p)} (from the GGUF's standard keys)",
                           flush=True)
                 base = facts.base_model or (bases[0] if bases else "")
+                research_info = find_paper_link(repo, args) if args.research else {}
+                if args.research:
+                    print(f"   research: paper {research_info.get('paper') or '(none found)'} "
+                          f"(via {research_info.get('found_via')})", flush=True)
                 research = str(write_research(tmp, facts, derived, base, install_target,
                                               recipe=recipe_name,
                                               recipe_reasons=recipe_reasons,
-                                              built=not args.dry_run))
+                                              built=not args.dry_run,
+                                              research=research_info or None))
                 print(f"   build report {display(Path(research))}", flush=True)
                 family_name = (args.family_name
                                or slugify(facts.arch or derived.arch or "model"))
@@ -1935,11 +2075,20 @@ def main() -> int:
                         tensors=facts.tensors,
                         base_reasons=recipe_reasons,
                         model_type=model_type,
-                        name_prefixes=list(facts.name_prefixes))
+                        name_prefixes=list(facts.name_prefixes),
+                        research=research_info or None)
                     pkg_path = pkg.save(manifest, tmp / f"{family_name}.json")
                     print(f"   family package {display(pkg_path)} "
                           f"(the contribution artifact; fill `delta` for any arithmetic "
                           f"the base recipe does not explain)", flush=True)
+                    if args.research:
+                        # The handoff: scaffold + neon banner, then STOP. The dev/model
+                        # supplies only the arithmetic; the resume invocation re-enters
+                        # this same front door with --design-contrib and the tool does
+                        # SPEC -> BUILD -> GATE -> CATALOGUE -> REBUILD -> REGISTER.
+                        research_handoff(tmp, family_name, recipe_name,
+                                         research_info, repo, pkg_path, research)
+                        return 0
         if name_only and not args.dry_run:
             print("-- probe: what oflm add would do (the alias now resolves)", flush=True)
             probe = probe_install(args, install_target)

@@ -876,6 +876,12 @@ a chat model can run in the same process). An `NpuEmbeddings` GGUF (`bert` /
 `embed-gemma` reads the GGUF through the existing bf16 kernels. Nomic declares
 named task prompts, so pass `--prompt-name` when serving it.
 
+> **Deep dive:** [Adding Models](/docs/instructions/add/) — how the installer
+> reads geometry from the weights, selects and verifies the GGUF, links the
+> one kernel set that serves the geometry, and what `oflm pack` still does.
+> Building kernels and onboarding new families/sizes is
+> [Developer Tools: `oflm dev`](/docs/instructions/dev/).
+
 ### 🏷️ Print the Version
 
 ```shell

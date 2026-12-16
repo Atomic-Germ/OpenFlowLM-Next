@@ -1,5 +1,0 @@
-{
-  "bos_token": "<|startoftext|>",
-  "eos_token": "<|im_end|>",
-  "pad_token": "<|pad|>"
-}

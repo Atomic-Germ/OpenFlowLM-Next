@@ -9,6 +9,10 @@ second. CMake owns the name `clean` (build outputs), so these are separate targe
 
 What counts as scratch: `open_kernels/.staging_*` (a per-run copy of designs/), the
 diffusion's `build/dit-kernels`, and `build/attn-gate` (the attention gate's artifacts).
+`build/dit-kernels` is scratch, not cache: the retained record of a diffusion build is
+the shipped manifest in `src/xclbins/<family>/open_kernels/`, which the exporter
+recognises as current without the scratch (rebuilding any stream whose sources
+changed). Removing it therefore never forces a rebuild by itself.
 `--sets` adds `src/xclbins/*`, the exported sets -- that is the "rebuild every kernel from
 the cached design builds" case, and it is why it is a separate target.
 

@@ -176,6 +176,16 @@ EXPECTED = {
     "jev-style-2b-decision-v3-gguf": "Jev-Style-2B-Decision-v3-GGUF-NPU2",
     "m7-7b-gguf": "M7-7b-GGUF-NPU2",
     "devstral-small-2507_gguf": "Devstral-Small-2507_gguf-NPU2",
+    "qwen3-next-80b-a3b-thinking-gguf": "Qwen3-Next-80B-A3B-Thinking-GGUF-NPU2",
+    "hy-mt1.5-1.8b-gguf": "HY-MT1.5-1.8B-GGUF-NPU2",
+    "hy-mt3-1.8b-gguf": "Hy-MT3-1.8B-GGUF-NPU2",
+    "mathstral-7b-v0.1-gguf": "Mathstral-7B-v0.1-GGUF-NPU2",
+    "mistral-small-3.1-24b-instruct-2503-gguf": "Mistral-Small-3.1-24B-Instruct-2503-GGUF-NPU2",
+    "ministral-8b-instruct-2410-gguf": "Ministral-8B-Instruct-2410-GGUF-NPU2",
+    "mistral-nemo-base-2407-gguf": "Mistral-Nemo-Base-2407-GGUF-NPU2",
+    "meta-llama-3.1-8b-instruct-gguf": "Meta-Llama-3.1-8B-Instruct-GGUF-NPU2",
+    "muse-12b-gguf": "Muse-12B-GGUF-NPU2",
+    "qwen3.5-4b-base-gguf": "Qwen3.5-4B-Base-GGUF-NPU2",
 }
 
 
