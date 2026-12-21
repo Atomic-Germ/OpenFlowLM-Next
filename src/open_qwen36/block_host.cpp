@@ -287,7 +287,7 @@ void deltanet_block(const DeltaGeom& g, const float* qkv, const float* z, const 
     auto* conv_fp32 = static_cast<float*>(history);
     const auto tp0 = std::chrono::steady_clock::now();
     const size_t dim = g.head_dim, key_w = g.key_heads * dim, vw = g.value_heads * dim, nch = 2 * key_w + vw;
-    if (g.value_heads % g.key_heads || g.t_real > g.T || g.s_rows < dim || g.lanes < g.value_heads)
+    if (!g.key_heads || !g.value_heads || g.value_heads % g.key_heads || g.t_real > g.T || g.s_rows < dim || g.lanes < g.value_heads)
         throw std::runtime_error("open_qwen36: deltanet_block: inconsistent geometry");
     const size_t R = g.t_real;
     const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(dim));
@@ -306,6 +306,7 @@ void deltanet_block(const DeltaGeom& g, const float* qkv, const float* z, const 
         if (g.conv_f32) tape->conv_state0_f32.assign(conv_fp32, conv_fp32 + pre * nch);
         else tape->conv_state0.assign(conv_state, conv_state + pre * nch);
         tape->S0.assign(S, S + g.value_heads * g.s_rows * dim);
+        tape->key_head_tiled = g.key_head_tiled;
     }
     std::vector<float> carry(pre * nch);
     for (size_t r = 0; r < pre; ++r)
@@ -401,8 +402,9 @@ void deltanet_block(const DeltaGeom& g, const float* qkv, const float* z, const 
     for (long long h = 0; h < static_cast<long long>(g.value_heads); ++h) {
         std::vector<float> tv(dim), delta(dim), o(dim), on(dim);
         float* Sh = S + h * g.s_rows * dim;
+        const size_t kh = g.key_head_tiled ? h % g.key_heads : h / (g.value_heads / g.key_heads);
         for (size_t t = 0; t < R; ++t) {
-            delta_token(dim, Sh, Kk.data() + t * key_w + (h % g.key_heads) * dim, Q.data() + t * key_w + (h % g.key_heads) * dim,
+            delta_token(dim, Sh, Kk.data() + t * key_w + kh * dim, Q.data() + t * key_w + kh * dim,
                         V.data() + t * vw + h * dim, decay[t * g.value_heads + h], beta[t * g.value_heads + h],
                         tv.data(), delta.data(), o.data());
             for (size_t j = 0; j < dim; ++j) o[j] *= inv_sqrt;
@@ -424,7 +426,8 @@ void deltanet_rollback(const DeltaGeom& g, const DeltaTape& tape, size_t k, cons
                        void* history, float* S) {
     const size_t dim = g.head_dim, key_w = g.key_heads * dim, vw = g.value_heads * dim, nch = 2 * key_w + vw;
     const size_t pre = g.taps - 1;
-    if (!g.key_heads || g.value_heads % g.key_heads || g.s_rows < dim || g.t_real != tape.t_real ||
+    if (!g.key_heads || !g.value_heads || g.value_heads % g.key_heads || g.s_rows < dim || g.t_real != tape.t_real ||
+        g.key_head_tiled != tape.key_head_tiled ||
         k > tape.t_real || g.conv_f32 != tape.conv_f32 ||
         (g.conv_f32 ? (tape.conv_state0_f32.size() != pre * nch || !tape.conv_state0.empty())
                     : (tape.conv_state0.size() != pre * nch || !tape.conv_state0_f32.empty())) ||
@@ -442,10 +445,11 @@ void deltanet_rollback(const DeltaGeom& g, const DeltaTape& tape, size_t k, cons
 #pragma omp parallel for
     for (long long hh = 0; hh < static_cast<long long>(g.value_heads); ++hh) {
         const size_t h = static_cast<size_t>(hh);
+        const size_t kh = g.key_head_tiled ? h % g.key_heads : h / (g.value_heads / g.key_heads);
         std::vector<float> tv(dim), delta(dim);
         float* Sh = S + h * g.s_rows * dim;
         for (size_t t = 0; t < k; ++t)
-            delta_token(dim, Sh, tape.key.data() + t * key_w + (h % g.key_heads) * dim, nullptr,
+            delta_token(dim, Sh, tape.key.data() + t * key_w + kh * dim, nullptr,
                         tape.val.data() + t * vw + h * dim, tape.decay[t * g.value_heads + h],
                         tape.beta[t * g.value_heads + h], tv.data(), delta.data(), nullptr);
     }
@@ -567,6 +571,35 @@ int argmax_bf16_row(const float* p, size_t n) {
     return best;
 }
 
+namespace {
+constexpr size_t score_lanes = 8;
+constexpr size_t score_dim = 256;
+
+bool ordered_score_available() {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(_MSC_VER)
+    return __builtin_cpu_supports("avx2");
+#else
+    return false;
+#endif
+}
+
+// K is [tile][dimension][lane]. A lane always adds dimensions in scalar order.
+void ordered_scores(const float* k, const float* q, size_t count, float scale, float* scores) {
+    const size_t full = count / score_lanes;
+    for (size_t t = 0; t < full; ++t, k += score_dim * score_lanes) {
+        __m256 sum = _mm256_setzero_ps();
+        for (size_t j = 0; j < score_dim; ++j)
+            sum = _mm256_add_ps(sum, _mm256_mul_ps(_mm256_loadu_ps(k + j * score_lanes), _mm256_broadcast_ss(q + j)));
+        _mm256_storeu_ps(scores + t * score_lanes, _mm256_mul_ps(sum, _mm256_set1_ps(scale)));
+    }
+    for (size_t r = full * score_lanes; r < count; ++r) {
+        float sum = 0;
+        for (size_t j = 0; j < score_dim; ++j) sum += k[j * score_lanes + r % score_lanes] * q[j];
+        scores[r] = sum * scale;
+    }
+}
+}  // namespace
+
 void attention_block(const AttnGeom& g, const float* q, const float* k, const float* v, const float* gate,
                      const float* qn, const float* kn, const double* inv_freq, uint16_t* kv, size_t kv_row_elems,
                      float* og) {
@@ -580,13 +613,21 @@ void attention_block(const AttnGeom& g, const float* q, const float* k, const fl
 
     // ---- phase 1: the cache window as floats (old rows from the cache, the block's rows
     // normed, roped, written to the cache in bf16), the block's queries normed and roped
-    std::vector<float> K(rows * kvw), V(rows * kvw), Q(R * qw);
+    const bool packed = g.avx2_scores && g.kv_pair && g.hd == score_dim && rows >= score_lanes && ordered_score_available();
+    const size_t k_rows = packed ? (rows + score_lanes - 1) / score_lanes * score_lanes : rows;
+    std::vector<float> K(k_rows * kvw), V(rows * kvw), Q(R * qw);
+    auto key = [&](size_t row, size_t j) -> float& {
+        if (!packed) return K[row * kvw + j];
+        const size_t head = j / score_dim, dim = j % score_dim;
+        return K[(head * k_rows + row - row % score_lanes) * score_dim + dim * score_lanes + row % score_lanes];
+    };
     for (size_t r = 0; r < g.pos0; ++r)
         for (size_t j = 0; j < kvw; ++j) {
-            K[r * kvw + j] = bf16_to_f32(kv[r * kv_row_elems + j]);
+            float& kr = key(r, j);
+            kr = bf16_to_f32(kv[r * kv_row_elems + j]);
             V[r * kvw + j] = bf16_to_f32(kv[r * kv_row_elems + v_off + j]);
             if (g.kv_pair) {
-                K[r * kvw + j] += bf16_to_f32(kv[r * kv_row_elems + kvw + j]);
+                kr += bf16_to_f32(kv[r * kv_row_elems + kvw + j]);
                 V[r * kvw + j] += bf16_to_f32(kv[r * kv_row_elems + v_off + kvw + j]);
             }
         }
@@ -606,14 +647,15 @@ void attention_block(const AttnGeom& g, const float* q, const float* k, const fl
             const uint16_t kb = f32_to_bf16(kh[j]), vb = f32_to_bf16(v[t * kvw + j]);
             kv[p * kv_row_elems + j] = kb;
             kv[p * kv_row_elems + v_off + j] = vb;
-            K[p * kvw + j] = bf16_to_f32(kb);
+            float& kr = key(p, j);
+            kr = bf16_to_f32(kb);
             V[p * kvw + j] = bf16_to_f32(vb);
             if (g.kv_pair) {
-                const uint16_t kl = f32_to_bf16(kh[j] - K[p * kvw + j]);
+                const uint16_t kl = f32_to_bf16(kh[j] - kr);
                 const uint16_t vl = f32_to_bf16(v[t * kvw + j] - V[p * kvw + j]);
                 kv[p * kv_row_elems + kvw + j] = kl;
                 kv[p * kv_row_elems + v_off + kvw + j] = vl;
-                K[p * kvw + j] += bf16_to_f32(kl);
+                kr += bf16_to_f32(kl);
                 V[p * kvw + j] += bf16_to_f32(vl);
             }
         }
@@ -628,12 +670,17 @@ void attention_block(const AttnGeom& g, const float* q, const float* k, const fl
         const size_t kh_off = (h / grp) * g.hd;
         std::vector<float> s(p + 1);
         float mx = -1e30f;
-        for (size_t r = 0; r <= p; ++r) {
-            const float* kr = K.data() + r * kvw + kh_off;
-            float acc = 0;
-            for (size_t j = 0; j < g.hd; ++j) acc += kr[j] * qv[j];
-            s[r] = acc * scale;
-            mx = std::max(mx, s[r]);
+        if (packed) {
+            ordered_scores(K.data() + k_rows * kh_off, qv, p + 1, scale, s.data());
+            for (size_t r = 0; r <= p; ++r) mx = std::max(mx, s[r]);
+        } else {
+            for (size_t r = 0; r <= p; ++r) {
+                const float* kr = K.data() + r * kvw + kh_off;
+                float acc = 0;
+                for (size_t j = 0; j < g.hd; ++j) acc += kr[j] * qv[j];
+                s[r] = acc * scale;
+                mx = std::max(mx, s[r]);
+            }
         }
         double denom = 0;
         for (size_t r = 0; r <= p; ++r) {
@@ -796,6 +843,12 @@ void router_block(size_t T, size_t hid, size_t E, size_t topk, const float* xm, 
         }
         for (size_t s = 0; s < topk; ++s) w[t * topk + s] = static_cast<float>(w[t * topk + s] / wsum);
     }
+}
+
+size_t block_prefill_tokens(size_t pos, size_t n, size_t gt, size_t max_ctx, bool pads_cache) {
+    const size_t tail = n % gt;
+    if (pads_cache && tail && pos + (n - tail) + gt > max_ctx) return n - tail;
+    return n;
 }
 
 }  // namespace host

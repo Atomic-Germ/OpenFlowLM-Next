@@ -15,6 +15,7 @@
 #endif
 #include "model_list.hpp"
 #include "program_args.hpp"
+#include "server/server.hpp"
 
 
 #include "model_downloader.hpp"
@@ -54,15 +55,17 @@ public:
         std::function<void(const json&)> send_response,
         StreamResponseCallback send_streaming_response);
 
-    void handle_generate(const json& request, 
+    void handle_generate(const json& request,
                         std::function<void(const json&)> send_response,
                         StreamResponseCallback send_streaming_response,
-                        std::shared_ptr<CancellationToken> cancellation_token = nullptr);
+                        std::shared_ptr<CancellationToken> cancellation_token = nullptr,
+                        StreamOutcome* outcome = nullptr);
 
     void handle_chat(const json& request,
-                    std::function<void(const json&)> send_response, 
+                    std::function<void(const json&)> send_response,
                     StreamResponseCallback send_streaming_response,
-                    std::shared_ptr<CancellationToken> cancellation_token = nullptr);
+                    std::shared_ptr<CancellationToken> cancellation_token = nullptr,
+                    StreamOutcome* outcome = nullptr);
     
 
     void handle_embeddings(const json& request,
@@ -110,7 +113,8 @@ public:
     void handle_openai_chat_completion(const json& request,
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
-                                      std::shared_ptr<CancellationToken> cancellation_token = nullptr);
+                                      std::shared_ptr<CancellationToken> cancellation_token = nullptr,
+                                      StreamOutcome* outcome = nullptr);
     void handle_openai_audio_transcriptions(const json& request,
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
@@ -118,7 +122,8 @@ public:
     void handle_openai_completion(const json& request,
         std::function<void(const json&)> send_response,
         StreamResponseCallback send_streaming_response,
-        std::shared_ptr<CancellationToken> cancellation_token = nullptr);
+        std::shared_ptr<CancellationToken> cancellation_token = nullptr,
+        StreamOutcome* outcome = nullptr);
     // specs/server-api: SERVER-IMAGES-*
     void handle_openai_images_generations(const json& request,
         std::function<void(const json&)> send_response,
@@ -131,6 +136,11 @@ public:
         std::function<void(const json&)> send_response,
         StreamResponseCallback send_streaming_response);
 
+    /// Thread-safe reader for the selected chat model tag, including after a swap.
+    std::string loaded_model_tag() const;
+    /// The selected tag only when its chat engine is resident.
+    std::string resident_chat_model_tag() const;
+
 private:
     using ModelLoad = openai_compat::ModelLoad;
     /// \param model_field_present the request carried a "model" key. Without it an
@@ -139,11 +149,8 @@ private:
     ModelLoad ensure_model_loaded(const std::string& model_tag, bool model_field_present = false);
     void ensure_asr_model_loaded(const std::string& model_tag);
     void ensure_embed_model_loaded(const std::string& model_tag);
-    /// current_model_tag is written by ensure_model_loaded() on the NPU-queued
-    /// routes and read by GET /api/ps, which is not queued. These two are the
-    /// only way either side touches it across threads (#135).
+    /// The mutex also protects chat-engine pointer changes from unqueued readers.
     void set_current_model_tag(const std::string& tag);
-    std::string loaded_model_tag() const;
     /// The tag an image request names (or --imagemodel's, when it names none), resolved
     /// and checked BEFORE anything is unloaded. Empty json and *tag set, or the 400.
     json resolve_image_model(const json& request, std::string* tag);

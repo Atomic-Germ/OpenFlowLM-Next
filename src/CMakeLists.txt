@@ -319,6 +319,8 @@ file(GLOB HEADERS "include/*.hpp" "runner/*.hpp" "common/*.hpp" "common/*/*.hpp"
 
 list(APPEND SOURCES ${OFLM_CONFIG_SOURCES})
 
+# Startup policy is backend-independent; HRX builds must not include XRT core.hpp.
+list(APPEND SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/open_qwen36/omp_policy.cpp")
 list(APPEND SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/open_embedding/engine.cpp")
 if(NOT OFLM_USE_HRX)
     list(APPEND SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/open_embedding/npu_matmul.cpp")
@@ -1605,6 +1607,16 @@ if(MSVC)
 endif()
 add_test(NAME multipart COMMAND multipart_test)
 
+# Prometheus text and JSON metrics exposition and content negotiation. Header-only; no device.
+add_executable(metrics_test server/metrics_test.cpp)
+target_include_directories(metrics_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include")
+if(MSVC)
+    target_compile_options(metrics_test PRIVATE /EHsc /Zc:__cplusplus /bigobj)
+endif()
+add_test(NAME metrics COMMAND metrics_test)
+
 # OPEN-VISION-IMAGE-READ: the reader's own PNG decoder, against fixtures whose
 # expected RGB24 was computed outside this code. Links NOTHING -- no ffmpeg, no
 # zlib, no device, no weights -- which is the point: it passes on a machine whose
@@ -1850,7 +1862,7 @@ find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
     add_test(NAME oflm_model_registry_merge
         COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_SOURCE_DIR}/utilities/test-model-registry.py"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../utilities/test-model-registry.py"
                 $<TARGET_FILE:oflm> "${CMAKE_CURRENT_SOURCE_DIR}/model_list.json")
 endif()
 if(NOT Python3_EXECUTABLE)
@@ -1858,10 +1870,10 @@ if(NOT Python3_EXECUTABLE)
     message(STATUS "No python3 interpreter found: generate-settings will use 'python3' from PATH")
 endif()
 add_custom_target(generate-settings
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/utilities/scan-settings.py
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../utilities/scan-settings.py
             --source-dir ${CMAKE_CURRENT_SOURCE_DIR}
             > ${CMAKE_BINARY_DIR}/scan-settings.json
-    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/utilities/generate-registry.py
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../utilities/generate-registry.py
             --settings ${CMAKE_CURRENT_SOURCE_DIR}/config/settings.json
             --scan-output ${CMAKE_BINARY_DIR}/scan-settings.json
             --output ${CMAKE_CURRENT_SOURCE_DIR}/config/settings_registry_generated.hpp
