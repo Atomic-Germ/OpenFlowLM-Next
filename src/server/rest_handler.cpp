@@ -797,9 +797,12 @@ void RestHandler::ensure_embed_model_loaded(const std::string& model_tag) {
     // `resolved_tag` rather than `embedding_model_tag`: the latter is now a
     // member (the --embeddingmodel value), and shadowing it here would compile
     // fine while making the two impossible to tell apart at a glance.
-    auto [resolved_tag, auto_embedding_engine] = get_auto_embedding_model(ensure_tag, &this->npu_device_inst);
+    // The entry first: it decides the backend (npue_design_family), so an
+    // installed embedding model under any honest tag routes correctly.
+    auto [new_embedding_model_tag, embedding_model_info] = this->supported_models.get_model_info(ensure_tag);
+    auto [resolved_tag, auto_embedding_engine] = get_auto_embedding_model(
+        new_embedding_model_tag, &this->npu_device_inst, &embedding_model_info);
     this->auto_embedding_engine = std::move(auto_embedding_engine);
-    auto [new_embedding_model_tag, embedding_model_info] = this->supported_models.get_model_info(resolved_tag);
     std::string embedding_model_path = this->supported_models.get_model_path(new_embedding_model_tag);
     try {
         this->auto_embedding_engine->load_model(embedding_model_path, embedding_model_info, this->preemption);

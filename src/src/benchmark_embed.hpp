@@ -302,7 +302,7 @@ inline EmbedBenchResults_t run_embed_benchmarks(const std::string& model_tag,
     // failed as an unknown embedding model. Constructing the backend is cheap
     // -- it stores a tag; load_model() is what opens anything. An unclaimed tag
     // throws from get_auto_embedding_model(); it never returns null.
-    auto [resolved_tag, engine] = get_auto_embedding_model(canonical_tag, &npu_device_inst);
+    auto [resolved_tag, engine] = get_auto_embedding_model(canonical_tag, &npu_device_inst, &model_info);
 
     switch (downloader.is_model_downloaded(resolved_tag)) {
         case ModelDownloader::ModelStatus::Ready:

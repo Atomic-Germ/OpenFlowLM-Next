@@ -192,7 +192,7 @@ EMBEDDING_FAMILIES = {"embed-gemma"}
 # live under <xclbin_root>/xclbins/<npue_design_family>/. The authoritative file
 # list and npue_design_family come from the template model_list.json entry
 # (matched by name); the engine routes by the exact registered tag.
-NPU_EMBED_FAMILIES = {"bge", "nomic", "minilm", "gte"}
+NPU_EMBED_FAMILIES = {"bge", "nomic", "minilm", "gte", "bert"}
 NPU_EMBED_FILES = [
     "config.json", "model.safetensors", "tokenizer.json",
     "tokenizer_config.json", "vocab.txt", "1_Pooling/config.json",
@@ -1316,6 +1316,42 @@ def match_npue_template(system_registry, family, dir_name):
         if common >= 2 and (best is None or common > best[0]):
             best = (common, bucket, sz, info)
     return best
+
+
+def _derive_npue_design(gguf_source):
+    """The BERT design family this GGUF's geometry needs, or None.
+
+    Geometry, not name: (hidden, intermediate, gated-FFN) from the file's own
+    metadata and tensor table -- gated iff a `*.ffn_gate.weight` tensor exists.
+    The table is npu_offload/gemm_rtp/families.json's bfp16 designs; a geometry
+    with no built design returns None and the template path decides."""
+    if gguf_source is None:
+        return None
+    inv = read_gguf_inventory(str(gguf_source))
+    if not inv:
+        return None
+    kv, tensors = inv
+    arch = str(kv.get("general.architecture") or "")
+    hidden = kv.get(f"{arch}.embedding_length")
+    inter = kv.get(f"{arch}.feed_forward_length")
+    names = [t[0] if isinstance(t, (list, tuple)) else t for t in tensors]
+    # Gated FFN, either spelling: a separate gate tensor, or the fused
+    # up_gate tensor whose row count is twice the intermediate width
+    # (the `new` conversions fuse gate+up into ffn_up).
+    def _dims(n):
+        for t in tensors:
+            if (t[0] if isinstance(t, (list, tuple)) else t) == n and isinstance(t, (list, tuple)):
+                return t[2] if len(t) > 2 else []
+        return []
+    fused = any(str(n).endswith("ffn_up.weight") and len(_dims(n)) >= 2
+                and inter and _dims(n)[1] == 2 * inter for n in names)
+    gated = fused or any(str(n).endswith("ffn_gate.weight") for n in names)
+    return {
+        (384, 1536, False): "BERT-h384-bfp16",
+        (768, 3072, False): "BERT-h768-bfp16",
+        (768, 3072, True): "BERT-h768-gated-bfp16",
+        (1024, 4096, False): "BERT-h1024-bfp16",
+    }.get((hidden, inter, gated))
 
 
 def match_template_entry(system_registry, dir_name):
@@ -4183,7 +4219,16 @@ def family_from_gguf_arch(gguf_source):
     arch = inv[0].get("general.architecture") if inv else None
     if not arch:
         return None
-    return GGUF_ARCH_FAMILIES.get(str(arch).strip().lower())
+    arch = str(arch).strip().lower()
+    if arch == "new":
+        # llama.cpp's renamed BERT arch: the family is BERT iff the tensor
+        # layout is BERT's (fused qkv pins it) -- decided by the tensors,
+        # never by the string or the repo name.
+        names = {str(t[0] if isinstance(t, (list, tuple)) else t) for t in inv[1]}
+        if "token_embd.weight" in names and "blk.0.attn_qkv.weight" in names:
+            return "bert"
+        return None
+    return GGUF_ARCH_FAMILIES.get(arch)
 
 
 def family_from_config_dict(cfg):
@@ -5518,12 +5563,29 @@ def main():
         # routes by the EXACT registered tag -- so default the tag to that entry
         # rather than deriving a numeric size these repos (bge-base:en-v1.5) lack.
         template = match_npue_template(system_registry, family, dir_name)
-        if not template:
+        # The design family is GEOMETRY, derivable from the GGUF itself: hidden,
+        # intermediate, and whether the FFN is gated (a gate tensor). Prefer the
+        # derived design when it is installed over the template's claim -- a
+        # same-name template can carry the wrong FFN shape for this file
+        # (a reranker GGUF has no gate tensor; its template's design does).
+        derived_design = _derive_npue_design(gguf_source) if gguf_mode else None
+        if template:
+            base_entry = template[3]
+            if derived_design and derived_design != base_entry.get("npue_design_family"):
+                base_entry = copy.deepcopy(base_entry)
+                base_entry["npue_design_family"] = derived_design
+                log(f"[INFO] npue design family from this GGUF's geometry: {derived_design}")
+        elif derived_design:
+            base_entry = {"name": derived_design, "npue_design_family": derived_design,
+                          "details": {"family": family}}
+            template = (0, family, "base", base_entry)
+            log(f"[INFO] npue design family from this GGUF's geometry: {derived_design} "
+                f"(no shipped-list template needed)")
+        else:
             raise SystemExit(
                 f"No shipped-list template entry found for npue-embedding family '{family}' "
                 f"(repo '{dir_name}'). The npue_design_family metadata is required; "
                 "pass --tag if the model is a known variant.")
-        base_entry = template[3]
         xclbin_source = base_entry.get("name")
         tag = f"{template[1]}:{template[2]}" if not args.tag else args.tag
         bucket, size_token = tag.split(":", 1)

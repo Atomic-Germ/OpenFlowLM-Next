@@ -152,6 +152,27 @@ const char* lookup_pair(const NamePair* table, size_t n,
     return nullptr;
 }
 
+/// Which packer family a GGUF belongs to, decided by its TENSOR LAYOUT, not
+/// its architecture string: llama.cpp renamed the BERT arch to "new", and a
+/// `new` file whose tensors are the BERT layout (token/token-type embeddings,
+/// fused or split qkv, bert norm names) is a BERT file however it spells
+/// itself. The string alone never decides -- a `new` file with some other
+/// layout returns "" and is refused by name.
+std::string embed_arch_kind(const open_qwen36::GgufFile& g, const std::string& arch) {
+    if (arch == "nomic-bert") return "nomic-bert";
+    if (arch == "bert") return "bert";
+    // llama.cpp's "new" is the gte-new arch (RoPE + fused qkv + fused
+    // up/gate FFN): pack_gte's arch=3 shape, NOT classic BERT (arch=0 reads
+    // a learned position table this file does not have). Its rope config is
+    // staged from the GGUF's own keys and pack_gte asserts it against its
+    // baked NTK table -- a conversion that folded scaling differently
+    // (freq_base 165369.25/linear) is refused there, by name and number.
+    if (arch == "new" && g.has("token_embd.weight") && g.has("token_types.weight") &&
+        g.has("blk.0.attn_qkv.weight"))
+        return "gte-new";
+    return "";
+}
+
 /// llama.cpp tensor name -> HuggingFace name, for the two architectures the
 /// NpuEmbeddings packers cover. Empty when this tensor is not part of the
 /// packer's input (a pooler, say), which the caller skips with a note.
@@ -159,7 +180,8 @@ const char* lookup_pair(const NamePair* table, size_t n,
 /// The names are llama.cpp's own conversion output, read off real bge /
 /// MiniLM / nomic GGUFs rather than inferred: `token_embd` ->
 /// `embeddings.word_embeddings`, `blk.N.attn_output_norm` -> the post-attention
-/// LayerNorm, `blk.N.layer_output_norm` -> the post-FFN one.
+/// LayerNorm, `blk.N.layer_output_norm` -> the post-FFN one. `arch` here is
+/// the KIND from embed_arch_kind(), never the raw GGUF string.
 std::string hf_embed_name(const std::string& arch, const std::string& g) {
     static const NamePair bert_top[] = {
         {"token_embd.weight", "embeddings.word_embeddings.weight"},
@@ -204,25 +226,46 @@ std::string hf_embed_name(const std::string& arch, const std::string& g) {
         {"layer_output_norm.bias", "norm2.bias"},
     };
 
+    static const NamePair gte_layer[] = {
+        {"attn_qkv.weight", "attention.qkv_proj.weight"},
+        {"attn_qkv.bias", "attention.qkv_proj.bias"},
+        {"attn_output.weight", "attention.o_proj.weight"},
+        {"attn_output.bias", "attention.o_proj.bias"},
+        {"attn_output_norm.weight", "attn_ln.weight"},
+        {"attn_output_norm.bias", "attn_ln.bias"},
+        {"ffn_up.weight", "mlp.up_gate_proj.weight"},
+        {"ffn_down.weight", "mlp.down_proj.weight"},
+        {"ffn_down.bias", "mlp.down_proj.bias"},
+        {"layer_output_norm.weight", "mlp_ln.weight"},
+        {"layer_output_norm.bias", "mlp_ln.bias"},
+    };
+
     const bool bert = arch == "bert";
+    const bool gte = arch == "gte-new";
     const bool nomic = arch == "nomic-bert";
-    if (!bert && !nomic)
+    if (!bert && !gte && !nomic)
         throw std::runtime_error(
             "NpueEmbedding: GGUF architecture '" + arch + "' is not one this "
-            "backend packs (supported: bert, nomic-bert). The NpuEmbeddings "
-            "packers read a HuggingFace checkpoint, so a GGUF of another arch "
-            "has no name mapping here.");
+            "backend packs (supported: bert, nomic-bert, gte-new layouts). "
+            "The NpuEmbeddings packers read a HuggingFace checkpoint, so a "
+            "GGUF of another arch has no name mapping here.");
 
     if (g.rfind("blk.", 0) != 0) {
-        const char* hf = bert
-            ? lookup_pair(bert_top, sizeof bert_top / sizeof bert_top[0], g)
-            : lookup_pair(nomic_top, sizeof nomic_top / sizeof nomic_top[0], g);
+        const char* hf = nomic
+            ? lookup_pair(nomic_top, sizeof nomic_top / sizeof nomic_top[0], g)
+            : lookup_pair(bert_top, sizeof bert_top / sizeof bert_top[0], g);
         return hf ? std::string(hf) : std::string();
     }
     const size_t dot = g.find('.', 4);
     if (dot == std::string::npos) return std::string();
     const std::string idx = g.substr(4, dot - 4);
     const std::string suffix = g.substr(dot + 1);
+    if (gte) {
+        const char* hf = lookup_pair(gte_layer,
+                                     sizeof gte_layer / sizeof gte_layer[0],
+                                     suffix);
+        return hf ? "encoder.layer." + idx + "." + hf : std::string();
+    }
     if (bert) {
         const char* hf = lookup_pair(bert_layer,
                                      sizeof bert_layer / sizeof bert_layer[0],
@@ -242,6 +285,11 @@ struct StTensor {
     std::string gguf_name;  // the source tensor
     std::vector<int64_t> shape;
     uint64_t count = 0;
+    // Element slice [elem_begin, elem_end) of the source tensor, for splitting
+    // a fused qkv into the packer's separate q/k/v tensors. The default is
+    // the whole tensor.
+    uint64_t elem_begin = 0;
+    uint64_t elem_end = UINT64_MAX;
 };
 
 /// Minimal safetensors writer: 8-byte little-endian header length, that many
@@ -312,6 +360,28 @@ json derive_embed_config(const open_qwen36::GgufFile& g, const std::string& arch
         c["layer_norm_eps"] = g.kv_f64(arch + ".attention.layer_norm_epsilon");
     if (g.kv_has(arch + ".context_length"))
         c["max_position_embeddings"] = g.kv_u64(arch + ".context_length");
+    if (model_type == "new") {
+        // pack_gte's asserted config facts, taken from the GGUF's own rope keys
+        // (never invented): if this conversion folded rope differently, the
+        // packer refuses by name and number instead of packing wrong rope.
+        c["hidden_act"] = "gelu";
+        c["position_embedding_type"] = "rope";
+        c["pack_qkv"] = true;
+        if (g.kv_has(arch + ".rope.freq_base"))
+            c["rope_theta"] = g.kv_f64(arch + ".rope.freq_base");
+        json rs = json::object();
+        rs["type"] = g.kv_has(arch + ".rope.scaling.type")
+            ? g.kv_str(arch + ".rope.scaling.type") : "linear";
+        rs["factor"] = g.kv_has(arch + ".rope.scaling.factor")
+            ? g.kv_f64(arch + ".rope.scaling.factor") : 1.0;
+        c["rope_scaling"] = rs;
+        // The packer's textual key search finds the FIRST "rope_theta" in the
+        // file, which is the base config's nested rope_parameters -- overwrite
+        // that too, so a refusal quotes THIS file's rope, not the base's.
+        c["rope_parameters"] = {{"rope_theta", c["rope_theta"]},
+                               {"rope_type", rs["type"]},
+                               {"factor", rs["factor"]}};
+    }
     if (model_type == "nomic_bert") {
         const uint64_t hidden = c["hidden_size"].get<uint64_t>();
         const uint64_t heads = c["num_attention_heads"].get<uint64_t>();
@@ -387,12 +457,15 @@ std::string stage_gguf_checkpoint(const fs::path& dir, const std::string& gguf_p
 
     open_qwen36::GgufFile g(gguf_path);
     const std::string arch = g.kv_str("general.architecture");
+    const std::string kind = embed_arch_kind(g, arch);
     const std::string model_type =
-        arch == "bert" ? "bert" : arch == "nomic-bert" ? "nomic_bert" : "";
+        kind == "bert" ? "bert" : kind == "nomic-bert" ? "nomic_bert"
+        : kind == "gte-new" ? "new" : "";
     if (model_type.empty())
         throw std::runtime_error(
             "NpueEmbedding: GGUF architecture '" + arch + "' is not one this "
-            "backend packs (supported: bert, nomic-bert).");
+            "backend packs (supported: bert/nomic-bert layouts -- a `new` arch "
+            "file packs only when its tensors are the BERT layout).");
 
     // The tensor is the authority on the two vocabulary sizes: nomic's config
     // says 30528 while its GGUF (and its tokenizer) stop at 30522, and a
@@ -404,24 +477,64 @@ std::string stage_gguf_checkpoint(const fs::path& dir, const std::string& gguf_p
         return t.dims.size() >= 2 ? t.dims[1] : fallback;
     };
     const uint64_t vocab = rows("token_embd.weight", 0);
-    const uint64_t type_vocab = rows("token_types.weight", 0);
+    uint64_t type_vocab = rows("token_types.weight", 0);
+    if (!type_vocab && g.has("token_types.weight")) {
+        // A 1-D token_types tensor is a single type row of `hidden` values
+        // (the `new` conversions write it flat): types = elements / hidden.
+        const auto& t = g.tensor("token_types.weight");
+        const uint64_t hid = t.dims.empty() ? 0 : t.dims[0];
+        if (hid) type_vocab = t.nvalues() / hid;
+    }
     if (!vocab)
         throw std::runtime_error("NpueEmbedding: the GGUF has no token_embd.weight");
 
-    // Tensors, in the packer's own names.
+    // Tensors, in the packer's own names. A BERT-layout file may fuse qkv
+    // (`new` arch conversions do); the packer reads separate q/k/v, so a
+    // fused tensor stages as three slices -- the same weights, split.
     std::vector<StTensor> tensors;
     std::vector<std::string> skipped;
-    for (const std::string& name : g.tensor_names()) {
-        const std::string hf = hf_embed_name(arch, name);
-        if (hf.empty()) { skipped.push_back(name); continue; }
-        const auto& t = g.tensor(name);
+    auto push_tensor = [&](const std::string& hf, const std::string& name,
+                           const std::vector<int64_t>& shape,
+                           uint64_t elem_begin, uint64_t elem_end) {
         StTensor st;
         st.name = hf;
         st.gguf_name = name;
-        for (auto it = t.dims.rbegin(); it != t.dims.rend(); ++it)
-            st.shape.push_back(static_cast<int64_t>(*it));
-        st.count = t.nvalues();
+        st.shape = shape;
+        st.count = elem_end - elem_begin;
+        st.elem_begin = elem_begin;
+        st.elem_end = elem_end;
         tensors.push_back(std::move(st));
+    };
+    for (const std::string& name : g.tensor_names()) {
+        const auto& t = g.tensor(name);
+        std::vector<int64_t> shape;
+        for (auto it = t.dims.rbegin(); it != t.dims.rend(); ++it)
+            shape.push_back(static_cast<int64_t>(*it));
+        const bool fused_qkv = kind == "bert" &&
+            (name.rfind("attn_qkv.weight") != std::string::npos ||
+             name.rfind("attn_qkv.bias") != std::string::npos) &&
+            name.find('.', 4) != std::string::npos;
+        if (fused_qkv) {
+            const bool is_weight = name.size() >= 7 && name.compare(name.size() - 7, 7, ".weight") == 0;
+            const std::string layer = name.substr(0, name.find('.', 4));
+            const uint64_t rows = shape.empty() ? 0 : static_cast<uint64_t>(shape[0]);
+            const uint64_t cols = shape.size() > 1 ? static_cast<uint64_t>(shape[1]) : 1;
+            if (rows == 0 || rows % 3 != 0) { skipped.push_back(name); continue; }
+            const uint64_t third = (rows / 3) * cols;
+            const char* part[3] = {"query", "key", "value"};
+            for (int p = 0; p < 3; ++p) {
+                std::vector<int64_t> part_shape = shape;
+                part_shape[0] = static_cast<int64_t>(rows / 3);
+                push_tensor("encoder.layer." + name.substr(4, name.find('.', 4) - 4) +
+                                ".attention.self." + part[p] + (is_weight ? ".weight" : ".bias"),
+                            name, part_shape, p * third, (p + 1) * third);
+            }
+            (void)layer;
+            continue;
+        }
+        const std::string hf = hf_embed_name(kind, name);
+        if (hf.empty()) { skipped.push_back(name); continue; }
+        push_tensor(hf, name, shape, 0, t.nvalues());
     }
     if (!skipped.empty()) {
         std::string names;
@@ -429,7 +542,13 @@ std::string stage_gguf_checkpoint(const fs::path& dir, const std::string& gguf_p
         header_print("NPUE", "GGUF tensors not used by the packer: " + names);
     }
     write_f32_safetensors(stage / "model.safetensors", tensors,
-                          [&](const StTensor& t) { return g.f32_all(t.gguf_name); });
+                          [&](const StTensor& t) {
+                              std::vector<float> v = g.f32_all(t.gguf_name);
+                              if (t.elem_end != UINT64_MAX && t.elem_end <= v.size())
+                                  v.erase(v.begin(), v.begin() + static_cast<long>(t.elem_begin)),
+                                  v.resize(static_cast<size_t>(t.elem_end - t.elem_begin));
+                              return v;
+                          });
 
     // config.json: the GGUF is the authority for the geometry, so its values
     // overwrite whatever the repo shipped. Other keys the base config carries
@@ -468,9 +587,20 @@ std::string stage_gguf_checkpoint(const fs::path& dir, const std::string& gguf_p
             "model pools by mean or by CLS, and the two are different models.");
     }
 
-    // vocab.txt: the base repo's own file when present; otherwise rebuilt from
-    // the GGUF's WordPiece vocab (see restore_wordpiece).
-    if (fs::is_regular_file(dir / "vocab.txt", ec)) {
+    // Tokenizer for the packer: gte-new packs its XLMR table from the
+    // checkpoint's tokenizer.json (no vocab.txt exists for these repos);
+    // BERT/nomic stage a WordPiece vocab.txt as before.
+    if (kind == "gte-new") {
+        if (!fs::is_regular_file(dir / "tokenizer.json", ec))
+            throw std::runtime_error(
+                "NpueEmbedding: gte-new packing generates its XLMR tokenizer "
+                "table from tokenizer.json, and there is none beside the GGUF "
+                "-- fetch it from the base repository named in the README.");
+        fs::copy_file(dir / "tokenizer.json", stage / "tokenizer.json",
+                      fs::copy_options::overwrite_existing, ec);
+        if (ec)
+            throw std::runtime_error("NpueEmbedding: cannot copy tokenizer.json: " + ec.message());
+    } else if (fs::is_regular_file(dir / "vocab.txt", ec)) {
         fs::copy_file(dir / "vocab.txt", stage / "vocab.txt",
                       fs::copy_options::overwrite_existing, ec);
         if (ec)

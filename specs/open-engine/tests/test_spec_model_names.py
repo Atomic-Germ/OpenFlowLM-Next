@@ -186,6 +186,14 @@ EXPECTED = {
     "meta-llama-3.1-8b-instruct-gguf": "Meta-Llama-3.1-8B-Instruct-GGUF-NPU2",
     "muse-12b-gguf": "Muse-12B-GGUF-NPU2",
     "qwen3.5-4b-base-gguf": "Qwen3.5-4B-Base-GGUF-NPU2",
+    "qwen3-vl-4b-instruct-1m-gguf": "Qwen3-VL-4B-Instruct-1M-GGUF-NPU2",
+    "nuextract3-4b-q4_1-gguf": "NuExtract3-4B-Q4_1-GGUF-NPU2",
+    "mistral-nemo-minitron-8b-base-gguf": "Mistral-NeMo-Minitron-8B-Base-GGUF-NPU2",
+    "yi-1.5-9b-chat-16k-i1-gguf": "Yi-1.5-9B-Chat-16K-i1-GGUF-NPU2",
+    "yi-6b-200k-i1-gguf": "Yi-6B-200K-i1-GGUF-NPU2",
+    "hy-mt1.5-7b-i1-gguf": "HY-MT1.5-7B-i1-GGUF-NPU2",
+    "hy-mt1.5-1.8b-i1-gguf": "HY-MT1.5-1.8B-i1-GGUF-NPU2",
+    "gemma-4-12b-it-gguf": "gemma-4-12B-it-GGUF-NPU2",
 }
 
 

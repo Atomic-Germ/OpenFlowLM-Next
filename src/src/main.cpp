@@ -11,6 +11,7 @@
 #include "add_command.hpp"
 #include "pack_command.hpp"
 #include "dev_command.hpp"
+#include "template_command.hpp"
 #include "update.hpp"
 #include "utils/utils.hpp"
 #include "program_args.hpp"
@@ -615,7 +616,8 @@ static int print_quick_start() {
     }
     std::cout << "oflm help             full command reference\n"
               << "oflm list             what is installed on this machine\n"
-              << "oflm version          version information\n";
+              << "oflm version          version information\n"
+              << "oflm template check   measure a chat template's geometry\n";
     return 1;  // nothing ran; a missing command is still a non-zero exit
 }
 
@@ -653,6 +655,14 @@ int main(int argc, char* argv[]) {
     // These run in source/build environments and may invoke repo utilities.
     if (argc > 1 && std::string(argv[1]) == "dev") {
         return dev_command::run(argc - 2, argv + 2);
+    }
+
+    // `template check` measures a chat template's geometry (dialect features
+    // this engine renders, message shapes the template survives) without a
+    // model, a device, or the registry. Like `dev` it runs before the common
+    // parser, which would otherwise reject its arguments.
+    if (argc > 1 && std::string(argv[1]) == "template") {
+        return template_command::run(argc - 2, argv + 2);
     }
     
     // Naked `oflm`: print the quick start, not an error.

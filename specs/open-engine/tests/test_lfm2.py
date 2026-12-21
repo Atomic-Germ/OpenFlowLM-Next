@@ -176,10 +176,20 @@ def test_no_shipped_models_hash_moved():
 
     from recipes.load import load_spec
     frozen = {
-        "meta-llama-3.1-8b-instruct-gguf.json": "sha256:1e654fbae88eee4af17d6f7a8e6c46ab632a5242b8ee200af94492602c2e4d2f",
-        "yi-1.5-9b-gguf.json": "sha256:34a5b4de5abb59675972712303f38ab8f3b543a8def577f61bcc45082f33eeaa",
-        "mistral-nemo-minitron-8b-base-chatml-gguf.json": "sha256:13151126b68d672aa7b426d83668631a1280cca798c9d9a689560d88a3065969",
-        "qwen3.5-4b-base-gguf.json": "sha256:115ca21737f9485eb32e4b4c923af21bcd717060a76c7739084f2a1b5e71cb57",
+        "qwen3.8-27b-gguf.json": "sha256:17b139f88d29c8f6010e655cb56dd211f94c1aae47cd6fbfe8feddb1b8a5bd42",
+        "qwen3.5-27b-gguf.json": "sha256:17b139f88d29c8f6010e655cb56dd211f94c1aae47cd6fbfe8feddb1b8a5bd42",
+        "qwen3.5-9b-gguf.json": "sha256:eab021a8aa2960ba21f1cbdfa5f7f786629223d6444d5a01a0012a09ff51ed06",
+        "qwen3.5-4b-gguf.json": "sha256:115ca21737f9485eb32e4b4c923af21bcd717060a76c7739084f2a1b5e71cb57",
+        "qwen3.5-2b-gguf.json": "sha256:435689ad468c919c22d25c7ef27eb33f3f54093fdfa92f69a3e1857557ecd726",
+        "qwen3.5-0.8b-gguf.json": "sha256:04bb61d44e89254c8613d55edf2da405718257227a1b6f289112d9821e99826e",
+        "yi-1.5-9b-chat-16k-i1-gguf.json": "sha256:34a5b4de5abb59675972712303f38ab8f3b543a8def577f61bcc45082f33eeaa",
+        "yi-6b-200k-i1-gguf.json": "sha256:a7015965bead309ca8d269f5fe679f8b8f572c1ce1d0ad1faf096699ca31256d",
+        "llama-3.1-8b-instruct-gguf.json": "sha256:1e654fbae88eee4af17d6f7a8e6c46ab632a5242b8ee200af94492602c2e4d2f",
+        "hy-mt1.5-7b-i1-gguf.json": "sha256:bbae51b29776085c710f20c2614d12e33a01693e652772d588ab43e08d84fb49",
+        "hy-mt1.5-1.8b-i1-gguf.json": "sha256:1135ae360be976c90f32b4f2c6f938c224bca32c6ac066686cfb0703b9684ba3",
+        "llama-3.2-1b-instruct-gguf.json": "sha256:5722d3b5c07ba6967df81eae214b3927fb185f2464c150117ffcc627d0a06fc0",
+        "qwen2.5-1.5b-instruct-gguf.json": "sha256:85d4ad411ea47e3ea0070f6d2bd8c5509b7eae4b2ce42f2b0c605a35307c5bc1",
+        "gemma-4-12b-it-gguf.json": "sha256:47f6e4ed7aff6b93dc061750f41a8a5f0ae14d6fc4f31c1f716a5f70bc84a0da",
     }
     specs = pathlib.Path(__file__).resolve().parents[3] / "open_kernels" / "recipes" / "specs"
     assert {p.name for p in specs.glob("*.json")} == set(frozen), "a new shipped spec wants a hash here"

@@ -21,6 +21,7 @@
 #include <string>
 
 #include "minja/chat-template.hpp"
+#include "minja/template_check.hpp"
 
 static int failures = 0;
 static int checks = 0;
@@ -254,12 +255,49 @@ static void test_shipped_template(const std::string& path) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Template geometry (`oflm template check`): the probe code is shared with
+// the command and is keyed on dialect features and message shapes, never on
+// a model's name. Every feature probe must render on this engine -- a
+// failure here names the missing construct, which is exactly the verdict a
+// template author needs before dropping a template in.
+// ---------------------------------------------------------------------------
+static void test_dialect_feature_probes() {
+    for (const auto& f : minja::template_check::run_feature_probes()) {
+        ok(f.supported, "dialect feature renders: " + f.name +
+                            (f.supported ? "" : " (" + f.error + ")"));
+    }
+}
+
+static void test_shipped_template_geometry(const std::string& path) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return; // test_shipped_template already reported the open failure
+    std::string tmpl;
+    char buf[4096];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) tmpl.append(buf, n);
+    std::fclose(f);
+
+    const auto rep = minja::template_check::check_template(tmpl);
+    ok(rep.parse_ok, "geometry check parses the shipped template");
+    ok(rep.basic_shapes_ok(), "geometry check: basic shapes render (geometry " +
+                                  rep.geometry_key + ")");
+    for (const auto& s : rep.shapes) {
+        ok(s.status != "throws",
+           "geometry check: shape '" + s.name + "' does not throw (" + s.status + ")");
+    }
+}
+
 int main(int argc, char** argv) {
+    test_dialect_feature_probes();
     test_undefined_with_flag_absent();
     test_undefined_with_flag_present();
     test_undefined_negation();
     test_defined_still_works();
-    if (argc > 1) test_shipped_template(argv[1]);
+    if (argc > 1) {
+        test_shipped_template(argv[1]);
+        test_shipped_template_geometry(argv[1]);
+    }
 
     std::printf("\n%s (%d checks, %d failures)\n", failures ? "FAILED" : "PASS", checks, failures);
     return failures ? 1 : 0;
