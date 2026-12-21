@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <nlohmann/json.hpp>
 #include "AutoEmbeddingModel/open_gemma_embedding.hpp"
 #include "AutoEmbeddingModel/npue_embedding.hpp"
 
@@ -58,12 +59,22 @@ inline std::string complete_simple_embedding_tag(std::string model_tag) {
 
 inline std::pair<std::string, std::unique_ptr<AutoEmbeddingModel>>
 get_auto_embedding_model(const std::string& model_tag,
-                         oflm_rt::device* npu_device_inst) {
+                         oflm_rt::device* npu_device_inst,
+                         const nlohmann::json* entry_info = nullptr) {
 
     const std::string tag = complete_simple_embedding_tag(model_tag);
     const auto& reg = embedding_backend_registry();
     const auto it = reg.find(tag);
-    if (it == reg.end()) {
+    // Not a shipped tag: route by the INSTALLED ENTRY, never by the tag
+    // string. An entry carrying npue_design_family is an Npue model whatever
+    // its tag says (a user-installed BERT GGUF under any tag); the hardcoded
+    // map above is only the shipped defaults. This is what makes an honest
+    // tag work -- and makes impersonating a shipped tag pointless, since the
+    // entry (and its design link) follows the installed files either way.
+    const bool entry_npue = entry_info && entry_info->is_object() &&
+        entry_info->contains("npue_design_family") &&
+        (*entry_info)["npue_design_family"].is_string();
+    if (it == reg.end() && !entry_npue) {
         std::string known;
         for (const auto& kv : reg)
             known += (known.empty() ? "" : ", ") + kv.first;
@@ -74,7 +85,7 @@ get_auto_embedding_model(const std::string& model_tag,
             "tell that the answer is wrong.");
     }
 
-    if (it->second == EmbeddingBackend::Npue) {
+    if (it == reg.end() || it->second == EmbeddingBackend::Npue) {
         return std::make_pair(
             tag, std::unique_ptr<AutoEmbeddingModel>(
                      new NpueEmbedding(npu_device_inst, tag)));
